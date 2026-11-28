@@ -130,7 +130,9 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         from unittest.mock import patch
 
         from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChecker
-        from wt_media_agent.platforms.publication_check import PublicationReference
+        from wt_media_agent.platforms.publication_check import (
+            PublicationCheckControl, PublicationReference,
+        )
 
         context = self.page.context
         context.route('https://image.baidu.com/user/logininfo?**', lambda route: route.fulfill(
@@ -141,9 +143,15 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             SimpleNamespace(page=context.new_page())))
         detail = {'status': 200, 'json': {'errno': 0, 'data': {
             'id': submission, 'status': 'review', 'is_published': 0}}}
+        control = PublicationCheckControl(
+            current=lambda: True,
+            browser_fallback_allowed=True,
+            read_environment=dict,
+            browser=lambda: nullcontext(self.endpoint),
+            load_session=lambda: None,
+        )
         with patch('wt_media_agent.platforms.baidu.publication_check._browser_fetch', return_value=detail):
-            result = reader._read_browser(PublicationReference('6572476037', submission, {}),
-                                          current=lambda: True, endpoint=self.endpoint)
+            result = reader.check(PublicationReference('6572476037', submission, {}), control)
         self.assertEqual(result.conclusion, 'reviewing')
         self.assertEqual(len(context.pages), before)
         self.assertFalse(self.page.is_closed())
