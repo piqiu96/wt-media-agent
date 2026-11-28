@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import contextmanager
 from threading import BoundedSemaphore, Event, Lock, RLock, Thread, current_thread
 
@@ -74,7 +75,7 @@ class PublicationAutomaticCapacity:
 
 class PublicationLoop:
     def __init__(self, agent_token, preparation, job, check_job, *, window_count,
-                 max_workers=10, max_automatic=None, automatic_count=None, interval=DEFAULT_PUBLICATION_POLL_SECONDS, thread_factory=Thread):
+                 max_workers=10, max_automatic=None, automatic_count=None, maintenance=None, interval=DEFAULT_PUBLICATION_POLL_SECONDS, thread_factory=Thread):
         if interval <= 0 or type(max_workers) is not int or not 1 <= max_workers <= 64:
             raise ValueError('publication polling and bounded window capacity are required')
         self.agent_token, self.preparation, self.job, self.check_job = agent_token, preparation, job, check_job
@@ -92,7 +93,10 @@ class PublicationLoop:
         self.job.automatic_admission = self.automatic_admission
         self._slots = BoundedSemaphore(max_workers)
         self._threads = set()
-        self._single = {'recovery': False, 'check': False}
+        self._single = {'recovery': False, 'check': False, 'maintenance': False}
+        self._maintenance = maintenance
+        self._maintained_user = None
+        self._next_maintenance = 0
         self._active_keys = set()
         self._serial = 0
         self.check_job.admission_guard = lambda: self.admission_guard(automatic=False)
@@ -108,7 +112,7 @@ class PublicationLoop:
             yield not self._stop.is_set() and count < self.max_workers and (not automatic or self.automatic_admission.available())
 
     def _spawn(self, kind, operation, token, *, reserved=False, key=None):
-        window = kind != 'recovery'
+        window = kind not in {'recovery', 'maintenance'}
         if window and not reserved and not self._slots.acquire(blocking=False):
             return False
         with self._state_lock:
@@ -170,6 +174,10 @@ class PublicationLoop:
                 self.job.recover(token, user)
                 self.check_job.tick(token, user, current=current, recovery_only=True)
             self._spawn('recovery', recover, token)
+            if self._maintenance and current() and (user != self._maintained_user or time.monotonic() >= self._next_maintenance):
+                if self._spawn('maintenance', lambda: self._maintenance(token, user), token):
+                    self._maintained_user = user
+                    self._next_maintenance = time.monotonic() + 86400
             seen = set()
             for _ in range(self.max_workers):
                 if not current() or not self._slots.acquire(blocking=False):

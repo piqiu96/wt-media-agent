@@ -8,7 +8,7 @@ info:
   # permit finish, profile CRUD, cookie read; scan observations now carry `observed_at`.
   # Bumped by CHG-20261015-098 (round 3): platform id `baijiahao` renamed to `baidu`.
   # Bumped by CHG-20261028-099: retire generic task preflight/permit routes and proxy-check.
-  version: 2026.11.25.2
+  version: 2026.11.28.2
   description: |
     The loopback API the Desktop drives on this machine. Every route requires the
     local runtime token (`Authorization: Bearer <runtime token>`) when one is
@@ -346,6 +346,41 @@ paths:
         '400': {description: Required profile or platform input is invalid.}
         '409': {description: BitBrowser identity is not verifiable.}
         '502': {description: Live browser session or platform identity response is unavailable.}
+  /api/v1/publication-logs:
+    post:
+      operationId: accessLocalPublicationLogs
+      description: Current local user's publication files only. Read streams complete UTF-8 lines from a byte cursor; cleanup removes confirmed terminal logs.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: {type: string, enum: [list, read, metadata, cleanup]}
+                user_id: {type: string, pattern: '^[1-9][0-9]{0,19}$', description: Expected current local owner for a task log window.}
+                task_id: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+                offset: {type: integer, minimum: 0}
+                file_key: {type: string}
+              additionalProperties: false
+      responses:
+        '200':
+          description: File listing, incremental complete lines, or cleanup report.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    oneOf:
+                      - {$ref: '#/components/schemas/PublicationLogFiles'}
+                      - {$ref: '#/components/schemas/PublicationLogChunk'}
+                      - {$ref: '#/components/schemas/PublicationLogCleanup'}
+        '400': {description: Invalid operation or task identifier.}
+        '401': {description: A current desktop Agent token is required.}
+        '503': {description: The local logging service is unavailable.}
   /api/v1/cookie-read:
     post:
       operationId: readProfileCookies
@@ -910,6 +945,55 @@ components:
         bound_at: {type: string, format: date-time}
         last_verified_at: {type: string, format: date-time}
       additionalProperties: false
+    PublicationLogFiles:
+      type: object
+      required: [user_id, files]
+      properties:
+        user_id: {type: string}
+        files:
+          type: array
+          items:
+            type: object
+            required: [task_id, name, size_bytes, modified_at]
+            properties:
+              task_id: {type: string}
+              name: {type: string}
+              size_bytes: {type: integer, minimum: 0}
+              modified_at: {type: string, format: date-time}
+    PublicationLogChunk:
+      type: object
+      required: [exists, name, file_key, lines, offset, reset]
+      properties:
+        exists: {type: boolean}
+        name: {type: string}
+        file_key: {type: string}
+        modified_at: {type: string, format: date-time}
+        lines: {type: array, items: {type: string}}
+        offset: {type: integer, minimum: 0}
+        has_more: {type: boolean}
+        reset: {type: boolean}
+    PublicationLogCleanup:
+      type: object
+      required: [files_removed, freed_bytes, kept, failures]
+      properties:
+        files_removed: {type: integer, minimum: 0}
+        freed_bytes: {type: integer, minimum: 0}
+        kept:
+          type: array
+          items:
+            type: object
+            required: [name, reason]
+            properties:
+              name: {type: string}
+              reason: {type: string}
+        failures:
+          type: array
+          items:
+            type: object
+            required: [path, reason]
+            properties:
+              path: {type: string}
+              reason: {type: string}
     AccountCheckRequest:
       type: object
       required: [profile_id, platform]
@@ -917,6 +1001,8 @@ components:
         profile_id: {type: string, description: BitBrowser profile id.}
         platform: {type: string, enum: [bilibili, baidu, douyin]}
         expected_platform_account_id: {type: string, description: Existing Cloud platform account id used to detect mismatch.}
+        media_account_id: {type: string, description: Include when explicitly synchronizing this account and its local session.}
+        operation_id: {type: string, description: The current Cloud authorization. Required for media_account_id.}
       additionalProperties: false
     AccountCheckResult:
       type: object
@@ -933,6 +1019,8 @@ components:
           type: array
           items: {type: object}
           description: Per-item evidence for the verdict.
+        verified_cookies: {type: array, items: {type: object}, description: Sensitive live target-platform cookies returned only during explicit synchronization.}
+        session_cache_saved: {type: boolean}
       additionalProperties: false
     CookieReadRequest:
       type: object

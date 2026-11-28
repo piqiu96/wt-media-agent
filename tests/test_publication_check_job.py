@@ -15,6 +15,8 @@ from wt_media_agent.runner.publication_check import PublicationCheckJob
 from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChecker
 from wt_media_agent.clients.baidu.publication import BaiduPublicationApiError
 from wt_media_agent.runtime.profile_operation import ProfileOperations
+from wt_media_agent.local_api.server import LocalApiServer
+from wt_media_agent.local_api.state import LocalAgentState
 
 TARGET='https://baijiahao.baidu.com/builder/preview/s?id=1882371730190912814'
 PUBLIC='https://mbd.baidu.com/newspage/data/videolanding?nid=sv_7000395122085014122'
@@ -24,6 +26,7 @@ class PublicCheckJobTests(unittest.TestCase):
         self.claim={'generation':'3','expected_revision':'7','task':{'id':'9007199254740993','operator_id':'9','status':'reviewing','platform':'baidu','revision':'7','current_attempt_id':'9007199254740995','platform_account_uid':'6572476037','platform_submission_id':'1882371730190912814','target_url':None},'attempt':{'id':'9007199254740995','publication_id':'9007199254740993','executor_user_id':'9','profile_id':'37','input_snapshot':self.source}}
         self.claim.update(reservation_id='41',reservation_state='active',browser_fallback_allowed=True,replayed=False)
         self.cloud=Mock();self.cloud.claim_publication_check.return_value=self.claim
+        self.cloud.supports_independent_profile_read.return_value = False
         self.ack=dict(publication_id=self.claim['task']['id'],attempt_id=self.claim['attempt']['id'],generation='3',reservation_id='41',released=True)
         self.cloud.observe_publication.return_value=self.ack
         self.cloud.release_publication_check.return_value=self.ack
@@ -65,12 +68,83 @@ class PublicCheckJobTests(unittest.TestCase):
         self.assertEqual(self.state()['phase'],'settled')
         self.assertEqual(self.claim,original)
         self.reader.read.assert_called_once()
+    def test_api_check_returns_reviewing_without_querying_window_state(self):
+        self.claim['independent_profile_read'] = True
+        self.bit.is_profile_closed.return_value = False
+        self.checker._read_api.side_effect = None
+        self.checker._read_api.return_value = PublicWorkObservation(
+            'reviewing', '平台仍在审核', '已核对原投稿回执和原账号登录UID',
+            self.claim['task']['platform_submission_id'], TARGET, lookup_result='found')
+        self.run_check()
+        packet = self.cloud.observe_publication.call_args.args[2]
+        self.assertEqual(packet['profile_disposition'], 'untouched')
+        self.assertFalse(packet['observation']['evidence']['scene_closed'])
+        self.assertEqual(packet['observation']['conclusion'], 'reviewing')
+        self.bit.is_profile_closed.assert_not_called()
+        self.bit.open_profile_for_check.assert_not_called()
+        self.bit.close_profile_verified.assert_not_called()
+        self.assertEqual([call.args[-1] for call in self.cloud.report_publication_check_progress.call_args_list], ['api', 'report'])
+        self.assertEqual(self.state()['phase'], 'settled')
+
+    def test_manual_window_blocks_only_fallback_and_reports_reason(self):
+        self.claim['independent_profile_read'] = True
+        self.bit.is_profile_closed.return_value = False
+        self.run_check()
+        self.checker._read_api.assert_called_once()
+        packet = self.cloud.observe_publication.call_args.args[2]
+        self.assertEqual(packet['profile_disposition'], 'untouched')
+        self.assertEqual(packet['lookup_result'], 'blocked')
+        self.assertIn('请关闭窗口后点击人工检验', packet['observation']['evidence']['reason'])
+        self.bit.open_profile_for_check.assert_not_called()
+        self.bit.close_profile_verified.assert_not_called()
+        self.assertEqual(self.state()['phase'], 'settled')
+
     def test_close_failure_retains_reservation_without_observation(self):
         self.bit.close_profile_verified.return_value=False
         self.run_check()
         self.cloud.observe_publication.assert_not_called()
         self.cloud.release_publication_check.assert_not_called()
         self.assertEqual(self.state()['phase'],'possible_open')
+
+    def local_profile_api(self):
+        operations = self.journal.profile_operations
+        operations.occupied = lambda profile: self.job.publication_occupied(profile) or self.job.records.profile_occupied(profile)
+        operations.close_occupied = lambda profile: self.job.publication_occupied(profile) or self.job.records.profile_occupied(profile, closing=True)
+        return LocalApiServer(LocalAgentState(), bitbrowser=self.bit, profile_operations=operations)
+
+    def test_operator_can_close_manual_window_that_an_active_check_is_waiting_for(self):
+        api = self.local_profile_api()
+        request = {'id': self.source['bit_profile_id']}
+        self.bit.is_profile_closed.return_value = False
+        self.run_check()
+        self.assertEqual(self.state()['phase'], 'active')
+        self.bit.open_profile_for_check.assert_not_called()
+        self.cloud.release_publication_check.assert_not_called()
+        self.assertEqual(api.profile_open_response(request)[0], 409)
+        self.assertEqual(api.profile_update_response(request)[0], 409)
+
+        # The checker and the explicit close still share the operation lock.
+        with self.journal.profile_operations.registration(request['id']):
+            self.assertEqual(api.profile_close_response(request)[0], 409)
+        self.bit.close_profile.assert_not_called()
+
+        self.assertEqual(api.profile_close_response(request)[0], 200)
+        self.bit.close_profile.assert_called_once_with(request['id'])
+        self.bit.is_profile_closed.return_value = True
+        self.run_check()
+        self.assertEqual(self.state()['phase'], 'settled')
+        self.cloud.observe_publication.assert_called_once()
+
+    def test_operator_cannot_close_a_possible_check_scene(self):
+        api = self.local_profile_api()
+        self.bit.close_profile_verified.return_value = False
+        self.run_check()
+        self.assertEqual(self.state()['phase'], 'possible_open')
+        status, response = api.profile_close_response({'id': self.source['bit_profile_id']})
+        self.assertEqual(status, 409)
+        self.assertEqual(response['error']['code'], 'profile_operation_busy')
+        self.assertIn('窗口', response['error']['message'])
+        self.bit.close_profile.assert_not_called()
     def test_initial_foreign_session_does_not_claim(self):
         self.job.tick('token','9',current=lambda:False)
         self.cloud.claim_publication_check.assert_not_called()
@@ -269,6 +343,35 @@ class PublicCheckJobTests(unittest.TestCase):
         self.cloud.observe_publication.assert_not_called()
         self.assertEqual(self.cloud.claim_publication_check.call_args.args,('new-same-owner-token',original_key))
         self.assertTrue(self.cloud.release_publication_check.call_args.args[2]['release_only'])
+
+    def test_new_session_releases_a_never_opened_check_while_manual_window_is_open(self):
+        from wt_media_agent.clients.cloud.errors import CloudError
+        self.job.publication_occupied = lambda _: True
+        self.run_check()
+        self.assertEqual(self.state()['phase'], 'active')
+        self.restart()
+        self.bit.is_profile_closed.return_value = False
+        self.cloud.supports_independent_profile_read.return_value = True
+        self.cloud.claim_publication_check.side_effect = CloudError(
+            'publication_profile_use_conflict', 'old session refused')
+
+        self.job.tick('new-same-owner-token', '9', current=lambda: True)
+
+        self.assertEqual(self.state()['phase'], 'settled')
+        self.cloud.release_publication_check.assert_called_once_with(
+            'new-same-owner-token', self.claim['task']['id'], {
+                'release_only': True,
+                'reservation_id': '41',
+                'attempt_id': self.claim['attempt']['id'],
+                'generation': '3',
+                'profile_disposition': 'untouched',
+            })
+        self.bit.is_profile_closed.assert_not_called()
+        self.bit.open_profile_for_check.assert_not_called()
+        self.bit.close_profile_verified.assert_not_called()
+        self.checker._read_api.assert_not_called()
+        self.cloud.observe_publication.assert_not_called()
+
     def test_revoked_active_snapshot_never_opens_or_checks_platform(self):
         self.job.publication_occupied=lambda _:True
         self.run_check()

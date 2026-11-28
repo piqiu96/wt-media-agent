@@ -78,6 +78,26 @@ class ParseContentRangeTest(unittest.TestCase):
 
 
 class OpenSourceTest(unittest.TestCase):
+    def test_bounded_range_requests_a_range_even_from_byte_zero(self):
+        opener = RecordingOpener(
+            FakeResponse(b"abc", status=206, headers={"Content-Range": "bytes 0-2/6"})
+        )
+        stream = open_source("http://cdn.test/f", 0, end=2, opener=opener)
+        self.assertEqual(opener.calls[0][1], {"Range": "bytes=0-2"})
+        self.assertTrue(stream.range_honoured)
+        self.assertEqual(stream.total_bytes, 6)
+
+    def test_bounded_range_rejects_wrong_or_unspecified_boundaries(self):
+        for header in ("bytes 0-3/6", "bytes 1-2/6", "bytes 0-2/*", "bytes 0-2/2", ""):
+            with self.subTest(header=header), self.assertRaises(SourceUnavailableError):
+                opener = RecordingOpener(FakeResponse(b"abc", status=206, headers={"Content-Range": header}))
+                open_source("http://cdn.test/f", 0, end=2, opener=opener)
+
+    def test_bounded_range_identifies_full_body_for_fallback(self):
+        opener = RecordingOpener(FakeResponse(b"abcdef", headers={"Content-Length": "6"}))
+        stream = open_source("http://cdn.test/f", 0, end=2, opener=opener)
+        self.assertFalse(stream.range_honoured)
+
     def test_a_fresh_download_sends_no_range_header(self):
         opener = RecordingOpener(FakeResponse(b"abc", headers={"Content-Length": "3"}))
         stream = open_source("http://cdn.test/f", opener=opener)

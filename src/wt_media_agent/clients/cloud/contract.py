@@ -10,7 +10,8 @@ API_NAME = "cloud-agent"
 EXPECTED_MAJOR_VERSION = "v1"
 # Fixed-group admission and durable Profile/check settlement require this revision.
 # Older providers cannot safely admit this concurrent publication consumer.
-REQUIRED_CONTRACT_REVISION = "2026.11.25.2"
+REQUIRED_CONTRACT_REVISION = "2026.11.26.2"
+INDEPENDENT_PROFILE_READ_REVISION = "2026.11.28.1"
 
 
 def is_cloud_agent_compatible(metadata: Mapping[str, object]) -> bool:
@@ -38,6 +39,15 @@ def is_cloud_response_compatible(response: Mapping[str, object]) -> bool:
     if not isinstance(data, Mapping):
         return False
     return is_cloud_agent_compatible(data)
+
+
+def supports_independent_profile_read(metadata: Mapping[str, object]) -> bool:
+    revision = metadata.get("contract_revision")
+    return (
+        is_cloud_agent_compatible(metadata)
+        and isinstance(revision, str)
+        and _compare_revision(revision, INDEPENDENT_PROFILE_READ_REVISION) >= 0
+    )
 
 
 def _string_list(value: object) -> list[str]:

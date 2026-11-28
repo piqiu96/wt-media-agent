@@ -81,17 +81,24 @@ def open_source(
     url: str,
     offset: int = 0,
     *,
+    end: Optional[int] = None,
     opener: Optional[Opener] = None,
     timeout: float = 30.0,
 ) -> "SourceStream":
-    """Open `url` for reading, asking to start at `offset` bytes.
+    """Open `url` for reading, optionally requesting an inclusive end byte.
 
     Raises `SourceUnavailableError` if the address is refused (an expired
     signature is Cloud's to re-issue), and `SourceStalledError` if the link
     itself fails or stalls -- the same address is worth retrying within the
     attempt budget.
     """
-    headers = {"Range": f"bytes={offset}-"} if offset > 0 else {}
+    if end is not None and (offset < 0 or end < offset):
+        raise ValueError("invalid byte range")
+    headers = {}
+    if end is not None:
+        headers["Range"] = f"bytes={offset}-{end}"
+    elif offset > 0:
+        headers["Range"] = f"bytes={offset}-"
     open_url = opener or _urlopen
     try:
         response = open_url(url, headers, timeout)
@@ -129,7 +136,12 @@ def open_source(
     # `range_honoured` is the whole reason this function reports anything but a
     # body: a `200` to a ranged request means the server sent the entire file,
     # and the caller must throw its part away rather than resume onto it.
-    range_honoured = offset == 0 or status == 206
+    range_honoured = (offset == 0 and end is None) or status == 206
+    if end is not None and status != 200:
+        expected = f"bytes {offset}-{end}/{total}"
+        if status != 206 or total is None or end >= total or (content_range or "").lower() != expected:
+            response.close()
+            raise SourceUnavailableError("the source returned an invalid bounded byte range")
     if offset > 0 and status == 206 and start is not None and start != offset:
         # The server resumed somewhere else. Trusting it would splice two
         # different regions of the file together.

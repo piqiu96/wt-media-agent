@@ -26,6 +26,7 @@ class PublicWorkObservation:
     work_url: str = ''
     published_at: datetime | None = None
     lookup_result: str = ""
+    retryable: bool = True
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,11 @@ class PublicationCheckControl:
     browser_fallback_allowed: bool
     read_environment: Callable[[], Mapping[str, Any]]
     browser: Callable[[], ContextManager[str]]
+    load_session: Callable[[], Any] | None = None
+    confirm_session: Callable[[Any], None] = lambda _: None
+    discard_session: Callable[[Any], None] = lambda _: None
+    save_session: Callable[[list], None] = lambda _: None
+    log: Callable[..., None] = lambda *_, **__: None
 
 
 class PublicationChecker(Protocol):

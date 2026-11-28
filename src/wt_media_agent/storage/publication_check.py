@@ -64,9 +64,9 @@ class PublicationCheckStore:
                 .values(value=_json(state), updated_at=utc_now_iso()))
             return changed.rowcount == 1
 
-    def profile_occupied(self, profile_id, *, exclude=None):
+    def profile_occupied(self, profile_id, *, exclude=None, closing=False):
         with self.database.session() as session:
-            return _check_profile_occupied(session, profile_id, exclude)
+            return _check_profile_occupied(session, profile_id, exclude, closing=closing)
 
     def retained_window_count(self):
         """Potentially usable local reservations, across every owner/environment."""

@@ -38,6 +38,8 @@ from wt_media_agent.runtime.agent_token import AgentToken, routing_user_id
 from wt_media_agent.runtime.config import AgentConfig, configure_frozen_ca_bundle, load_config
 from wt_media_agent.runtime.constants import TASK_TYPE_MATERIAL_DOWNLOAD
 from wt_media_agent.runtime.logging import configure_from
+from wt_media_agent.runtime.publication_logs import PublicationLogs
+from wt_media_agent.storage.account_session import AccountSessionStore
 from wt_media_agent.storage.database import Database
 from wt_media_agent.storage.checkpoint_store import CheckpointStore
 from wt_media_agent.storage.migration import apply_migrations
@@ -54,6 +56,8 @@ from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChe
 from wt_media_agent.runner.publication_loop import PublicationLoop
 from wt_media_agent.runner.work_metrics import WorkMetricsLoop
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
+from wt_media_agent.platforms.bilibili.publisher import BilibiliPublisher
+from wt_media_agent.platforms.bilibili.publication_check import BilibiliPublicationChecker
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,8 @@ class Components:
     publication_preparation: PublicationPreparation
     publications: PublicationLoop
     database: Database
+    session_cache: AccountSessionStore
+    publication_logs: PublicationLogs
     work_metrics: WorkMetricsLoop
     threads: list[threading.Thread] = field(default_factory=list, compare=False, repr=False)
 
@@ -210,17 +216,38 @@ def build_components(config: AgentConfig | None = None) -> Components:
     state = LocalAgentState(agent_id=config.agent_id)
 
     def publisher_factory(platform):
-        if platform != 'baidu':
+        publishers = {'baidu': BaiduPublisher, 'bilibili': BilibiliPublisher}
+        if platform not in publishers:
             raise ValueError('platform publisher is not available')
-        return BaiduPublisher
+        return publishers[platform]
 
     def publication_checker_factory(platform):
-        if platform != 'baidu':
+        checkers = {'baidu': BaiduPublicationChecker, 'bilibili': BilibiliPublicationChecker}
+        if platform not in checkers:
             raise ValueError('platform public checker is not available')
-        return BaiduPublicationChecker
+        return checkers[platform]
+
+    session_cache = AccountSessionStore(database, config.cloud_env)
+    log_root = Path(config.log_file).expanduser().parent if config.log_file else config.paths.logs_dir
+    def log_protected(user, task_id):
+        pending = publication_journal.pending_attempts(config.cloud_env, user)
+        unresolved = publication_journal.unresolved_attempts(config.cloud_env, user)
+        if any(entry['identity'].task_id == task_id for entry in pending + unresolved):
+            return True
+        check = check_job.records.get(config.cloud_env, user)
+        return bool(check and check['phase'] != 'settled' and
+                    check.get('claim', {}).get('task', {}).get('id') == task_id)
+
+    publication_logs = PublicationLogs(log_root, cloud, config.log_retention_days, protected=log_protected,
+                                       current=lambda token: agent_token.get() == token)
+
+    def maintain_publication_files(token, user):
+        session_cache.prune()
+        publication_logs.cleanup(token, user, expired_only=True)
 
     publication_job = PublicationJob(
         publication_preparation, bitbrowser, publisher_factory, capacity=publication_capacity,
+        session_cache=session_cache, task_logs=publication_logs,
         cache_cleanup=PublicationCacheCleanup(
             publication_journal, cloud, publication_preparation.directory,
             authorized=lambda token, user: agent_token.get() == token and routing_user_id(token) == user,
@@ -229,6 +256,7 @@ def build_components(config: AgentConfig | None = None) -> Components:
     check_job = PublicationCheckJob(
         cloud, bitbrowser, publication_journal, publication_checker_factory,
         cloud_env=config.cloud_env, capacity=publication_capacity,
+        session_cache=session_cache, task_logs=publication_logs,
     )
     # The checker already captured publication-only occupancy. Other Profile
     # callers must also respect the checker's retained reservation.
@@ -236,11 +264,16 @@ def build_components(config: AgentConfig | None = None) -> Components:
         lambda profile_id: publication_journal.profile_in_use(profile_id)
         or check_job.records.profile_occupied(profile_id)
     )
+    publication_journal.profile_operations.close_occupied = (
+        lambda profile_id: publication_journal.profile_in_use(profile_id)
+        or check_job.records.profile_occupied(profile_id, closing=True)
+    )
     publications = PublicationLoop(
         agent_token, publication_preparation, publication_job, check_job,
         window_count=lambda: (
             publication_journal.retained_window_count() + check_job.records.retained_window_count()
         ),
+        maintenance=maintain_publication_files,
         max_workers=config.publication_window_slots,
         max_automatic=config.publication_automatic_slots,
         automatic_count=lambda excluded: (
@@ -261,6 +294,8 @@ def build_components(config: AgentConfig | None = None) -> Components:
         publication_journal=publication_journal,
         publication_execution=publication_execution,
         database=database,
+        session_cache=session_cache,
+        publication_logs=publication_logs,
         publications=publications,
         work_metrics=WorkMetricsLoop(cloud, agent_token),
         publication_preparation=publication_preparation,

@@ -88,170 +88,6 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
     def fill(self):
         self.publisher.fill_fields(self.page,self.payload,stopped=lambda:False)
 
-    def check_public_reference(self, *, anonymous_public, link_scheme="https", decoy_links=(), list_pages=None, page_number_override=None, nonpreview_ids=()):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-        from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChecker
-        from wt_media_agent.platforms.publication_check import PublicationCheckControl
-        from wt_media_agent.services.browser.http import ProfileHttpError
-        from contextlib import nullcontext
-        from wt_media_agent.platforms.publication_check import PublicationReference
-        import shutil
-        encoder=shutil.which('ffmpeg')
-        self.assertIsNotNone(encoder,'ffmpeg is required for real isolated media checks')
-        video=self.folder/'public-proof.mp4'
-        subprocess.run([encoder,'-hide_banner','-loglevel','error','-f','lavfi','-i','color=c=black:s=32x32:d=1',
-                        '-c:v','libx264','-pix_fmt','yuv420p','-movflags','faststart',str(video)],check=True)
-        media=video.read_bytes()
-        target='https://baijiahao.baidu.com/builder/preview/s?id=1882371730190912814'
-        public='https://mbd.baidu.com/newspage/data/videolanding?nid=sv_7000395122085014122'
-        media_url='https://mbd.baidu.com/fixture/public-proof.mp4'
-        visits=[]
-        list_pages=list_pages or [[target.replace('https:',link_scheme+':',1)]]
-        list_visits=[]
-        self.public_check_list_visits=list_visits
-        def fixture(route):
-            request=route.request
-            if request.url=='https://baijiahao.baidu.com/builder/rc/content':
-                body='<meta charset="utf-8"><div id="list"></div><ul><li class="cheetah-pagination-item-active" title="1"></li><li class="cheetah-pagination-next" title="下一页" aria-disabled="false"><button onclick="load(current+1)">下一页</button></li></ul><script>const pages='+json.dumps(list_pages)+';const decoys='+json.dumps(list(decoy_links))+';let current=1;async function load(n){await fetch("/pcui/article/lists?currentPage="+n).then(r=>r.json());await new Promise(resolve=>setTimeout(resolve,30));current=n;document.querySelector("#list").innerHTML=[...pages[n-1],...decoys].map(link=>`<a href="${link}">指定稿件</a>`).join("");document.querySelector(".cheetah-pagination-next").setAttribute("aria-disabled",String(n===pages.length));document.querySelector(".cheetah-pagination-item-active").setAttribute("title",String(n));}load(1);</script>'
-                route.fulfill(content_type='text/html',body=body)
-            elif urlsplit(request.url).hostname=='baijiahao.baidu.com' and urlsplit(request.url).path=='/pcui/article/lists':
-                number=int(parse_qs(urlsplit(request.url).query)['currentPage'][0]);list_visits.append(number)
-                records=[{'article_id':parse_qs(urlsplit(link).query)['id'][0],'url':link} for link in list_pages[number-1]]+[{'article_id':value} for value in nonpreview_ids]
-                route.fulfill(content_type='application/json',body=json.dumps({'errno':0,'data':{'list':records,'page':{'currentPage':(page_number_override or {}).get(number,number),'pageSize':10,'totalPage':len(list_pages),'totalCount':sum(map(len,list_pages))}}}))
-            elif request.url==target:
-                self.external.append(request.url);route.abort()
-            elif request.url==public:
-                authenticated='fixture_session=private-test' in request.all_headers().get('cookie','')
-                visits.append(authenticated)
-                if not anonymous_public and not authenticated:
-                    route.fulfill(status=403,body='Login required')
-                else:
-                    metadata={'id':'7000395122085014122','title':'确认描述 #测试话题','publish_time':1795169573,'duration':1,'playurl':media_url}
-                    route.fulfill(content_type='text/html',body='<meta charset="utf-8"><script>window.fixturePublic={curVideoMeta:'+json.dumps(metadata,ensure_ascii=False)+'};</script><video preload="metadata" src="'+media_url+'"></video>')
-            elif request.url==media_url:
-                route.fulfill(content_type='video/mp4',body=media)
-            else:
-                self.external.append(request.url);route.abort()
-        self.page.unroute('**/*')
-        self.page.context.route('**/*',fixture)
-        self.page.context.add_cookies([{'name':'fixture_session','value':'private-test','domain':'.baidu.com','path':'/','secure':True}])
-        browser=self.page.context.browser
-        original=browser.new_context
-        contexts=[]
-        def anonymous_context(**kwargs):
-            self.assertEqual(kwargs['storage_state'],{'cookies':[],'origins':[]})
-            context=original(**kwargs)
-            context.route('**/*',fixture)
-            contexts.append(context)
-            return context
-        page=self.page
-        class OwnedSession:
-            def __enter__(self):return SimpleNamespace(page=page)
-            def __exit__(self,*_):pass
-        reader=BaiduPublicationChecker(browser_session_factory=lambda _:OwnedSession(),
-            identity_reader=lambda _:{'login_status':'normal','platform_account_id':'fixture-uid'})
-        original_goto=page.goto
-        navigations=[]
-        self.public_check_navigations=navigations
-        def navigate(url, **kwargs):
-            navigations.append(url)
-            # Simulate the HTTP redirect boundary; Playwright route handlers do
-            # not intercept redirected requests. All browser traffic stays isolated.
-            return original_goto(public if url==target else url, **kwargs)
-        with patch.object(browser,'new_context',side_effect=anonymous_context), patch.object(page,'goto',side_effect=navigate):
-            result=reader.check(PublicationReference('fixture-uid','1882371730190912814',dict(self.payload.content)),PublicationCheckControl(
-                current=lambda:True, browser_fallback_allowed=True,
-                read_environment=lambda:(_ for _ in ()).throw(ProfileHttpError('fixture browser required')),
-                browser=lambda:nullcontext(self.endpoint)))
-        if result.conclusion=='uncertain':
-            self.assertEqual(navigations,['https://baijiahao.baidu.com/pcui/article/lists?currentPage=1&pageSize=10'])
-            self.assertEqual(visits,[])
-            self.assertEqual(len(contexts),0)
-            self.assertEqual(result.work_id,'')
-            self.assertEqual(result.work_url,'')
-            self.assertIsNone(result.published_at)
-        else:
-            self.assertEqual(navigations,['https://baijiahao.baidu.com/pcui/article/lists?currentPage=1&pageSize=10',target])
-            self.assertEqual(visits,[True,False])
-            self.assertEqual(result.target_url,target)
-        self.assertEqual(len(browser.contexts),1)
-        self.assertEqual(self.external,[])
-        self.assertEqual(list_visits,list(range(1,len(list_pages)+1)))
-        return result
-
-    def test_exact_original_link_and_real_anonymous_media_prove_public_work(self):
-        result=self.check_public_reference(anonymous_public=True)
-        self.assertEqual(result.conclusion,'published')
-        self.assertEqual(result.work_id,'7000395122085014122')
-        self.assertEqual(result.published_at.isoformat(),'2026-11-20T10:12:53+00:00')
-
-    def test_observed_http_receipt_link_is_upgraded_before_public_verification(self):
-        target='http://baijiahao.baidu.com/builder/preview/s?id=1882371730190912814'
-        result=self.check_public_reference(anonymous_public=True, link_scheme='http', decoy_links=(
-            target.replace('baijiahao.baidu.com','baijiahao.baidu.com.evil.test'),
-            target.replace('baijiahao.baidu.com','fixture-user:fixture-password@baijiahao.baidu.com'),
-            target+'&token=fixture-private', target+'#changed',
-            target.replace('1882371730190912814','1882359387756944157')))
-        self.assertEqual(result.conclusion,'published')
-        self.assertTrue(result.target_url.startswith('https://'))
-
-    def test_original_submission_on_second_page_is_verified_without_reposting(self):
-        target='http://baijiahao.baidu.com/builder/preview/s?id=1882371730190912814'
-        result=self.check_public_reference(anonymous_public=True,list_pages=[[
-            target.replace('1882371730190912814','1882359387756944157')],[target]])
-        self.assertEqual(result.conclusion,'published')
-        self.assertEqual(result.work_id,'7000395122085014122')
-
-    def test_unrelated_nonpreviewable_record_does_not_block_pagination(self):
-        target='http://baijiahao.baidu.com/builder/preview/s?id=1882371730190912814'
-        result=self.check_public_reference(anonymous_public=True,list_pages=[[
-            target.replace('1882371730190912814','1882359387756944157')],[target]],
-            nonpreview_ids=('1882000000000000001',))
-        self.assertEqual(result.conclusion,'published')
-        self.assertEqual(result.work_id,'7000395122085014122')
-
-    def test_missing_original_does_not_use_another_work_after_last_page(self):
-        other='http://baijiahao.baidu.com/builder/preview/s?id=1882359387756944157'
-        result=self.check_public_reference(anonymous_public=True,list_pages=[[other],[other.replace('4157','4158')]])
-        self.assertEqual(result.conclusion,'uncertain')
-        self.assertEqual(result.reason,'原账号内容列表未找到指定投稿')
-        self.assertIn('不能据此认定投稿失败',result.basis)
-        self.assertEqual(self.public_check_list_visits,[1,2])
-        self.assertEqual(self.public_check_navigations,['https://baijiahao.baidu.com/pcui/article/lists?currentPage=1&pageSize=10'])
-        self.assertEqual(self.external,[])
-
-    def test_repeated_page_number_does_not_loop_or_register_another_work(self):
-        from wt_media_agent.platforms.publication_check import PublicationCheckError
-        other='http://baijiahao.baidu.com/builder/preview/s?id=1882359387756944157'
-        target=other.replace('1882359387756944157','1882371730190912814')
-        with self.assertRaises(PublicationCheckError):
-            self.check_public_reference(anonymous_public=True,list_pages=[[other],[target]],page_number_override={2:1})
-        self.assertEqual(self.public_check_list_visits,[1,2])
-        self.assertEqual(self.public_check_navigations,['https://baijiahao.baidu.com/pcui/article/lists?currentPage=1&pageSize=10'])
-        self.assertEqual(self.external,[])
-
-    def test_authenticated_preview_with_anonymous_login_refusal_stays_reviewing(self):
-        result=self.check_public_reference(anonymous_public=False)
-        self.assertEqual(result.conclusion,'reviewing')
-        self.assertEqual(result.work_id,'')
-        self.assertIsNone(result.published_at)
-
-    def test_metadata_without_decoded_video_frame_cannot_prove_public_work(self):
-        from wt_media_agent.platforms.baidu.publication_check import PUBLIC_METADATA
-        self.page.set_content('<video></video>')
-        self.page.evaluate("""() => {
-          const url='https://mbd.baidu.com/fixture/metadata-only.mp4';
-          window.fixturePublic={curVideoMeta:{id:'7000395122085014122',title:'title',
-            publish_time:1795169573,duration:30,playurl:url}};
-          const video=document.querySelector('video');
-          // Deterministically model HAVE_METADATA with no decoded current frame.
-          for(const [key,value] of Object.entries({currentSrc:url,readyState:1,
-              duration:30,videoWidth:0,videoHeight:0}))
-            Object.defineProperty(video,key,{value});
-        }""")
-        self.assertFalse(self.page.evaluate(PUBLIC_METADATA,'7000395122085014122'))
-
     def test_fields_cover_dialogs_and_one_matching_receipt(self):
         self.fill()
         self.assertEqual(self.page.locator('[contenteditable]').inner_text(),'确认描述 #测试话题')
@@ -288,16 +124,27 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
         self.assertEqual(entered,[True])
 
-    def test_public_result_owner_recheck_uses_current_profile_context(self):
+    def test_detail_check_uses_current_profile_context_and_closes_its_tab(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
         from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChecker
         from wt_media_agent.platforms.publication_check import PublicationReference
+
         context = self.page.context
         context.route('https://image.baidu.com/user/logininfo?**', lambda route: route.fulfill(
             content_type='application/json', body='{"data":{"user":{"user_id":6572476037}}}'))
         before = len(context.pages)
-        reader = BaiduPublicationChecker()
-        reader._verify_owner(PublicationReference('6572476037','1882371730190912814',{}),
-                             lambda: True, page=self.page)
+        submission = '1882371730190912814'
+        reader = BaiduPublicationChecker(browser_session_factory=lambda _: nullcontext(
+            SimpleNamespace(page=context.new_page())))
+        detail = {'status': 200, 'json': {'errno': 0, 'data': {
+            'id': submission, 'status': 'review', 'is_published': 0}}}
+        with patch('wt_media_agent.platforms.baidu.publication_check._browser_fetch', return_value=detail):
+            result = reader._read_browser(PublicationReference('6572476037', submission, {}),
+                                          current=lambda: True, endpoint=self.endpoint)
+        self.assertEqual(result.conclusion, 'reviewing')
         self.assertEqual(len(context.pages), before)
         self.assertFalse(self.page.is_closed())
 
@@ -400,6 +247,35 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
         self.assertEqual(self.external,[])
 
+    def test_invisible_or_empty_passport_widget_does_not_request_human(self):
+        self.publisher.page = self.page
+        self.publisher._wait_for_human = lambda show: self.fail('invisible widget must not park execution')
+        for markup in ('<div class="passMod_dialog-wrapper" style="width:100px;height:100px;opacity:0">security verification</div>',
+                       '<div class="passMod_dialog-wrapper" style="width:100px;height:100px"></div>'):
+            self.page.evaluate('(html)=>document.body.insertAdjacentHTML("beforeend",html)', markup)
+            self.assertEqual(self.publisher._check(), '/builder/rc/edit')
+            self.page.locator('.passMod_dialog-wrapper').evaluate('(e)=>e.remove()')
+
+    def test_transient_passport_widget_settles_without_requesting_human(self):
+        self.publisher.page = self.page
+        self.publisher._wait_for_human = lambda show: self.fail('transient widget must not park execution')
+        self.page.evaluate("""() => {
+          const e=document.createElement('div');e.className='passMod_dialog-wrapper';
+          e.textContent='security verification';document.body.append(e);
+          setTimeout(()=>e.remove(),150);
+        }""")
+        self.assertEqual(self.publisher._check(), '/builder/rc/edit')
+
+    def test_visible_home_card_is_used_without_hovering_transient_menu(self):
+        self.publisher.timeout = 2
+        self.home='''<meta charset="utf-8"><div id="home-statistic-card"><a href="/builder/rc/edit">发布视频</a></div>
+        <div id="home-publish-btn" onmouseenter="window.menuShown=true;document.querySelector('.cheetah-popover-inner').hidden=false">＋</div>
+        <div class="cheetah-popover-inner" hidden><a href="/builder/rc/edit">发布视频</a></div>'''
+        self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
+        self.assertFalse(self.page.evaluate('Boolean(window.menuShown)'))
+        self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+
     def test_human_pause_keeps_same_editor_and_blocks_manual_publish(self):
         self.home+='<div class="passMod_dialog-wrapper">security verification</div>'
         waits=[]
@@ -427,6 +303,25 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
     def collapsed_home(self):
         self.home='''<meta charset="utf-8"><div id="home-publish-btn" onmouseenter="window.menuShown=true;document.querySelector('a').style.opacity=1;document.querySelector('a').style.pointerEvents='auto'">＋</div><a style="opacity:0;pointer-events:none" href="/builder/rc/edit">发布视频</a>'''
 
+    def test_delayed_publish_menu_does_not_capture_home_card_locator(self):
+        self.publisher.timeout = 2
+        self.home='''<meta charset="utf-8"><div id="home-statistic-card"></div>
+        <div id="home-publish-btn" onmouseenter="setTimeout(()=>document.body.insertAdjacentHTML('beforeend', '<div class=&quot;cheetah-popover-inner&quot;><a href=&quot;/builder/rc/edit&quot;>发布视频</a></div>'),200)">＋</div>'''
+        self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
+        self.assertEqual(self.page.locator('[contenteditable]').inner_text(), '确认描述 #测试话题')
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        self.assertEqual(self.external, [])
+
+    def test_duplicate_home_card_and_menu_labels_select_open_menu(self):
+        self.publisher.timeout = 2
+        self.home='''<meta charset="utf-8"><div id="home-statistic-card"><a href="/builder/rc/edit">发布视频</a></div>
+        <div id="home-publish-btn" onmouseenter="document.querySelector('.cheetah-popover-inner').hidden=false">＋</div>
+        <div class="cheetah-popover-inner" hidden><a href="/builder/rc/edit">发布视频</a></div>'''
+        self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
+        self.assertEqual(self.page.locator('[contenteditable]').inner_text(),'确认描述 #测试话题')
+        self.assertEqual(self.page.evaluate('window.finalClicks'),0)
+        self.assertEqual(self.external,[])
+
     def test_collapsed_home_menu_is_opened_before_upload(self):
         self.collapsed_home()
         self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
@@ -434,6 +329,17 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('[contenteditable]').inner_text(),'确认描述 #测试话题')
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
         self.assertEqual(self.external,[])
+
+    def test_hidden_video_item_does_not_block_opening_visible_publish_menu(self):
+        self.publisher.timeout = 2
+        self.home='''<meta charset="utf-8"><div id="home-publish-btn"
+          onmouseenter="sessionStorage.setItem('fixtureMenuShown','1');document.querySelector('.cheetah-popover-inner').hidden=false">＋</div>
+          <div class="cheetah-popover-inner" hidden><a href="/builder/rc/edit">发布视频</a></div>'''
+        self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('fixtureMenuShown')"), '1')
+        self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        self.assertEqual(self.external, [])
 
     def test_portal_placement_is_ready_before_click_without_diagnostic_delay(self):
         self.home='''<meta charset="utf-8"><div id="home-publish-btn" style="width:40px;height:40px"

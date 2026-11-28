@@ -27,6 +27,7 @@ class StorageMigrationTest(unittest.TestCase):
                     "0004_task_recovery_outbox",
                     "0005_scoped_orm",
                     "0006_publication_draft",
+                    "0007_account_session_cache",
                 ],
             )
             self.assertEqual(second, [])
@@ -57,6 +58,7 @@ class StorageMigrationTest(unittest.TestCase):
                         "0004_task_recovery_outbox",
                     "0005_scoped_orm",
                     "0006_publication_draft",
+                        "0007_account_session_cache",
                     ],
                 )
 

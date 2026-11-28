@@ -8,6 +8,7 @@ class ProfileOperationBusy(RuntimeError):
 class ProfileOperations:
     def __init__(self, *, occupied=lambda profile_id: False):
         self.occupied=occupied
+        self.close_occupied = None
         self._mutex=Lock()
         self._active=set()
 
@@ -26,9 +27,10 @@ class ProfileOperations:
                 self._active.remove(profile_id)
 
     @contextmanager
-    def acquire(self, profile_id):
+    def acquire(self, profile_id, *, closing=False):
         with self.registration(profile_id):
-            if self.occupied(profile_id):
+            occupied = (self.close_occupied or self.occupied) if closing else self.occupied
+            if occupied(profile_id):
                 raise ProfileOperationBusy('Profile has an unresolved operation')
             yield
 

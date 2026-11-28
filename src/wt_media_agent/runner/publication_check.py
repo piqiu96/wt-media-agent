@@ -2,14 +2,15 @@
 from __future__ import annotations
 import logging
 from datetime import timezone
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 from typing import Mapping
 from wt_media_agent.platforms.publication_check import PublicationCheckError, PublicationReference, PublicWorkObservation, PublicationCheckControl
-from wt_media_agent.services.browser.session import BrowserSession, ProfileReadSession
+from wt_media_agent.services.browser.session import BrowserSession, ProfileReadSession, ProfileWindowOccupied
 from wt_media_agent.storage.publication_check import PublicationCheckStore
-from wt_media_agent.clients.cloud.errors import CloudError, StaleAttemptError
+from wt_media_agent.storage.publication import publication_content
+from wt_media_agent.clients.cloud.errors import CloudError, CloudUnavailableError, StaleAttemptError
 
 logger = logging.getLogger(__name__)
 
@@ -17,8 +18,10 @@ def _identity(value):
     return isinstance(value, str) and value.isascii() and value.isdecimal() and str(int(value)) == value and 0 < int(value) < 2**64
 
 class PublicationCheckJob:
-    def __init__(self, cloud, bitbrowser, journal, checker_factory, *, cloud_env, capacity=None, records=None, admission_guard=None):
+    def __init__(self, cloud, bitbrowser, journal, checker_factory, *, cloud_env, capacity=None, records=None, admission_guard=None, session_cache=None, task_logs=None):
         self.cloud = cloud
+        self.session_cache = session_cache
+        self.task_logs = task_logs
         self.bitbrowser = bitbrowser
         self.profile_operations = journal.profile_operations
         self.publication_occupied = journal.profile_operations.occupied
@@ -43,7 +46,7 @@ class PublicationCheckJob:
         if (not all(_identity(value) for value in identities)
                 or task.get('operator_id') != user or attempt.get('executor_user_id') != user
                 or attempt.get('publication_id') != task['id'] or task.get('current_attempt_id') != attempt['id']
-                or task.get('status') != 'reviewing' or task.get('platform') != 'baidu'
+                or task.get('status') != 'reviewing' or task.get('platform') not in ('baidu', 'bilibili') or source.get('platform', 'baidu') != task.get('platform')
                 or task.get('revision') != claim['expected_revision']
                 or attempt['profile_id'] != source['profile_id']
                 or not isinstance(source.get('platform_uid'), str) or not source['platform_uid']
@@ -66,11 +69,12 @@ class PublicationCheckJob:
         if not _identity(claim.get('reservation_id')) or claim.get('reservation_state') != 'active':
             raise ValueError('original check reservation required')
         safe_source = {key: source[key] for key in ('profile_id', 'bit_profile_id', 'bit_main_user_id', 'platform_uid')}
-        safe_source['content'] = {key: source['content'].get(key, '') for key in ('description', 'topics', 'declaration')}
+        safe_source['content'] = publication_content(task['platform'], dict(source['content']))
+        if task['platform']=='bilibili': safe_source['platform']='bilibili'
         return dict(reservation_id=claim['reservation_id'], reservation_state='active', generation=claim['generation'],
             expected_revision=claim['expected_revision'], browser_fallback_allowed=claim.get('browser_fallback_allowed', False),
             task={key: task.get(key) for key in ('id', 'operator_id', 'status', 'platform', 'revision', 'current_attempt_id',
-                'platform_account_uid', 'platform_submission_id', 'target_url')},
+                'platform_account_uid', 'platform_submission_id', 'target_url', 'media_account_id', 'check_requested_at')},
             attempt={**{key: attempt[key] for key in ('id', 'publication_id', 'executor_user_id', 'profile_id')}, 'input_snapshot': safe_source})
 
     @staticmethod
@@ -111,6 +115,9 @@ class PublicationCheckJob:
             return
         if not self._ack_matches(ack, claim):
             raise ValueError('original check settlement acknowledgement differs')
+        if self.task_logs is not None and not packet.get('release_only'):
+            self.task_logs.append(user, claim['task']['id'], claim['attempt']['id'],
+                                  'Cloud 已确认核验结果', label=f"核验 #{claim['generation']}")
         self._change(user, state, 'settled')
 
     def tick(self, token, user, *, current, recovery_only=False):
@@ -137,7 +144,7 @@ class PublicationCheckJob:
                     except CloudError:
                         # A current same-owner replacement session can only settle this
                         # never-opened local reservation, not inherit the old work grant.
-                        return self._read(token, user, state, lambda: False, recovering=True)
+                        return self._read(token, user, state, lambda: False)
                     if replay and replay.get('reservation_state') == 'released':
                         if not self._ack_matches(replay, state['claim']):
                             raise ValueError('replayed check acknowledgement differs')
@@ -148,8 +155,9 @@ class PublicationCheckJob:
                     except (ValueError, TypeError, AttributeError):
                         original = None
                     if original != state['claim']:
-                        return self._read(token, user, state, lambda: False, recovering=True)
-                return self._read(token, user, state, current, recovering=True)
+                        return self._read(token, user, state, lambda: False)
+                    return self._read(token, user, state, current, api_first=replay.get('independent_profile_read') is True)
+                return self._read(token, user, state, current)
             if not current():
                 return
             failure = None
@@ -185,14 +193,52 @@ class PublicationCheckJob:
             if failure is not None:
                 raise failure
             if accepted:
-                return self._read(token, user, self.records.get(self.cloud_env, user), current, recovering=False)
+                return self._read(token, user, self.records.get(self.cloud_env, user), current,
+                    api_first=claim.get('independent_profile_read') is True)
         finally:
             self._lock.release()
 
-    def _read(self, token, user, state, current, *, recovering):
+    def _progress(self, token, claim, stage):
+        task_id = claim['task']['id']
+        logger.info('publication check task_id=%s generation=%s stage=%s', task_id, claim['generation'], stage)
+        try:
+            self.cloud.report_publication_check_progress(token, task_id, claim['reservation_id'], claim['generation'], stage)
+        except (CloudError, CloudUnavailableError):
+            logger.info('publication check progress unavailable task_id=%s stage=%s', task_id, stage)
+
+    def _read(self, token, user, state, current, *, api_first=False):
         claim = state['claim']
         task, attempt, source = self._claim_identity(claim, user)
         profile_id = source['bit_profile_id']
+        label = ('人工核验' if task.get('check_requested_at') else '原稿核验') + f" #{claim['generation']}"
+
+        def task_log(message, level='INFO'):
+            if self.task_logs is not None:
+                self.task_logs.append(user, task['id'], attempt['id'], message, level=level, label=label)
+
+        callbacks = dict(log=task_log)
+        if self.session_cache is not None and task['platform'] == 'baidu' and task.get('media_account_id'):
+            scope = self.session_cache.scope(user, task['platform'], task['media_account_id'], profile_id)
+
+            def load_session():
+                try:
+                    return self.session_cache.load(scope)
+                except Exception as error:
+                    task_log(f'本机登录态读取失败：{type(error).__name__}', 'WARN')
+                    return None
+
+            def cache_action(action, value):
+                if current():
+                    try:
+                        action(scope, value)
+                    except Exception as error:
+                        task_log(f'本机登录态更新失败：{type(error).__name__}', 'WARN')
+
+            callbacks.update(load_session=load_session,
+                             confirm_session=lambda value: cache_action(self.session_cache.verify, value),
+                             discard_session=lambda value: cache_action(self.session_cache.discard, value),
+                             save_session=lambda value: cache_action(self.session_cache.save, value))
+        recovering_scene = state['phase'] == 'possible_open'
         def before_open():
             if not current() or not self._change(user, state, 'possible_open'):
                 raise PublicationCheckError('original check cannot open')
@@ -202,7 +248,17 @@ class PublicationCheckJob:
             if not self._change(user, state, 'possible_open', endpoint=endpoint):
                 raise PublicationCheckError('original check endpoint could not be recorded')
             state['endpoint'] = endpoint
-        resources = ProfileReadSession(self.bitbrowser, profile_id, before_open=before_open, opened=opened)
+        resources = ProfileReadSession(self.bitbrowser, profile_id, before_open=before_open, opened=opened, api_first=api_first,
+                                       reuse_existing=claim.get('baidu_untouched_publication') is True and task['platform'] == 'baidu')
+
+        @contextmanager
+        def browser():
+            task_log('使用原账号窗口进行核验')
+            if api_first:
+                self._progress(token, claim, 'browser')
+            with resources.browser() as endpoint:
+                yield endpoint
+
         observation = PublicWorkObservation('uncertain', '暂未完成指定稿件核验', '本轮未上传或投稿，保留原结果')
         disposition = 'not_opened'
         try:
@@ -213,10 +269,8 @@ class PublicationCheckJob:
                 actual = self.records.get(self.cloud_env, user)
                 if actual != state:
                     return
-                profiles = self.bitbrowser.scan_profiles().profiles
-                if len([p for p in profiles if p.bit_profile_id == profile_id and p.main_user_id == source['bit_main_user_id']]) != 1:
-                    return
-                if state['phase'] == 'possible_open':
+                if recovering_scene:
+                    self._verify_profile(profile_id, source['bit_main_user_id'])
                     if not current():
                         return
                     # Never open again. A missing original endpoint cannot prove socket closure.
@@ -226,24 +280,60 @@ class PublicationCheckJob:
                     resources.browser_used = True
                     disposition = 'closed'
                 elif not current():
-                    if self.bitbrowser.is_profile_closed(profile_id) is not True:
-                        return
-                    resources.closed = True
+                    if api_first or self.cloud.supports_independent_profile_read() is True:
+                        disposition = 'untouched'
+                    else:
+                        self._verify_profile(profile_id, source['bit_main_user_id'])
+                        if self.bitbrowser.is_profile_closed(profile_id) is not True:
+                            return
+                        resources.closed = True
                 else:
+                    if not api_first:
+                        self._verify_profile(profile_id, source['bit_main_user_id'])
                     reference = PublicationReference(source['platform_uid'], task['platform_submission_id'], dict(source['content']), task.get('target_url') or '')
-                    with resources:
-                        observation = self.checker_factory(task['platform'])().check(reference, PublicationCheckControl(
-                            current=current, browser_fallback_allowed=claim['browser_fallback_allowed'],
-                            read_environment=resources.read_environment, browser=resources.browser))
+                    task_log('开始本机 API 核验原稿')
+                    if api_first:
+                        self._progress(token, claim, 'api')
+                    try:
+                        if api_first:
+                            self._verify_profile(profile_id, source['bit_main_user_id'])
+                        with resources:
+                            observation = self.checker_factory(task['platform'])().check(reference, PublicationCheckControl(
+                                current=current, browser_fallback_allowed=claim['browser_fallback_allowed'],
+                                read_environment=resources.read_environment, browser=browser, **callbacks))
+                    except Exception as error:
+                        if not api_first or not current() or not (resources.untouched or resources.closed):
+                            raise
+                        occupied = isinstance(error, ProfileWindowOccupied)
+                        task_log('当前窗口正在使用，无法安全复用' if occupied else f'核验阻塞：{type(error).__name__}', 'ERROR')
+                        logger.info('publication check blocked task_id=%s error_type=%s', task['id'], type(error).__name__)
+                        observation = PublicWorkObservation('uncertain',
+                            '原账号窗口已打开，请关闭窗口后点击人工检验' if occupied
+                            else '原稿核验未完成，请检查原账号登录状态和本机连接后点击人工检验',
+                            '本轮未取得原稿的完整核验依据，保留平台审核中状态', lookup_result='blocked')
                     if resources.browser_used:
                         disposition = 'closed'
-                if not resources.closed:
+                    if resources.untouched:
+                        disposition = 'untouched'
+                        if (observation.conclusion == 'published' and task['platform'] == 'baidu'
+                                and claim.get('baidu_untouched_publication') is not True):
+                            observation = PublicWorkObservation('uncertain', '请升级云端后重新核验原稿',
+                                '当前云端无法接收未开窗的已发布回执', lookup_result='blocked')
+                if not resources.closed and disposition != 'untouched':
+                    task_log('等待确认本轮核验窗口已关闭', 'WARN')
+                    if api_first and current():
+                        self._progress(token, claim, 'close')
                     return
                 packet = self._release(claim, disposition)
-                if current() and not (recovering and state['phase'] == 'possible_open'):
-                    packet = self._observation(claim, source, observation, disposition, resources.browser_used)
+                if current() and not recovering_scene:
+                    task_log({'published': '已确认原稿公开', 'reviewing': '平台仍在审核'}.get(observation.conclusion, '原稿核验未完成'),
+                             'WARN' if observation.conclusion == 'uncertain' else 'INFO')
+                    packet = self._observation(claim, source, observation, disposition, resources.browser_used, api_first=api_first)
                 if self._change(user, state, 'packet', packet=packet):
                     state.update(phase='packet', packet=packet)
+                    if api_first and not packet.get('release_only'):
+                        self._progress(token, claim, 'report')
+                    task_log('正在回报原稿核验结果')
                     self._flush(token, user, state, current)
         except Exception as error:
             # Retain the original reservation on any unproven close/read/transport failure.
@@ -256,19 +346,28 @@ class PublicationCheckJob:
                 if location.tb_next is None:
                     break
                 location = location.tb_next
-            logger.info('publication check deferred error_type=%s failure_site=%s:%s:%s failure_path=%s',
-                type(error).__name__, Path(location.tb_frame.f_code.co_filename).name,
+            if api_first and state['phase'] == 'possible_open' and current():
+                self._progress(token, claim, 'close')
+            task_log(f'核验暂未完成：{type(error).__name__}', 'WARN')
+            logger.info('publication check deferred task_id=%s error_type=%s failure_site=%s:%s:%s failure_path=%s',
+                task['id'], type(error).__name__, Path(location.tb_frame.f_code.co_filename).name,
                 location.tb_frame.f_code.co_name, location.tb_lineno, '>'.join(failure_path))
 
+    def _verify_profile(self, profile_id, main_user_id):
+        profiles = self.bitbrowser.scan_profiles().profiles
+        matches = [p for p in profiles if p.bit_profile_id == profile_id and p.main_user_id == main_user_id]
+        if len(matches) != 1:
+            raise PublicationCheckError('original BitBrowser Profile identity differs')
+
     @staticmethod
-    def _observation(claim, source, observation, disposition, browser_used):
+    def _observation(claim, source, observation, disposition, browser_used, *, api_first=False):
         if not isinstance(observation, PublicWorkObservation) or observation.conclusion not in {'uncertain', 'reviewing', 'published'}:
             raise PublicationCheckError('unsupported public observation')
         public = observation.conclusion == 'published'
         value = {'attempt_id': claim['attempt']['id'], 'expected_revision': claim['expected_revision'],
             'conclusion': observation.conclusion, 'evidence': {
                 'platform_uid': source['platform_uid'], 'reason': observation.reason, 'basis': observation.basis,
-                'scene_closed': True, 'work_matched': observation.conclusion in {'reviewing', 'published'},
+                'scene_closed': disposition != 'untouched', 'work_matched': observation.conclusion in {'reviewing', 'published'},
                 'publicly_accessible': public, 'no_publishable_work': False}}
         if observation.conclusion in {'reviewing', 'published'}:
             value.update(platform_submission_id=observation.submission_id, target_url=observation.target_url)
@@ -280,6 +379,8 @@ class PublicationCheckJob:
         packet = dict(reservation_id=claim['reservation_id'], generation=claim['generation'], observation=value, profile_disposition=disposition)
         if observation.lookup_result:
             packet['lookup_result'] = observation.lookup_result
+        if api_first and observation.lookup_result == 'blocked' and not observation.retryable:
+            packet['retryable'] = False
         if browser_used:
             packet['browser_used'] = True
         return packet
