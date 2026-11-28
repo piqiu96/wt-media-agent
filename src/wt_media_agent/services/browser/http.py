@@ -83,7 +83,10 @@ class ProfileHttpSession:
                 value = response.json()
             except ValueError:
                 value = None
-            return {'status': response.status_code, 'json': value}
+            result = {'status': response.status_code, 'json': value}
+            if 300 <= response.status_code < 400:
+                result['location'] = response.headers.get('location', '')
+            return result
         except ProfileHttpError:
             raise
         except Exception:

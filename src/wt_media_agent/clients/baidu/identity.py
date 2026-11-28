@@ -54,7 +54,14 @@ def parse_baidu_identity(payload: object) -> dict[str, object]:
 def read_identity(fetch) -> dict[str, object]:
     """Use a supplied Profile HTTP or browser transport for the same protocol."""
     response = fetch(logininfo_url())
-    return parse_baidu_identity(response.get('json') if response.get('status') == 200 else None)
+    status, payload = response.get('status'), response.get('json')
+    if status == 401:
+        return parse_baidu_identity({'status': {'code': 1}})
+    if status == 429:
+        return {'login_status': 'rate_limited', 'platform_account_id': ''}
+    if status != 200 or not isinstance(payload, dict) or not {'status', 'data'}.intersection(payload):
+        return {'login_status': 'environment_error', 'platform_account_id': ''}
+    return parse_baidu_identity(payload)
 
 
 def identify_baidu(cookies: list[dict[str, object]]) -> dict[str, object]:

@@ -50,18 +50,30 @@ class BrowserSession:
                 pass  # Preserve the original platform failure for diagnosis.
 
 
+class ProfileWindowOccupied(RuntimeError):
+    pass
+
+
 class ProfileReadSession:
-    """Read resources for one closed Profile, under the caller's operation lock."""
-    def __init__(self, bitbrowser, profile_id, *, before_open=lambda: None, opened=lambda endpoint: None):
+    """Read the Profile under the caller's operation lock and own only scenes opened here."""
+    def __init__(self, bitbrowser, profile_id, *, before_open=lambda: None, opened=lambda endpoint: None, api_first=False, reuse_existing=False):
         self.bitbrowser = bitbrowser
         self.profile_id = profile_id
         self.closed = False
         self.browser_used = False
         self._opening_attempted = False
+        self._api_first = api_first
+        self._reuse_existing = reuse_existing
         self._before_open = before_open
         self._opened = opened
 
+    @property
+    def untouched(self):
+        return self._api_first and not self._opening_attempted
+
     def __enter__(self):
+        if self._api_first:
+            return self
         self.closed = self.bitbrowser.is_profile_closed(self.profile_id) is True
         if not self.closed:
             raise RuntimeError('original Profile is occupied')
@@ -74,6 +86,14 @@ class ProfileReadSession:
     def browser(self):
         if self._opening_attempted:
             raise RuntimeError('read browser cannot be reopened')
+        if self._api_first and self.bitbrowser.is_profile_closed(self.profile_id) is not True:
+            if self._reuse_existing:
+                endpoint = self.bitbrowser.current_profile_endpoint(self.profile_id)
+                if endpoint:
+                    self.browser_used = True
+                    yield endpoint  # Read only; the operator still owns the window.
+                    return
+            raise ProfileWindowOccupied('original Profile is occupied')
         def before_open():
             self._before_open()
             self._opening_attempted = True
@@ -87,6 +107,6 @@ class ProfileReadSession:
             self.closed = self.bitbrowser.close_profile_verified(self.profile_id, endpoint) is True
 
     def __exit__(self, exc_type, *_):
-        if exc_type is None and not self._opening_attempted:
+        if exc_type is None and not self._api_first and not self._opening_attempted:
             self.closed = False
             self.closed = self.bitbrowser.is_profile_closed(self.profile_id) is True

@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from wt_media_agent.clients.transfer.source import SourceStream
 from wt_media_agent.services.files.verified_download import download_verified, ResourceVerificationError
 
 
@@ -112,3 +113,54 @@ class VerifiedDownloadTests(unittest.TestCase):
             with self.assertRaises(ResourceVerificationError):download_verified(self.grant,self.target,current=lambda:active[0])
         self.assertFalse(self.target.exists())
         self.assertFalse(self.target.with_suffix('.part').exists())
+
+    def range_source(self, url, offset=0, *, end=None, timeout):
+        return SourceStream(io.BytesIO(self.body[offset:end + 1]), len(self.body), True, offset)
+
+    def test_parallel_regions_reassemble_the_frozen_bytes(self):
+        with patch('wt_media_agent.services.files.verified_download.PARALLEL_MIN_BYTES', 4), \
+             patch('wt_media_agent.services.files.verified_download.open_source', side_effect=self.range_source) as source:
+            download_verified(self.grant, self.target)
+        cuts = [len(self.body) * index // 4 for index in range(5)]
+        self.assertCountEqual(
+            [(call.args[1], call.kwargs['end']) for call in source.call_args_list],
+            [(start, stop - 1) for start, stop in zip(cuts, cuts[1:])],
+        )
+        self.assertEqual(self.target.read_bytes(), self.body)
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.target.with_suffix('.part').exists())
+
+    def test_parallel_download_falls_back_when_range_is_ignored(self):
+        def source(url, offset=0, *, end=None, timeout):
+            return SourceStream(io.BytesIO(self.body), len(self.body), end is None, offset)
+
+        with patch('wt_media_agent.services.files.verified_download.PARALLEL_MIN_BYTES', 4), \
+             patch('wt_media_agent.services.files.verified_download.open_source', side_effect=source) as opened:
+            download_verified(self.grant, self.target)
+        self.assertNotIn('end', opened.call_args.kwargs)
+        self.assertEqual(self.target.read_bytes(), self.body)
+
+    def test_failed_parallel_download_never_replaces_an_existing_file(self):
+        self.target.parent.mkdir()
+        self.target.write_bytes(b'previous')
+        for fault in ('short', 'corrupt', 'wrong_total'):
+            def source(url, offset=0, *, end=None, timeout):
+                data = self.body[offset:end + 1]
+                size = len(self.body)
+                if offset == 0:
+                    if fault == 'short':
+                        data = data[:-1]
+                    elif fault == 'corrupt':
+                        data = b'X' + data[1:]
+                    else:
+                        size += 1
+                return SourceStream(io.BytesIO(data), size, True, offset)
+
+            with self.subTest(fault=fault), \
+                 patch('wt_media_agent.services.files.verified_download.PARALLEL_MIN_BYTES', 4), \
+                 patch('wt_media_agent.services.files.verified_download.open_source', side_effect=source) as opened:
+                with self.assertRaises(ResourceVerificationError):
+                    download_verified(self.grant, self.target)
+                self.assertTrue(all('end' in call.kwargs for call in opened.call_args_list))
+            self.assertEqual(self.target.read_bytes(), b'previous')
+            self.assertFalse(self.target.with_suffix('.part').exists())

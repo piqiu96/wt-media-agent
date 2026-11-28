@@ -128,7 +128,7 @@ class BilibiliPublicationChecker:
             raise BilibiliPublicationError('original archive ownership unavailable')
         if type(attrs.get('no_public')) is not int or attrs['no_public'] != 0 or reference.content.get('bilibili', {}).get('visibility') != 'public':
             return PublicWorkObservation('uncertain', '稿件非公开可见，不能计为公开成功',
-                '原账号和原稿件已匹配，可见范围不满足公开结果要求', lookup_result='blocked')
+                '原账号和原稿件已匹配，可见范围不满足公开结果要求', lookup_result='blocked', retryable=False)
         if row['state'] == 0 and row.get('state_desc') == '开放浏览':
             return None  # Requires an independent anonymous media proof.
         state = row.get('state_desc', '')
@@ -138,7 +138,7 @@ class BilibiliPublicationChecker:
         if rejected or any(word in state for word in ('退回', '未通过', '锁定', '删除', '不适宜')):
             reason = str(rejected or state).replace('\r', ' ').replace('\n', ' ')[:200]
             return PublicWorkObservation('uncertain', '原稿件未通过，请到原任务处理',
-                '原账号和原稿件已匹配；平台反馈：' + reason + '；不重新投稿', lookup_result='blocked')
+                '原账号和原稿件已匹配；平台反馈：' + reason + '；不重新投稿', lookup_result='blocked', retryable=False)
         if any(word in state for word in ('审核', '转码', '处理中')):
             return PublicWorkObservation('reviewing', '原稿件仍在平台处理中',
                 '原账号、稿件ID和标题已匹配；平台状态：' + state[:100],

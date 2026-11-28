@@ -86,7 +86,7 @@ class PublicationPreparation:
         self._fresh.add(identity.key)
         return value,identity
 
-    def prepare(self, token: str, claim, identity: ExecutionIdentity, *, current=lambda: True) -> PreparedPublication:
+    def prepare(self, token: str, claim, identity: ExecutionIdentity, *, current=lambda: True, task_log=lambda message, level="INFO": None) -> PreparedPublication:
         if identity.key not in self._fresh:
             raise JournalConflict('preparation requires a fresh claim in this process')
         self._fresh.remove(identity.key)
@@ -116,12 +116,21 @@ class PublicationPreparation:
         resources=(('video',video),('cover',cover),(secondary,secondary_cover))
         for name, target in sorted(resources,key=lambda item:grants[item[0]]['size']):
             check_current()
-            download_verified(grants[name],target,current=current,deadline=deadline)
+            label = {'video': '成片', 'cover': '发布封面', 'portrait_cover': '竖版封面', 'space_cover': '空间封面'}[name]
+            started = time.monotonic()
+            task_log(f'开始检查或下载{label}（{grants[name]["size"]} 字节）')
+            try:
+                download_verified(grants[name],target,current=current,deadline=deadline)
+            except Exception as error:
+                task_log(f'{label}下载或校验失败，耗时 {time.monotonic() - started:.2f} 秒（{type(error).__name__}）', 'ERROR')
+                raise
+            task_log(f'{label}准备完成，耗时 {time.monotonic() - started:.2f} 秒')
         check_current()
         with self.journal.profile_operations.registration(identity.bit_profile_id):
             if not self.journal.profile_available(identity):
                 raise JournalConflict('Profile has another unresolved local holder')
             check_current()
+            task_log('打开原账号浏览器窗口')
             endpoint=self.bitbrowser.open_profile_with_devtools(identity.bit_profile_id)
         self._prepared.add(identity.key)
         return PreparedPublication(identity,video,cover,endpoint,

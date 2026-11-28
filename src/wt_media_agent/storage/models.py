@@ -1,5 +1,5 @@
 """The local storage schema. Business IDs never double as local primary keys."""
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from wt_media_agent.runtime.constants import TASK_TYPE_PUBLICATION, PublicationCheckpointStatus, DEFAULT_EXECUTION_TIMEOUT_SECONDS
 from wt_media_agent.utils.time import utc_now_iso
@@ -89,3 +89,15 @@ class PublicationDraftModel(Base):
     schema_version: Mapped[int] = mapped_column(Integer, default=1)
     revision: Mapped[int] = mapped_column(Integer)
     __table_args__ = (UniqueConstraint('environment', 'user_id', 'draft_type', name='uq_publication_draft_scope'), {'sqlite_autoincrement': True})
+
+
+class AccountSessionCacheModel(Base):
+    __tablename__ = 'account_session_cache'
+
+    environment: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    platform: Mapped[str] = mapped_column(Text, primary_key=True)
+    media_account_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    bit_profile_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    cookie_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    verified_at: Mapped[int] = mapped_column(Integer, index=True)

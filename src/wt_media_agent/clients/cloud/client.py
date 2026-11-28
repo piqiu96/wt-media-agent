@@ -13,6 +13,7 @@ from urllib import error as urlerror
 from urllib import request
 
 from wt_media_agent.runtime.constants import PUBLICATION_REPORT_OPERATIONS
+from wt_media_agent.clients.cloud.contract import supports_independent_profile_read
 from wt_media_agent.clients.cloud.errors import (
     AgentAuthError,
     CloudUnavailableError,
@@ -146,6 +147,17 @@ class CloudAgentClient:
         _check_release_ack(data, task_id, packet['attempt_id'], packet['generation'], packet['reservation_id'])
         return dict(data)
 
+    def supports_independent_profile_read(self) -> bool:
+        response = self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {})
+        return supports_independent_profile_read(_expect_data(response))
+
+    def report_publication_check_progress(self, token, task_id, reservation_id, generation, stage):
+        if stage not in {'api', 'browser', 'close', 'report'} or not all(_publication_identity(value) for value in (
+                task_id, reservation_id, generation)):
+            raise ValueError('invalid publication check progress')
+        _raise_on_failure(self._transport('POST', f'/api/v1/cloud-agent/publication-task/{task_id}/check/progress',
+            {'reservation_id': reservation_id, 'generation': generation, 'stage': stage}, _bearer(token)))
+
     def observe_publication(self, token: str, task_id: str, packet: dict):
         for value in (task_id, packet.get('generation'), packet.get('observation', {}).get('attempt_id'),
                       packet.get('observation', {}).get('expected_revision')):
@@ -174,6 +186,13 @@ class CloudAgentClient:
             raise ValueError('canonical task identity required')
         return dict(_expect_data(self._transport('POST',
             f'/api/v1/cloud-agent/publication-task/{task_id}/{operation}', packet, _bearer(token))))
+
+    def authorize_account_check(self, token, account_id, operation_id):
+        if not _publication_identity(account_id) or not isinstance(operation_id, str) or not operation_id:
+            raise ValueError('invalid account check scope')
+        return dict(_expect_data(self._transport('POST',
+            f'/api/v1/cloud-agent/media-accounts/{account_id}/check/authorize',
+            {'operation_id': operation_id}, _bearer(token))))
 
     def original_publication_attempt(self, token: str, task_id: str, attempt_id: str):
         for value in (task_id, attempt_id):

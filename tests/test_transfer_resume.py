@@ -195,7 +195,7 @@ class CheckpointColumnTest(unittest.TestCase):
 
         self.assertEqual(
             [item.version for item in applied],
-            ["0003_transfer_resume", "0004_task_recovery_outbox", "0005_scoped_orm", "0006_publication_draft"],
+            ["0003_transfer_resume", "0004_task_recovery_outbox", "0005_scoped_orm", "0006_publication_draft", "0007_account_session_cache"],
         )
         stored = CheckpointStore(Database(self.db_path), user_id=lambda:"3").get_checkpoint("old-1", task_type="publish")
         assert stored is not None

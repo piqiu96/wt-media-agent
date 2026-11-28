@@ -191,6 +191,9 @@ class BitBrowserClient:
         if endpoint:
             return endpoint
         # Read back an already opening/running target instead of reopening it.
+        return self.current_profile_endpoint(profile_id)
+
+    def current_profile_endpoint(self, profile_id: str) -> str:
         ports = self._check_success(self._post("/browser/ports", {"ids": [profile_id]}))
         try:
             port = int(ports.get(profile_id) or 0)

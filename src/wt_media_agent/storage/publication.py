@@ -164,10 +164,14 @@ def _publication_profile_occupied(session, profile_id, exclude=None):
     return session.scalar(query.limit(1)) is not None
 
 
-def _check_profile_occupied(session, profile_id, exclude=None):
+def _check_profile_occupied(session, profile_id, exclude=None, *, closing=False):
     for row in session.scalars(select(AgentMetadata).where(AgentMetadata.key.startswith('publication.check.'))):
         state = json.loads(row.value)
         if exclude == (row.key, state['request_key']):
+            continue
+        # An active check holds a reservation but has not attempted a browser
+        # open. Only an explicit local close may pass this waiting reservation.
+        if closing and state['phase'] == 'active' and 'endpoint' not in state:
             continue
         if state['phase'] != 'settled' and state.get('claim', {}).get('attempt', {}).get('input_snapshot', {}).get('bit_profile_id') == profile_id:
             return True

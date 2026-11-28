@@ -61,7 +61,7 @@ from wt_media_agent.runtime.environment import (
     RuntimeEnvironmentCollector,
 )
 from wt_media_agent.runtime.logging import begin_operation, end_operation
-from wt_media_agent.runtime.agent_token import AgentToken
+from wt_media_agent.runtime.agent_token import AgentToken, routing_user_id
 
 #: Spelled out rather than `__name__`. `scripts/verify-health.sh` and
 #: `bin/control.sh` both run this module with `-m`, where `__name__`
@@ -96,6 +96,8 @@ class LocalApiServer:
         save_directories: Optional[SaveDirectoryStore] = None,
         publication_draft: Optional[PublicationDraftStore] = None,
         publication_job=None,
+        session_cache=None,
+        publication_logs=None,
         agent_token: Optional[AgentToken] = None,
         cloud_agent: Optional[CloudAgentClient] = None,
         auth_token: str = "",
@@ -117,6 +119,8 @@ class LocalApiServer:
         self.save_directories = save_directories
         self.publication_draft = publication_draft
         self.publication_job = publication_job
+        self.session_cache = session_cache
+        self.publication_logs = publication_logs
         # Desktop 通过本机路由写入 Token，任务循环读取同一个对象。没装配时
         # 如实回答不可用，而不是丢弃写入。
         self.agent_token = agent_token
@@ -432,7 +436,7 @@ class LocalApiServer:
             )
             return 502, {"error": {"code": "bitbrowser_response_error", "message": str(e)}}
 
-    @profile_operation("id")
+    @profile_operation("id", closing=True)
     def profile_close_response(self, body: dict[str, object]) -> tuple[int, dict[str, object]]:
         profile_id = body.get("id", "")
         if not profile_id:
@@ -480,6 +484,11 @@ class LocalApiServer:
             return 400, {"error": {"code": "profile_id_required"}}
         try:
             self.bitbrowser.delete_profile(profile_id)
+            if self.session_cache is not None:
+                try:
+                    self.session_cache.discard_profile(profile_id)
+                except Exception as error:
+                    logger.warning('deleted profile session cleanup deferred error_type=%s', type(error).__name__)
             return 200, {"data": {"status": "deleted"}}
         except BitBrowserUnavailableError:
             return _bitbrowser_offline_response()
@@ -636,6 +645,24 @@ class LocalApiServer:
         expected_id = str(body.get("expected_platform_account_id", "")).strip()
         if not profile_id or platform not in {"bilibili", "baidu", "douyin"}:
             return 400, {"error": {"code": "account_check_input_invalid"}}
+        account_id = body.get('media_account_id')
+        operation_id = body.get('operation_id')
+        token = self.agent_token.get() if self.agent_token else None
+        user = routing_user_id(token)
+
+        def authorized():
+            if not user or not self.cloud_agent or self.agent_token.get() != token:
+                return False
+            try:
+                fact = self.cloud_agent.authorize_account_check(token, account_id, operation_id)
+            except Exception:
+                return False
+            return (fact.get('account_id'), fact.get('operation_id'), fact.get('bit_profile_id'),
+                    fact.get('platform'), fact.get('expected_platform_account_id', '')) == (
+                        account_id, operation_id, profile_id, platform, expected_id)
+
+        if account_id and not authorized():
+            return 409, {'error': {'code': 'account_check_scope_unconfirmed', 'message': '无法确认账号检查操作与当前窗口的绑定'}}
         devtools = ""
         try:
             devtools = self.bitbrowser.open_profile_with_devtools(profile_id)
@@ -666,6 +693,23 @@ class LocalApiServer:
             result["login_status"] = "account_mismatch"
             result["message"] = "当前窗口登录账号与媒体账号台账不一致"
         result["check_items"] = _build_account_check_items(result, bool(expected_id))
+        if account_id and not authorized():
+            return 409, {'error': {'code': 'account_check_scope_unconfirmed', 'message': '账号检查操作已变更，请重新检查'}}
+        if account_id and self.agent_token.get() == token:
+            result['session_cache_saved'] = False
+            try:
+                verified = account_cookie.scoped(cookies, platform) if result['login_status'] == 'normal' and result.get('platform_account_id') else []
+                if verified:
+                    result['verified_cookies'] = verified
+                if self.session_cache is not None:
+                    scope = self.session_cache.scope(user, platform, account_id, profile_id)
+                    if verified:
+                        self.session_cache.save(scope, verified)
+                        result['session_cache_saved'] = True
+                    elif result['login_status'] in ('expired', 'not_logged_in', 'account_mismatch'):
+                        self.session_cache.discard(scope)
+            except Exception as error:
+                logger.warning('account session cache update unavailable error_type=%s', type(error).__name__)
         return 200, {"data": result}
 
     @profile_operation("profile_id")
@@ -684,6 +728,32 @@ class LocalApiServer:
             return 400, {"error": {"code": "account_cookie_input_invalid", "message": "Cookie 格式或操作参数不正确"}}
         except Exception:
             return 502, {"error": {"code": "account_cookie_live_read_failed", "message": "无法读取窗口状态，请核实后继续"}}
+
+    def publication_logs_response(self, body):
+        token = self.agent_token.get() if self.agent_token else None
+        user = routing_user_id(token)
+        if not user or body.get('user_id', user) != user:
+            return 401, {'error': {'code': 'publication_logs_session_unavailable'}}
+        if self.publication_logs is None:
+            return 503, {'error': {'code': 'publication_logs_unavailable'}}
+        try:
+            action = body.get('action')
+            if action == 'list':
+                data = self.publication_logs.list(user)
+            elif action in ('read', 'metadata'):
+                data = self.publication_logs.read(user, body.get('task_id'), body.get('offset', 0),
+                                                  body.get('file_key', ''), metadata=action == 'metadata')
+            elif action == 'cleanup':
+                data = self.publication_logs.cleanup(token, user)
+            else:
+                raise ValueError('unknown operation')
+            if self.agent_token.get() != token:
+                return 401, {'error': {'code': 'publication_logs_session_unavailable'}}
+            return 200, {'data': data}
+        except (TypeError, ValueError):
+            return 400, {'error': {'code': 'publication_logs_input_invalid'}}
+        except OSError:
+            return 503, {'error': {'code': 'publication_logs_unavailable'}}
 
     @profile_operation("profile_id")
     def cookie_read_response(self, body):
@@ -935,6 +1005,9 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
             elif self.path == "/api/v1/proxy-assignment":
                 status, payload = api.proxy_assignment_response(self._read_body())
                 self._write_json(status, payload)
+            elif self.path == "/api/v1/publication-logs":
+                status, payload = api.publication_logs_response(self._read_body())
+                self._write_json(status, payload)
             elif self.path == "/api/v1/account-check":
                 status, payload = api.account_check_response(self._read_body())
                 self._write_json(status, payload)
@@ -1093,6 +1166,8 @@ def serve(
     save_directory_store: Optional[SaveDirectoryStore] = None,
     publication_draft: Optional[PublicationDraftStore] = None,
     publication_job=None,
+    session_cache=None,
+    publication_logs=None,
     agent_token: Optional[AgentToken] = None,
     cloud_agent: Optional[CloudAgentClient] = None,
     state: LocalAgentState,
@@ -1107,6 +1182,8 @@ def serve(
         save_directories=save_directory_store,
         publication_draft=publication_draft,
         publication_job=publication_job,
+        session_cache=session_cache,
+        publication_logs=publication_logs,
         agent_token=agent_token,
         cloud_agent=cloud_agent,
         auth_token=auth_token,

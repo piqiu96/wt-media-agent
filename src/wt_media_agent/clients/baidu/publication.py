@@ -1,6 +1,5 @@
 """Read-only Baidu publication protocol, request scope and observed links."""
 from urllib.parse import urlencode, parse_qs, urlsplit, urlunsplit
-import time
 import logging
 
 logger = logging.getLogger(__name__)
@@ -13,7 +12,8 @@ class BaiduPublicationClient:
     """Read-only Baidu protocol and request scope; no task or browser lifecycle."""
     def __init__(self, environment, *, session_factory=ProfileHttpSession):
         self.session = session_factory(environment,
-            allowed_endpoints={('baijiahao.baidu.com', '/pcui/article/lists'),
+            allowed_endpoints={('baijiahao.baidu.com', '/pcui/article/auditinfodetail'),
+                               ('baijiahao.baidu.com', '/builder/preview/s'),
                                ('image.baidu.com', '/user/logininfo')},
             cookie_domains={'baidu.com'},
             headers={'Referer': 'https://baijiahao.baidu.com/builder/rc/content'})
@@ -21,8 +21,11 @@ class BaiduPublicationClient:
     def read_identity(self):
         return read_identity(self.session.get_json)
 
-    def find_submission(self, submission_id, *, current):
-        return find_submission(self.session.get_json, submission_id, current=current)
+    def read_submission(self, submission_id):
+        return read_submission(self.session.get_json, submission_id)
+
+    def read_work_url(self, target, work_id):
+        return read_work_url(self.session.get_json, target, work_id)
 
     def close(self):
         self.session.close()
@@ -32,48 +35,35 @@ class BaiduPublicationApiError(RuntimeError):
     """The platform API did not provide a usable original-submission response."""
 
 
-def list_url(number):
-    return 'https://baijiahao.baidu.com/pcui/article/lists?' + urlencode({'currentPage': number, 'pageSize': 10})
+class BaiduPublicationRateLimited(BaiduPublicationApiError):
+    """A platform rate limit does not invalidate a previously verified session."""
 
-def find_submission(fetch, submission_id, *, current):
-    number, total = 1, None
-    deadline = time.monotonic() + 60
-    while current():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("platform list read exceeded its time budget")
-        response = fetch(list_url(number))
-        body = response.get('json')
-        if response.get('status') != 200 or not isinstance(body, dict) or type(body.get('errno')) is not int or body['errno'] != 0:
-            status = response.get('status')
-            errno = body.get('errno') if isinstance(body, dict) else None
-            logger.info('baidu_publication_list rejected http_status=%s errno=%s json_object=%s',
-                        status if type(status) is int else None,
-                        errno if type(errno) is int else None, isinstance(body, dict))
-            raise BaiduPublicationApiError()
-        data = body.get('data')
-        if not isinstance(data, dict) or not isinstance(data.get('page'), dict) or not isinstance(data.get('list'), list):
-            raise ValueError('platform list shape changed')
-        page, rows = data['page'], data['list']
-        count = page.get('totalPage')
-        if (type(page.get('currentPage')) is not int or page['currentPage'] != number
-                or type(count) is not int or count < 0 or (total is not None and count != total)
-                or (count < number and not (number == 1 and count == 0 and not rows))):
-            raise ValueError('platform pagination changed')
-        total = count
-        if not rows and number == 1 and count <= 1:
-            return None
-        ids = [r.get('article_id') if isinstance(r, dict) else None for r in rows]
-        if not rows or any(not isinstance(i, str) or not i.isascii() or not i.isdecimal() or i.startswith('0') for i in ids):
-            raise ValueError('platform record identity changed')
-        matches = [r for r in rows if r['article_id'] == submission_id]
-        if len(matches) > 1:
-            raise ValueError('ambiguous original record')
-        if matches:
-            return matches[0]
-        if number == total:
-            return None
-        number += 1
-    raise ValueError('publication identity changed')
+
+def read_submission(fetch, submission_id):
+    if not is_submission_id(submission_id):
+        raise BaiduPublicationApiError('invalid original submission ID')
+    url = 'https://baijiahao.baidu.com/pcui/article/auditinfodetail?' + urlencode({'article_id': submission_id})
+    response = fetch(url)
+    if response.get('status') == 429:
+        raise BaiduPublicationRateLimited('original submission query rate limited')
+    body = response.get('json')
+    data = body.get('data') if isinstance(body, dict) else None
+    errno = body.get('errno') if isinstance(body, dict) else None
+    if response.get('status') != 200 or type(errno) is not int or errno != 0 or not isinstance(data, dict):
+        logger.info('baidu_publication_detail rejected http_status=%s errno=%s', response.get('status'),
+                    errno if type(errno) is int else None)
+        raise BaiduPublicationApiError('original submission detail unavailable')
+    if data.get('id') != submission_id:
+        raise BaiduPublicationApiError('original submission detail ID differs')
+    return data
+
+
+def read_work_url(fetch, target, work_id):
+    response = fetch(target)
+    location = response.get('location')
+    if response.get('status') not in (301, 302, 303, 307, 308) or read_public_work_id(location) != work_id:
+        raise BaiduPublicationApiError('public redirect does not confirm the expected work ID')
+    return location
 
 
 def is_submission_id(value):
