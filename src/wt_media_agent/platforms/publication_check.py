@@ -27,6 +27,7 @@ class PublicWorkObservation:
     published_at: datetime | None = None
     lookup_result: str = ""
     retryable: bool = True
+    platform_cover_url: str = ""
 
 
 @dataclass(frozen=True)

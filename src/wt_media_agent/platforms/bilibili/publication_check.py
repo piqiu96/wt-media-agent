@@ -45,6 +45,19 @@ def verify_metadata(reference, data, *, now):
         return None
 
 
+def public_cover_url(data):
+    value = data.get('pic')
+    if not isinstance(value, str) or len(value) > 2048:
+        return ''
+    if value.startswith('//'):
+        value = 'https:' + value
+    elif value.startswith('http://'):
+        value = 'https://' + value[len('http://'):]
+    if not re.fullmatch(r'https://i[012]\.hdslb\.com/bfs/archive/[A-Za-z0-9_.-]+', value) or '..' in value:
+        return ''
+    return value
+
+
 def playback_urls(cid, request_url, body):
     url = urlsplit(request_url)
     if url.scheme != 'https' or url.netloc != 'api.bilibili.com' or parse_qs(url.query).get('cid') != [str(cid)]:
@@ -196,12 +209,14 @@ class BilibiliPublicationChecker:
                         observation = self._observation(reference, find_submission(fetch, reference.submission_id, current=control.current))
                         if observation is not None:
                             return observation
-                    stamp = self._anonymous_proof(page.context.browser, reference)
+                    proof = self._anonymous_proof(page.context.browser, reference)
                     self._verify_owner(endpoint, reference, control.current, page)
-                    if stamp:
+                    if proof:
+                        stamp, cover_url = proof
                         return PublicWorkObservation('published', '原稿件已公开且可匿名播放',
                             '原账号UID、原aid、标题及匿名页面媒体、CID和实际发布时间一致',
-                            reference.submission_id, target, reference.submission_id, target, stamp, lookup_result='found')
+                            reference.submission_id, target, reference.submission_id, target, stamp, lookup_result='found',
+                            platform_cover_url=cover_url)
                     return PublicWorkObservation('uncertain', '公开播放依据尚未齐全，请核实原稿件',
                         '平台后台显示开放浏览，但匿名媒体证据不完整；保留占用，不重新投稿', lookup_result='blocked')
                 finally:
@@ -264,7 +279,7 @@ class BilibiliPublicationChecker:
                     'uid': reference.platform_uid, 'bvid': data['bvid'], 'cid': data['cid'],
                     'title': reference.content['title'], 'duration': data['duration'], 'pubdate': data['pubdate'],
                     'media_urls':list(sources), 'blob_media_loaded':True}):
-                    return stamp
+                    return stamp, public_cover_url(data)
                 # A public player may defer both media requests and decoding
                 # until a user gesture. Start its normal playback control once;
                 # clicking never substitutes for the original CID/media proof.

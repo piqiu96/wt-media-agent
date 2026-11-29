@@ -376,6 +376,8 @@ class PublicationCheckJob:
                 raise PublicationCheckError('public check has no platform publication time')
             value.update(platform_work_id=observation.work_id, work_url=observation.work_url,
                 published_at=observation.published_at.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'))
+        if public and claim.get('platform_cover_supported') is True and observation.platform_cover_url:
+            value['platform_cover_url'] = observation.platform_cover_url
         packet = dict(reservation_id=claim['reservation_id'], generation=claim['generation'], observation=value, profile_disposition=disposition)
         if observation.lookup_result:
             packet['lookup_result'] = observation.lookup_result

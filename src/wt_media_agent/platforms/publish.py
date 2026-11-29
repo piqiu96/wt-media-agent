@@ -11,12 +11,18 @@ class PublicationInputError(RuntimeError):
 
 
 class PublicationTagRejected(PublicationInputError):
-    """A matched platform validation rejected one frozen tag; no upstream text."""
-    def __init__(self, position: int):
-        if type(position) is not int or not 1 <= position <= 10:
+    """The platform explicitly rejected configured tags; no upstream text."""
+    def __init__(self, position: int | None = None):
+        if position is not None and (type(position) is not int or not 1 <= position <= 10):
             raise ValueError('invalid tag position')
         self.position = position
-        super().__init__(f'平台未接受第{position}个标签，本次尚未投稿。请核对标签配置后重新安排发布。')
+        super().__init__(self.operator_message)
+
+    @property
+    def operator_message(self) -> str:
+        if self.position is None:
+            return 'B站未接受所有标签，本次尚未投稿。请调整标签后重新安排发布。'
+        return f'平台未接受第{self.position}个标签，本次尚未投稿。请核对标签配置后重新安排发布。'
 
 
 class ExistingPublicationDraft(PublicationInputError):
@@ -45,6 +51,7 @@ class PublishControl:
     # Runner proves the previous same-input attempt safely ended before submit.
     replace_matching_draft: bool = False
     wait_for_human: Callable[[Callable[[], None]], None] | None = None
+    on_tag_skipped: Callable[[int], None] | None = None
 
     def check_stopped(self) -> None:
         if self.stopped():

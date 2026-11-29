@@ -125,6 +125,9 @@ class PublicationJob:
                 self.task_logs.append(identity.user_id, identity.task_id, identity.attempt_id, message,
                                       level=level, label=f"第 {claim['attempt'].get('attempt_no') or identity.attempt_id} 次执行")
 
+        def tag_skipped(position):
+            task_log(f'B站未接受第{position}个标签，已跳过。', 'WARN')
+
         task_log('开始执行发布任务')
 
         def progress(stage, seq, **extra):
@@ -244,7 +247,7 @@ class PublicationJob:
             receipt = publisher.publish(
                 PublishPayload(prepared.video, prepared.cover, source['content'], source['platform_uid'], portrait_cover=prepared.portrait_cover, space_cover=getattr(prepared, 'space_cover', None)),
                 PublishControl(stopped=should_stop, on_prepared=on_prepared, before_submit=before_submit,
-                    replace_matching_draft=replace_draft, wait_for_human=wait_for_human),
+                    replace_matching_draft=replace_draft, wait_for_human=wait_for_human, on_tag_skipped=tag_skipped),
                 method=PublishMethod.BROWSER)
             work_id = receipt.get('platform_work_id', '')
             if not isinstance(work_id, str) or not work_id.isascii() or not work_id.isdecimal() or len(work_id) > 255 or int(work_id) <= 0 or str(int(work_id)) != work_id:
@@ -270,7 +273,7 @@ class PublicationJob:
             if isinstance(error, ExistingPublicationDraft):
                 preparation_message = '平台恢复了未提交的视频，本次任务未投稿。请核对原账号窗口中的未提交视频后再重试；系统不会自动覆盖或丢弃。'
             elif isinstance(error, PublicationTagRejected):
-                preparation_message = f'平台未接受第{error.position}个标签，本次尚未投稿。请核对标签配置后重新安排发布。'
+                preparation_message = error.operator_message
             elif isinstance(error, ResourceVerificationError):
                 preparation_message = '成片或封面未完成下载或校验，本次尚未投稿。请检查网络与文件后重试。'
             task_log(preparation_message or f'执行中断：{type(error).__name__}（{_browser_error_kind(error)}）', 'ERROR')

@@ -86,21 +86,81 @@ class BilibiliPublisherBrowserTests(unittest.TestCase):
             state = self.page.evaluate("({slot, pixels:[...document.querySelectorAll('canvas.lower-canvas')].map(c=>[...c.getContext('2d').getImageData(0,0,1,1).data])})")
             raise AssertionError('isolated cover state: ' + repr(state))
 
-    def test_platform_rejected_tag_is_reported_without_generic_timeout_or_submission(self):
-        from wt_media_agent.platforms.publish import PublicationInputError
-        self.page.route('**/x/vupre/web/tag/check*', lambda route: route.fulfill(
-            json={'code': 0, 'data': {'code': -1, 'content': 'private upstream text must not escape'}}))
-        self.page.add_init_script("""document.addEventListener('DOMContentLoaded',()=>{
-          const input=document.querySelector('#tag-container input');
-          input.onkeydown=async e=>{if(e.key!=='Enter')return;
-            const value=input.value;input.value='';
-            await fetch('/x/vupre/web/tag/check?tag_name='+encodeURIComponent(value));
+    def simulate_tag_checks(self, *, rejected=(), unavailable=()):
+        from urllib.parse import parse_qs, urlsplit
+
+        self.page.route('**/x/app/h5/archive/tag/info?*', lambda route: route.fulfill(
+            json={'code': 0, 'data': {'code': 0, 'msg': ''}}))
+
+        def check_topic(route):
+            tag = parse_qs(urlsplit(route.request.url).query)['tag'][0]
+            if tag in unavailable:
+                route.fulfill(status=503, json={'code': 0, 'data': {'code': -1, 'content': '未校验'}})
+                return
+            data = {'code': -1, 'content': 'private upstream text must not escape'} if tag in rejected else {'code': 0}
+            route.fulfill(json={'code': 0, 'data': data})
+
+        self.page.route('**/x/vupre/web/topic/tag/check?*', check_topic)
+        self.page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+          const input = document.querySelector('#tag-container input');
+          const appendTag = input.onkeydown;
+          const vm = {checkCustomTagLoading: false};
+          document.querySelector('#tag-container').__vue__ = vm;
+          input.onkeydown = async event => {
+            if (event.key !== 'Enter' || vm.checkCustomTagLoading) return;
+            vm.checkCustomTagLoading = true;
+            const tag = encodeURIComponent(input.value);
+            try {
+              const responses = await Promise.all([
+                fetch('/x/app/h5/archive/tag/info?tag_name=' + tag),
+                fetch('/x/vupre/web/topic/tag/check?tag=' + tag),
+              ]);
+              if (!responses.every(response => response.ok)) return;
+              const results = await Promise.all(responses.map(response => response.json()));
+              if (results.every(result => result.data.code === 0)) appendTag(event);
+            } finally {
+              vm.checkCustomTagLoading = false;
+            }
           };
         });""")
-        with self.assertRaisesRegex(PublicationInputError, '第1个标签') as caught:
-            self.adapter.fill_form(self.page,self.payload,stopped=lambda:False)
-        self.assertNotIn('private upstream',str(caught.exception))
-        self.assertEqual(self.sent,0)
+
+    def assert_tag_skip(self, original, rejected_position):
+        self.payload.content['bilibili']['tags'] = original[:]
+        self.simulate_tag_checks(rejected=('fixture-invalid',))
+        skipped = []
+        self.adapter.fill_form(self.page, self.payload, stopped=lambda: False, on_tag_skipped=skipped.append)
+        self.assertEqual(skipped, [rejected_position])
+        self.assertEqual(self.page.locator('#tag-container .label-item-v2-content').all_text_contents(), ['游戏', '画中画'])
+        self.assertEqual(self.page.locator('#tag-container input').input_value(), '')
+        self.assertEqual(self.payload.content['bilibili']['tags'], original)
+        self.adapter.submit()
+        self.assertEqual(self.adapter.read_receipt(), {'platform_work_id': '123'})
+        self.assertEqual(self.adapter._request.post_data_json['tag'], '游戏,画中画')
+        self.assertEqual(self.sent, 1)
+
+    def test_rejected_first_tag_allows_second_and_third_tags_to_submit(self):
+        self.assert_tag_skip(['fixture-invalid', '游戏', '画中画'], 1)
+
+    def test_rejected_second_tag_allows_remaining_tags_to_submit(self):
+        self.assert_tag_skip(['游戏', 'fixture-invalid', '画中画'], 2)
+
+    def test_all_tags_rejected_never_submits(self):
+        from wt_media_agent.platforms.publish import PublicationTagRejected
+        self.simulate_tag_checks(rejected=('游戏', '画中画'))
+        with self.assertRaisesRegex(PublicationTagRejected, '所有标签') as caught:
+            self.adapter.fill_form(self.page, self.payload, stopped=lambda: False)
+        self.assertNotIn('private upstream', str(caught.exception))
+        with self.assertRaises(PlatformFormError):
+            self.adapter.submit()
+        self.assertEqual(self.sent, 0)
+
+    def test_tag_validation_http_failure_does_not_allow_partial_submission(self):
+        self.simulate_tag_checks(unavailable=('画中画',))
+        with self.assertRaises(PlatformFormError):
+            self.adapter.fill_form(self.page, self.payload, stopped=lambda: False)
+        with self.assertRaises(PlatformFormError):
+            self.adapter.submit()
+        self.assertEqual(self.sent, 0)
 
     def test_service_worker_upload_events_belong_to_context_not_page(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -487,6 +547,7 @@ self.addEventListener('message',e=>e.waitUntil(fetch('/preupload?name=video.mp4&
         subprocess.run([encoder, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
             'color=c=blue:s=32x32:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', 'faststart', str(video)], check=True)
         metadata = {'aid': 123, 'bvid': 'BV135WM6uE4A', 'owner': {'mid': 456}, 'title': '游戏画中画演示',
+                    'pic': 'http://i0.hdslb.com/bfs/archive/a123.jpg',
                     'state': 0, 'cid': 777, 'pubdate': 1795169573, 'duration': 1}
         observed = []
         media_url = 'https://www.bilibili.com/fixture/proof.mp4'
@@ -544,7 +605,9 @@ self.addEventListener('message',e=>e.waitUntil(fetch('/preupload?name=video.mp4&
         self.assertIsNone(self.public_proof(anonymous_public=True, bootstrap=True, media_matches=False))
 
     def test_anonymous_loaded_original_media_establishes_public_proof(self):
-        self.assertIsNotNone(self.public_proof(anonymous_public=True))
+        stamp, cover_url = self.public_proof(anonymous_public=True)
+        self.assertIsNotNone(stamp)
+        self.assertEqual(cover_url, 'https://i0.hdslb.com/bfs/archive/a123.jpg')
 
     def test_anonymous_player_requiring_play_still_proves_original_media(self):
         self.assertIsNotNone(self.public_proof(anonymous_public=True, requires_play=True))

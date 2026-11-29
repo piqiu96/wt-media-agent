@@ -21,6 +21,11 @@ from wt_media_agent.services.browser.session import BrowserSession
 
 logger = logging.getLogger(__name__)
 
+_TAG_VALIDATORS = {
+    '/x/app/h5/archive/tag/info': ('custom_tag', 'tag_name', 'msg'),
+    '/x/vupre/web/topic/tag/check': ('topic_name', 'tag', 'content'),
+}
+
 
 class PlatformFormError(PublicationInputError):
     pass
@@ -38,13 +43,20 @@ def image_upload_file(source):
     return target
 
 
-def validate_submit_body(body, content, *, cid, filename, statement_id, cover_urls=None):
+def _remaining_tags(options, rejected_tags):
+    return [tag for tag in options['tags'] if tag not in rejected_tags]
+
+
+def validate_submit_body(body, content, *, cid, filename, statement_id, cover_urls=None, rejected_tags=()):
     """Compare the actual one-video POST, never patch the platform's request."""
     options = content['bilibili']
+    tags = _remaining_tags(options, rejected_tags)
+    if not tags:
+        raise PlatformFormError('B站投稿至少需要一个已通过校验的标签')
     videos = body.get('videos')
     copyright = 2 if options['statement'] == '内容为转载' else 1 if options.get('rights_reserved') else 3
     expected = {'title': content['title'], 'desc': content.get('description', ''),
-                'tag': ','.join(options['tags']), 'human_type2': options['partition_id'],
+                'tag': ','.join(tags), 'human_type2': options['partition_id'],
                 'copyright': copyright, 'no_reprint': int(options.get('rights_reserved', False)),
                 'is_only_self': int(options['visibility'] == 'private')}
     mismatches = [k for k, v in expected.items() if type(body.get(k)) is not type(v) or body[k] != v]
@@ -100,7 +112,6 @@ class BrowserPublisher:
         self._cover_requests = {}
         self._cover_urls = {}
         self._pending_tag = ''
-        self._accepted_tags = []
         self._rejected_tags = set()
 
     def _check(self):
@@ -169,7 +180,7 @@ class BrowserPublisher:
                     body = json.loads(request.post_data or '')
                     validate_submit_body(body, self._payload.content, cid=self._cid,
                                          filename=self._filename, statement_id=self._statement_id,
-                                         cover_urls=self._cover_urls)
+                                         cover_urls=self._cover_urls, rejected_tags=self._rejected_tags)
                 except (ValueError, KeyError, TypeError, AttributeError, PlatformFormError):
                     route.abort()
                     return
@@ -285,6 +296,39 @@ class BrowserPublisher:
             self._upload_progress_at = now
         return identity is not None and self.page.get_by_text('上传完成', exact=True).count() >= 1
 
+    def _tag_validation_response(self, response, url):
+        validator, parameter, message_field = _TAG_VALIDATORS[url.path]
+        tag = self._pending_tag
+        request = response.request
+        request_url = urlsplit(request.url)
+        if (not tag or request.method != 'GET'
+                or (request_url.scheme, request_url.netloc, request_url.path) != (url.scheme, url.netloc, url.path)
+                or parse_qs(request_url.query, keep_blank_values=True).get(parameter) != [tag]):
+            return
+        if response.status != 200:
+            logger.info('Bilibili tag validation HTTP failure: validator=%s http_status=%s',
+                        validator, response.status)
+            return
+        body = response.json()
+        code = body.get('code') if isinstance(body, dict) else None
+        data = body.get('data') if isinstance(body, dict) else None
+        validation_code = data.get('code') if isinstance(data, dict) else None
+        message = data.get(message_field) if isinstance(data, dict) else None
+        rejected = (type(code) is int and code == 0 and type(validation_code) is int
+                    and validation_code != 0 and isinstance(message, str) and bool(message.strip()))
+        text = message.lower() if rejected else ''
+        categories = [label for label, words in (
+            ('duplicate', ('重复', '已存在', 'duplicate', 'already exist')),
+            ('length', ('长度', '字数', 'length')),
+            ('invalid', ('无效', '不可用', '禁止', 'invalid', 'forbidden')),
+            ('activity', ('活动', 'activity')),
+        ) if any(word in text for word in words)]
+        logger.info('Bilibili tag validation: validator=%s code=%s validation_code=%s rejected=%s categories=%s',
+                    validator, code if type(code) is int else None,
+                    validation_code if type(validation_code) is int else None, rejected, categories)
+        if rejected:
+            self._rejected_tags.add(tag)
+
     def _response(self, response):
         from playwright.sync_api import Error as PlaywrightError
         try:
@@ -292,43 +336,8 @@ class BrowserPublisher:
                 self._capture.update(status=response.status, json=response.json())
                 return
             url = urlsplit(response.url)
-            if url.netloc in {'member.bilibili.com', 'api.bilibili.com'} and url.path.startswith('/x/') and '/tag' in url.path:
-                query = parse_qs(urlsplit(response.request.url).query)
-                values = [value for items in query.values() for value in items]
-                raw = response.request.post_data
-                if isinstance(raw, str):
-                    try:
-                        posted = json.loads(raw)
-                    except ValueError:
-                        values.extend(value for items in parse_qs(raw).values() for value in items)
-                    else:
-                        if isinstance(posted, dict):
-                            values.extend(value for value in posted.values() if isinstance(value, str))
-                body = response.json()
-                code = body.get('code') if isinstance(body, dict) else None
-                data = body.get('data') if isinstance(body, dict) else None
-                names = [data.get(key) for key in ('name', 'tag_name')] if isinstance(data, dict) else []
-                fields = sorted(key for key in data if isinstance(key, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,31}', key))[:16] if isinstance(data, dict) else []
-                flags = {key:data[key] for key in ('code','is_error','isError','error_code','errorCode','state','type','tag_type')
-                         if isinstance(data, dict) and type(data.get(key)) in (int,bool)}
-                text = ' '.join(value for row in (body,data) if isinstance(row, dict)
-                                for key in ('message','msg','err_msg','error')
-                                if isinstance(value:=row.get(key), str)).lower()
-                categories = [label for label, words in (
-                    ('duplicate', ('重复','已存在','duplicate','already exist')),
-                    ('length', ('长度','字数','length')),
-                    ('invalid', ('无效','不可用','禁止','invalid','forbidden')),
-                    ('activity', ('活动','activity')),
-                ) if any(word in text for word in words)]
-                logger.info('Bilibili tag response: request_matches=%s http_status=%s code=%s data_kind=%s canonical_matches_input=%s canonical_matches_existing=%s',
-                            bool(self._pending_tag and self._pending_tag in values), response.status,
-                            code if type(code) is int else 'unavailable', type(data).__name__,
-                            bool(self._pending_tag and self._pending_tag in names),
-                            any(name in self._accepted_tags for name in names if isinstance(name, str)))
-                logger.info('Bilibili tag business result: fields=%s flags=%s categories=%s', fields, flags, categories)
-                if (self._pending_tag and self._pending_tag in values and isinstance(data, dict)
-                        and type(data.get('code')) is int and data['code'] != 0 and 'content' in data):
-                    self._rejected_tags.add(self._pending_tag)
+            if url.scheme == 'https' and url.netloc == 'member.bilibili.com' and url.path in _TAG_VALIDATORS:
+                self._tag_validation_response(response, url)
                 return
             if url.netloc != 'member.bilibili.com':
                 return
@@ -413,12 +422,11 @@ class BrowserPublisher:
         }""")
 
     def _tag_accepted(self, tag_input, expected_tags):
-        if expected_tags[-1] in self._rejected_tags:
-            raise PublicationTagRejected(len(expected_tags))
         return (self.page.locator('#tag-container .tag-pre-wrp .label-item-v2-content').all_text_contents() == expected_tags
                 and tag_input.input_value() == '' and self._tag_loading(tag_input) is not True)
 
-    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None):
+    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None,
+                  on_tag_skipped=None):
         if self.page is not None or payload.space_cover is None:
             raise PlatformFormError('one editor and both confirmed covers are required')
         self.page, self._payload, self._stopped, self._human = page, payload, stopped, wait_for_human
@@ -474,28 +482,42 @@ class BrowserPublisher:
         tag_input = page.locator('#tag-container .tag-input-wrp input:visible')
         logger.info('Bilibili tag controls: placeholder_matches=%s editor_inputs=%s',
                     page.get_by_placeholder('按回车键Enter创建标签', exact=True).count(), tag_input.count())
-        for index, tag in enumerate(options['tags']):
+        accepted_tags = []
+        for position, tag in enumerate(options['tags'], start=1):
             self._check()
             self._wait(lambda: self._tag_loading(tag_input) is not True, timeout=20)
-            self._pending_tag = tag
-            self._accepted_tags = options['tags'][:index]
             tag_input.fill(tag)
-            tag_input.press('Enter')
+            self._pending_tag = tag
             # The platform validates each custom tag asynchronously and ignores
             # Enter while checkCustomTagLoading is true. Wait for the accepted
             # prefix and cleared input before sending the next confirmed tag.
-            expected_tags = options['tags'][:index + 1]
+            expected_tags = [*accepted_tags, tag]
             try:
-                self._wait(lambda: self._tag_accepted(tag_input, expected_tags), timeout=20)
+                tag_input.press('Enter')
+                self._wait(lambda: tag in self._rejected_tags or self._tag_accepted(tag_input, expected_tags),
+                           timeout=20)
             except PlatformFormError:
                 observed_tags = page.locator('#tag-container .tag-pre-wrp .label-item-v2-content').all_text_contents()
-                logger.warning('Bilibili tag acceptance timeout: index=%s observed_count=%s expected_count=%s input_empty=%s trim_matches=%s casefold_matches=%s validation_busy=%s expected_label_visible=%s',
-                               index, len(observed_tags), len(expected_tags), tag_input.input_value() == '',
+                logger.warning('Bilibili tag acceptance interrupted: position=%s observed_count=%s expected_count=%s input_empty=%s trim_matches=%s casefold_matches=%s validation_busy=%s expected_label_visible=%s',
+                               position, len(observed_tags), len(expected_tags), tag_input.input_value() == '',
                                [value.strip() for value in observed_tags] == expected_tags,
                                [value.strip().casefold() for value in observed_tags] == [value.casefold() for value in expected_tags],
                                self._tag_loading(tag_input),
                                tag in page.locator('#tag-container .tag-pre-wrp').inner_text())
                 raise
+            finally:
+                self._pending_tag = ''
+            if tag in self._rejected_tags:
+                self._wait(lambda: self._tag_loading(tag_input) is not True, timeout=20)
+                tag_input.fill('')
+                self._wait(lambda: self._tag_accepted(tag_input, accepted_tags), timeout=20)
+                logger.info('Bilibili rejected tag skipped: position=%s', position)
+                if on_tag_skipped is not None:
+                    on_tag_skipped(position)
+                continue
+            accepted_tags.append(tag)
+        if not accepted_tags:
+            raise PublicationTagRejected()
         statement = page.get_by_placeholder('请选择符合您视频内容的创作声明', exact=True)
         statement.click(timeout=5000)
         page.get_by_text(options['statement'], exact=True).filter(visible=True).click(timeout=5000)
@@ -718,7 +740,7 @@ class BrowserPublisher:
         }
         expected = {
             'title': content['title'], 'description': content.get('description', ''),
-            'partition_name': options['partition_name'], 'tags': options['tags'],
+            'partition_name': options['partition_name'], 'tags': _remaining_tags(options, self._rejected_tags),
             'statement': options['statement'],
             'visibility': '公开可见' if options['visibility'] == 'public' else '仅自己可见',
             'cover_preview': self._cover_fingerprint, 'cover_editor_open': 0,
@@ -814,7 +836,8 @@ class BilibiliPublisher:
                 control.on_prepared()
                 control.check_stopped()
             implementation.fill_form(session.page, payload, stopped=control.stopped,
-                replace_matching_draft=control.replace_matching_draft, wait_for_human=human)
+                replace_matching_draft=control.replace_matching_draft, wait_for_human=human,
+                on_tag_skipped=control.on_tag_skipped)
             control.check_stopped()
             self._verify(payload.platform_uid, session.page)
             control.before_submit()

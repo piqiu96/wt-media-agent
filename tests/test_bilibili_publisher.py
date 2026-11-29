@@ -57,6 +57,19 @@ import wt_media_agent.bootstrap.app
             with self.subTest(change=change), self.assertRaises(PlatformFormError):
                 self.validate({**self.body, **change})
 
+    def test_final_post_may_omit_only_confirmed_rejected_tags(self):
+        content = copy.deepcopy(self.content)
+        content['bilibili']['tags'] = ['游戏', 'rejected', '画中画']
+        cover_urls = {key: self.body[key] for key in ('cover', 'cover43')}
+        context = dict(cid=777, filename='uploaded-video', statement_id=7, cover_urls=cover_urls)
+        validate_submit_body(self.body, content, rejected_tags={'rejected'}, **context)
+        for actual in ('游戏', '游戏,rejected,画中画', '画中画,游戏', '游戏,extra,画中画'):
+            with self.subTest(actual=actual), self.assertRaises(PlatformFormError):
+                validate_submit_body({**self.body, 'tag': actual}, content, rejected_tags={'rejected'}, **context)
+        with self.assertRaises(PlatformFormError):
+            validate_submit_body({**self.body, 'tag': ''}, content,
+                                 rejected_tags=set(content['bilibili']['tags']), **context)
+
     def test_upload_timeout_counts_normal_browser_check_time(self):
         from unittest.mock import patch
         clock = [0.0]
@@ -127,26 +140,53 @@ import wt_media_agent.bootstrap.app
         self.assertIsNone(adapter._cid)
 
     def test_tag_response_diagnostics_show_codes_without_private_values(self):
-        from urllib.parse import urlencode
         adapter = BrowserPublisher()
         adapter._pending_tag = 'must-not-log'
-        adapter._accepted_tags = ['游戏']
-        response = MagicMock()
-        response.url = 'https://member.bilibili.com/x/vupre/web/tag/check?' + urlencode({'tag_name':'must-not-log'})
-        response.request.url = response.url
-        response.request.post_data = None
-        response.status = 200
-        response.json.return_value = {'code': 40045, 'message':'must-not-log',
-            'data':{'name':'游戏','is_error':1,'err_msg':'标签重复：must-not-log'}}
+        response = self.tag_response('/x/vupre/web/topic/tag/check?tag=must-not-log',
+                                     {'code': 0, 'data': {'code': -1, 'content': '标签重复：must-not-log'}})
         with self.assertLogs('wt_media_agent.platforms.bilibili.publisher', level='INFO') as logs:
             adapter._response(response)
-        self.assertIn('request_matches=True', str(logs.output))
-        self.assertIn('code=40045', str(logs.output))
-        self.assertIn('canonical_matches_existing=True', str(logs.output))
-        self.assertIn("'is_error': 1", str(logs.output))
+        self.assertIn('validator=topic_name', str(logs.output))
+        self.assertIn('validation_code=-1', str(logs.output))
         self.assertIn('duplicate', str(logs.output))
         self.assertNotIn('must-not-log', str(logs.output))
         self.assertIsNone(adapter._cid)
+        self.assertIn('must-not-log', adapter._rejected_tags)
+
+    @staticmethod
+    def tag_response(target, body, *, host='member.bilibili.com', status=200, method='GET'):
+        response = MagicMock()
+        response.url = f'https://{host}{target}'
+        response.request.url = response.url
+        response.request.method = method
+        response.request.post_data = None
+        response.status = status
+        response.json.return_value = body
+        return response
+
+    def test_only_current_tags_official_validation_can_reject_it(self):
+        topic_path = '/x/vupre/web/topic/tag/check'
+        topic = {'code': 0, 'data': {'code': -1, 'content': '拒绝'}}
+        custom = {'code': 0, 'data': {'code': -1, 'msg': '拒绝'}}
+        cases = (
+            ('/x/app/h5/archive/tag/info?tag_name=current', custom, {}, True),
+            (f'{topic_path}?tag=current', topic, {}, True),
+            (f'{topic_path}?tag=other&suggestion=current', topic, {}, False),
+            (f'{topic_path}?tag=&tag=current', topic, {}, False),
+            ('/x/vupre/web/tag/recommend?tag=current', topic, {}, False),
+            (f'{topic_path}?tag=current', topic, {'host': 'other.example'}, False),
+            (f'{topic_path}?tag=current', topic, {'status': 503}, False),
+            (f'{topic_path}?tag=current', topic, {'method': 'POST'}, False),
+            (f'{topic_path}?tag=current', {**topic, 'code': -101}, {}, False),
+            (f'{topic_path}?tag=current', {'code': 0, 'data': {'code': 0}}, {}, False),
+            (f'{topic_path}?tag=current', {'code': 0, 'data': {'code': -1}}, {}, False),
+        )
+        for target, body, kwargs, rejected in cases:
+            with self.subTest(target=target, body=body, kwargs=kwargs):
+                adapter = BrowserPublisher()
+                adapter._pending_tag = 'current'
+                adapter._response(self.tag_response(target, body, **kwargs))
+                self.assertEqual('current' in adapter._rejected_tags, rejected)
 
     def test_owned_worker_upload_response_reaches_same_frozen_input_validation(self):
         from urllib.parse import urlencode
