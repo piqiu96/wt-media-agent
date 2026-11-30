@@ -426,7 +426,7 @@ class BrowserPublisher:
                 and tag_input.input_value() == '' and self._tag_loading(tag_input) is not True)
 
     def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None,
-                  on_tag_skipped=None):
+                  on_tag_skipped=None, on_activity=None):
         if self.page is not None or payload.space_cover is None:
             raise PlatformFormError('one editor and both confirmed covers are required')
         self.page, self._payload, self._stopped, self._human = page, payload, stopped, wait_for_human
@@ -452,9 +452,13 @@ class BrowserPublisher:
             state.file=input.files.length===1?input.files[0]:null;
           }, {capture:true,once:true});
         }""", self._selected_upload)
+        if on_activity is not None:
+            on_activity('upload_video')
         file_input.set_input_files(str(payload.video.resolve()))
         self._wait(self._upload_ready)
         self._wait(lambda: self._pre is not None and self._types is not None)
+        if on_activity is not None:
+            on_activity('fill_form')
         options = payload.content['bilibili']
         matching_partition(self._types, options['partition_id'], options['partition_name'])
         statements = (self._pre.get('neutral_mark') or {}).get('mark_list') or []
@@ -837,7 +841,7 @@ class BilibiliPublisher:
                 control.check_stopped()
             implementation.fill_form(session.page, payload, stopped=control.stopped,
                 replace_matching_draft=control.replace_matching_draft, wait_for_human=human,
-                on_tag_skipped=control.on_tag_skipped)
+                on_tag_skipped=control.on_tag_skipped, on_activity=control.on_activity)
             control.check_stopped()
             self._verify(payload.platform_uid, session.page)
             control.before_submit()

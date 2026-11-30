@@ -4,17 +4,13 @@ import struct
 import zlib
 from pathlib import Path
 import tempfile
-import subprocess
-import shutil
 import unittest
 
 import test_baidu_publisher_browser as browser_harness
 from wt_media_agent.platforms.bilibili.publisher import BrowserPublisher, PlatformFormError
 from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublishPayload
 from wt_media_agent.services.browser.session import BrowserSession
-from wt_media_agent.platforms.bilibili.publication_check import BilibiliPublicationChecker
 from wt_media_agent.clients.bilibili.cover import cover_upload_kind
-from wt_media_agent.platforms.publication_check import PublicationReference
 
 FIXTURE = Path(__file__).with_name('bilibili-editor.html').read_text()
 
@@ -539,90 +535,5 @@ self.addEventListener('message',e=>e.waitUntil(fetch('/preupload?name=video.mp4&
         self.adapter.submit()
         self.page.wait_for_timeout(100)
         self.assertEqual(self.sent, 0)
-
-    def public_proof(self, *, anonymous_public, media_matches=True, playback_cid=777, use_blob=False, requires_play=False, bootstrap=False, page_cid=777):
-        video = Path(self.temp.name) / 'proof.mp4'
-        encoder = shutil.which('ffmpeg')
-        if encoder is None: raise RuntimeError('FFmpeg is required for actual browser media proof tests')
-        subprocess.run([encoder, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
-            'color=c=blue:s=32x32:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', 'faststart', str(video)], check=True)
-        metadata = {'aid': 123, 'bvid': 'BV135WM6uE4A', 'owner': {'mid': 456}, 'title': '游戏画中画演示',
-                    'pic': 'http://i0.hdslb.com/bfs/archive/a123.jpg',
-                    'state': 0, 'cid': 777, 'pubdate': 1795169573, 'duration': 1}
-        observed = []
-        media_url = 'https://www.bilibili.com/fixture/proof.mp4'
-        selected_url = media_url if media_matches else media_url + '?unrelated=1'
-        def isolated(route):
-            request = route.request
-            authenticated = 'fixture_session=private' in request.all_headers().get('cookie', '')
-            observed.append(authenticated)
-            if not anonymous_public and not authenticated:
-                route.fulfill(status=403, body='Login required')
-            elif request.url == 'https://api.bilibili.com/x/web-interface/view?aid=123':
-                route.fulfill(json={'code': 0, 'data': metadata})
-            elif request.url == 'https://www.bilibili.com/video/av123':
-                playback='https://api.bilibili.com/x/player/wbi/playurl?cid='+str(playback_cid)
-                media = ('<video autoplay muted preload="auto"></video><script>fetch('+json.dumps(selected_url)+').then(r=>r.blob()).then(b=>document.querySelector("video").src=URL.createObjectURL(b))</script>'
-                    if use_blob else '<video autoplay muted preload="auto" src="'+selected_url+'"></video>')
-                if requires_play:
-                    media = '<video controls preload="none" src="'+selected_url+'"></video><button class="bpx-player-ctrl-play" onclick="document.querySelector(\'video\').play()">播放</button>'
-                page_metadata = {**metadata, 'cid': page_cid}
-                bootstrap_script = ('window.__playinfo__=' + json.dumps({'code': 0, 'data': {'timelength': 1000, 'durl': [{'url': media_url}]}})
-                    if bootstrap else 'fetch('+json.dumps(playback)+')')
-                route.fulfill(content_type='text/html', body='<meta charset="utf-8"><script>window.__INITIAL_STATE__={videoData:'
-                    + json.dumps(page_metadata, ensure_ascii=False) + '};'+bootstrap_script+'</script>'+media)
-            elif request.url.startswith('https://api.bilibili.com/x/player/wbi/playurl?'):
-                route.fulfill(json={'code':0,'data':{'durl':[{'url':media_url}]}})
-            elif request.url in {media_url, selected_url}:
-                route.fulfill(content_type='video/mp4', body=video.read_bytes())
-            else:
-                route.abort()
-        browser = self.page.context.browser
-        self.page.context.add_cookies([{'name': 'fixture_session', 'value': 'private', 'domain': '.bilibili.com', 'path': '/', 'secure': True}])
-        original = browser.new_context
-        def context(**kwargs):
-            self.assertEqual(kwargs['storage_state'], {'cookies': [], 'origins': []})
-            created = original(**kwargs)
-            created.route('**/*', isolated)
-            return created
-        browser.new_context = context
-        try:
-            result = BilibiliPublicationChecker()._anonymous_proof(browser,
-                PublicationReference('456', '123', self.payload.content))
-        finally:
-            browser.new_context = original
-        self.assertTrue(observed)
-        self.assertFalse(any(observed))
-        return result
-
-    def test_anonymous_bootstrap_media_without_playurl_request_establishes_public_proof(self):
-        self.assertIsNotNone(self.public_proof(anonymous_public=True, bootstrap=True, use_blob=True))
-
-    def test_bootstrap_media_for_different_page_cid_is_not_public_proof(self):
-        self.assertIsNone(self.public_proof(anonymous_public=True, bootstrap=True, page_cid=778))
-
-    def test_bootstrap_metadata_with_other_loaded_media_is_not_public_proof(self):
-        self.assertIsNone(self.public_proof(anonymous_public=True, bootstrap=True, media_matches=False))
-
-    def test_anonymous_loaded_original_media_establishes_public_proof(self):
-        stamp, cover_url = self.public_proof(anonymous_public=True)
-        self.assertIsNotNone(stamp)
-        self.assertEqual(cover_url, 'https://i0.hdslb.com/bfs/archive/a123.jpg')
-
-    def test_anonymous_player_requiring_play_still_proves_original_media(self):
-        self.assertIsNotNone(self.public_proof(anonymous_public=True, requires_play=True))
-
-    def test_matching_metadata_with_other_playing_media_is_not_public_proof(self):
-        self.assertIsNone(self.public_proof(anonymous_public=True, media_matches=False))
-
-    def test_blob_media_loaded_from_matching_cid_response_is_public_proof(self):
-        self.assertIsNotNone(self.public_proof(anonymous_public=True, use_blob=True))
-
-    def test_playback_response_for_other_cid_is_not_public_proof(self):
-        self.assertIsNone(self.public_proof(anonymous_public=True, playback_cid=778))
-
-    def test_logged_in_only_media_is_not_public_proof(self):
-        self.assertIsNone(self.public_proof(anonymous_public=False))
-
 
 if __name__ == '__main__': unittest.main()

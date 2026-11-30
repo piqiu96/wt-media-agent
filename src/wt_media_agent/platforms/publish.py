@@ -52,6 +52,7 @@ class PublishControl:
     replace_matching_draft: bool = False
     wait_for_human: Callable[[Callable[[], None]], None] | None = None
     on_tag_skipped: Callable[[int], None] | None = None
+    on_activity: Callable[[str], None] | None = None
 
     def check_stopped(self) -> None:
         if self.stopped():

@@ -123,7 +123,7 @@ class BaiduPublicationChecker:
             blocked = self._verify_owner(reference, identity)
             if blocked:
                 return blocked
-            return self._observe(reference, client.read_submission, client.read_work_url, control.current)
+            return self._observe(reference, client.read_submission, client.read_work_url, control.current, control.log)
         finally:
             client.close()
 
@@ -147,11 +147,11 @@ class BaiduPublicationChecker:
                 def fetch(url):
                     return _browser_fetch(page, url)
                 return self._observe(reference, lambda submission_id: read_submission(fetch, submission_id),
-                                     lambda target, work_id: read_work_url(fetch, target, work_id), current)
+                                     lambda target, work_id: read_work_url(fetch, target, work_id), current, control.log)
             finally:
                 page.close()
 
-    def _observe(self, reference, read_detail, resolve_work_url, current):
+    def _observe(self, reference, read_detail, resolve_work_url, current, log=lambda *_: None):
         self._require_current(current)
         row = read_detail(reference.submission_id)
         self._require_current(current)
@@ -162,6 +162,9 @@ class BaiduPublicationChecker:
                 raise PublicationCheckError('original target changed')
             target = target or reference.target_url
         status, published = row.get('status'), row.get('is_published')
+        shown_status = status if isinstance(status, str) and status.isascii() and status.isidentifier() else '缺失或不符合格式'
+        shown_published = published if type(published) is int else '缺失'
+        log(f'百度单稿详情 article_id={reference.submission_id}，status={shown_status}，is_published={shown_published}')
         if (not isinstance(status, str) or not status or type(published) is not int
                 or published not in (0, 1) or (status == 'publish') != (published == 1)):
             raise BaiduPublicationApiError('submission publication status is incomplete or inconsistent')
@@ -179,6 +182,7 @@ class BaiduPublicationChecker:
             raise BaiduPublicationApiError('published submission has no valid publish_at') from None
         if published_at > datetime.now(timezone.utc):
             raise BaiduPublicationApiError('published submission time is in the future')
+        log(f'百度单稿详情 nid={work_id}，publish_at={published_at.isoformat()}')
         work_url = resolve_work_url(target, work_id)
         self._require_current(current)
         return PublicWorkObservation('published', '百度已确认原稿发布',

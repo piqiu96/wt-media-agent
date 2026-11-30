@@ -13,7 +13,7 @@ from urllib import error as urlerror
 from urllib import request
 
 from wt_media_agent.runtime.constants import PUBLICATION_REPORT_OPERATIONS
-from wt_media_agent.clients.cloud.contract import supports_independent_profile_read
+from wt_media_agent.clients.cloud.contract import supports_independent_profile_read, supports_window_free_checks
 from wt_media_agent.clients.cloud.errors import (
     AgentAuthError,
     CloudUnavailableError,
@@ -113,10 +113,12 @@ class CloudAgentClient:
             raise CloudUnavailableError('publication response malformed')
         return dict(data)
 
-    def claim_publication_check(self, token: str, request_key=None, *, capacity=None):
+    def claim_publication_check(self, token: str, request_key=None, *, capacity=None, window_free=False):
         body = None
         if request_key is not None:
             body = {'request_key': request_key, 'capacity': _publication_capacity(capacity), 'supported_platforms': ['baidu', 'bilibili']}
+            if window_free:
+                body['window_free_check'] = True
         response = self._transport('POST', '/api/v1/cloud-agent/publication-task/check/claim',
                                    body, _bearer(token))
         _raise_on_failure(response)
@@ -150,6 +152,12 @@ class CloudAgentClient:
     def supports_independent_profile_read(self) -> bool:
         response = self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {})
         return supports_independent_profile_read(_expect_data(response))
+
+    def supports_window_free_checks(self) -> bool:
+        if not getattr(self, '_window_free_checks', False):
+            data = _expect_data(self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {}))
+            self._window_free_checks = supports_window_free_checks(data)
+        return self._window_free_checks
 
     def report_publication_check_progress(self, token, task_id, reservation_id, generation, stage):
         if stage not in {'api', 'browser', 'close', 'report'} or not all(_publication_identity(value) for value in (

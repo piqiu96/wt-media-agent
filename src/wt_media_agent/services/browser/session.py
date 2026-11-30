@@ -56,7 +56,7 @@ class ProfileWindowOccupied(RuntimeError):
 
 class ProfileReadSession:
     """Read the Profile under the caller's operation lock and own only scenes opened here."""
-    def __init__(self, bitbrowser, profile_id, *, before_open=lambda: None, opened=lambda endpoint: None, api_first=False, reuse_existing=False):
+    def __init__(self, bitbrowser, profile_id, *, before_open=lambda: None, opened=lambda endpoint: None, api_first=False, reuse_existing=False, protect_owned=False):
         self.bitbrowser = bitbrowser
         self.profile_id = profile_id
         self.closed = False
@@ -64,6 +64,7 @@ class ProfileReadSession:
         self._opening_attempted = False
         self._api_first = api_first
         self._reuse_existing = reuse_existing
+        self._protect_owned = protect_owned
         self._before_open = before_open
         self._opened = opened
 
@@ -104,7 +105,8 @@ class ProfileReadSession:
             self._opened(endpoint)
             yield endpoint
         finally:
-            self.closed = self.bitbrowser.close_profile_verified(self.profile_id, endpoint) is True
+            options = {'owned_only': True} if self._protect_owned else {}
+            self.closed = self.bitbrowser.close_profile_verified(self.profile_id, endpoint, **options) is True
 
     def __exit__(self, exc_type, *_):
         if exc_type is None and not self._api_first and not self._opening_attempted:

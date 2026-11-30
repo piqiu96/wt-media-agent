@@ -1,85 +1,68 @@
-from contextlib import contextmanager
-from datetime import datetime, timezone
 import unittest
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from wt_media_agent.platforms.bilibili.publication_check import BilibiliPublicationChecker, verify_metadata, playback_urls
-from wt_media_agent.platforms.publication_check import PublicationReference, PublicationCheckControl, PublicationCheckError
+from wt_media_agent.platforms.bilibili.publication_check import BilibiliPublicationChecker
+from wt_media_agent.platforms.publication_check import PublicationCheckControl, PublicationReference
+from wt_media_agent.services.browser.http import ProfileHttpError
 
 
 class BilibiliCheckTest(unittest.TestCase):
     def setUp(self):
-        self.reference = PublicationReference('456', '123', {'title': '画中画演示', 'bilibili': {'visibility': 'public'}})
-        self.row = {'aid': 123, 'mid': 456, 'title': '画中画演示', 'state': -30,
-                    'state_desc': '审核中', 'attrs': {'is_owner': 1, 'no_public': 0}}
-        self.closed = False
-        self.browser_opened = False
-        test = self
-        class Client:
-            def __init__(self, _): pass
-            def read_identity(self): return {'login_status': 'normal', 'platform_account_id': '456'}
-            def find_submission(self, aid, *, current):
-                test.assertEqual(aid, '123')
-                return test.row
-            def close(self): test.closed = True
-        @contextmanager
-        def browser():
-            self.browser_opened = True
-            raise AssertionError('non-public original must not open browser')
-            yield
-        self.checker = BilibiliPublicationChecker(client_factory=Client)
-        self.control = PublicationCheckControl(lambda: True, False, lambda: {}, browser)
+        self.reference = PublicationReference('456', '123', {'title': '原任务标题', 'bilibili': {'visibility': 'public'}})
+        self.row = {'aid': 123, 'mid': 456, 'state': 0, 'state_desc': '开放浏览', 'no_public': 0,
+                    'ptime': 1795712385, 'title': '平台改过标题', 'cover': 'https://i0.hdslb.com/bfs/archive/a123.jpg'}
+        self.client = Mock()
+        self.client.read_identity.return_value = {'login_status': 'normal', 'platform_account_id': '456'}
+        self.client.read_submission.return_value = self.row
+        self.factory = Mock(return_value=self.client)
+        self.checker = BilibiliPublicationChecker(client_factory=self.factory)
+        self.browser = Mock()
+        self.log = Mock()
 
-    def test_playback_sources_require_trusted_api_and_exact_cid(self):
-        body={'code':0,'data':{'dash':{'video':[{'baseUrl':'https://media.test/original.m4s','backup_url':['https://backup.test/original.m4s']}]},
-                              'durl':[{'url':'https://media.test/original.mp4'}]}}
-        expected={'https://media.test/original.m4s','https://backup.test/original.m4s','https://media.test/original.mp4'}
-        self.assertEqual(playback_urls(777,'https://api.bilibili.com/x/player/wbi/playurl?cid=777',body),expected)
-        self.assertEqual(playback_urls(777,'https://api.bilibili.com/x/player/wbi/playurl?cid=778',body),set())
-        self.assertEqual(playback_urls(777,'https://unrelated.test/playurl?cid=777',body),set())
-        self.assertEqual(playback_urls(777,'https://api.bilibili.com/x/player/wbi/playurl?cid=777&cid=778',body),set())
+    def check(self, **callbacks):
+        return self.checker.check(self.reference, PublicationCheckControl(
+            current=lambda: True, browser_fallback_allowed=True, read_environment=lambda: {'cookie': []},
+            browser=self.browser, log=self.log, **callbacks))
 
-    def test_reviewing_is_exact_original_and_never_published(self):
-        result = self.checker.check(self.reference, self.control)
-        self.assertEqual(result.conclusion, 'reviewing')
-        self.assertEqual(result.submission_id, '123')
-        self.assertEqual(result.target_url, 'https://www.bilibili.com/video/av123')
-        self.assertTrue(self.closed)
-        self.assertFalse(self.browser_opened)
+    def test_exact_published_record_returns_id_url_time_without_browser_or_title_match(self):
+        self.row['reject_reason'] = '历史退回记录'
+        cache = SimpleNamespace(cookies=[{'name': 'fixture'}])
+        confirm = Mock()
+        result = self.check(load_session=lambda: cache, confirm_session=confirm)
+        self.factory.assert_called_once_with({'cookie': cache.cookies})
+        confirm.assert_called_once_with(cache)
+        self.client.read_submission.assert_called_once_with('123')
+        self.browser.assert_not_called()
+        self.assertEqual((result.conclusion, result.work_id, result.work_url),
+                         ('published', '123', 'https://www.bilibili.com/video/av123'))
+        self.assertEqual(result.published_at, datetime.fromtimestamp(self.row['ptime'], tz=timezone.utc))
+        self.assertIn('state=0', self.log.call_args.args[0])
+        self.assertEqual(result.platform_cover_url, self.row['cover'])
 
-    def test_rejection_is_blocked_not_reviewing_or_retry(self):
-        self.row.update(state=-4, state_desc='未通过', reject_reason='内容需修改')
-        result = self.checker.check(self.reference, self.control)
-        self.assertEqual((result.conclusion, result.lookup_result), ('uncertain', 'blocked'))
-        self.assertIn('内容需修改', result.basis)
+    def test_processing_missing_private_and_incomplete_use_no_browser(self):
+        cases = [({'state': -1, 'state_desc': '审核中'}, 'reviewing', 'found'),
+                 ({'state': -2}, 'uncertain', 'blocked'), ({'mid': 999}, 'uncertain', 'blocked'),
+                 ({'no_public': 1}, 'uncertain', 'blocked'), ({'is_only_self': 1}, 'uncertain', 'blocked'),
+                 ({'ptime': None}, 'uncertain', 'blocked'), (None, 'uncertain', 'not_found')]
+        for row, conclusion, lookup in cases:
+            with self.subTest(row=row):
+                self.client.read_submission.return_value = {**self.row, **row} if row is not None else None
+                result = self.check()
+                self.assertEqual((result.conclusion, result.lookup_result), (conclusion, lookup))
+        self.browser.assert_not_called()
 
-    def test_missing_original_retains_uncertain(self):
-        self.row = None
-        result = self.checker.check(self.reference, self.control)
-        self.assertEqual((result.conclusion, result.lookup_result), ('uncertain', 'not_found'))
-
-    def test_private_archive_never_counts_as_public(self):
-        self.row.update(state=0, state_desc='开放浏览', attrs={'is_owner': 1, 'no_public': 1})
-        self.assertEqual(self.checker.check(self.reference, self.control).lookup_result, 'blocked')
-
-    def test_changed_owner_or_content_cannot_bind(self):
-        for changes in ({'mid': 999}, {'title': '别人的作品'}):
-            with self.subTest(changes=changes):
-                old = self.row.copy()
-                self.row.update(changes)
-                with self.assertRaises(PublicationCheckError):
-                    self.checker.check(self.reference, self.control)
-                self.row = old
-
-    def test_anonymous_metadata_requires_exact_identity_and_actual_public_time(self):
-        now = datetime(2026, 11, 26, tzinfo=timezone.utc)
-        data = {'aid': 123, 'owner': {'mid': 456}, 'title': '画中画演示', 'state': 0,
-                'pubdate': int(now.timestamp()) - 60, 'duration': 41.4, 'cid': 777, 'bvid': 'BV135WM6uE4A'}
-        self.assertIsNotNone(verify_metadata(self.reference, data, now=now))
-        for change in ({'aid': 124}, {'owner': {'mid': 999}}, {'title': '替代作品'},
-                       {'state': -30}, {'state': False}, {'cid': 0}, {'duration': float('nan')},
-                       {'pubdate': int(now.timestamp()) + 60}, {'pubdate': 0}):
-            with self.subTest(change=change):
-                self.assertIsNone(verify_metadata(self.reference, {**data, **change}, now=now))
-
-
-if __name__ == '__main__': unittest.main()
+    def test_browser_reads_the_same_exact_api_only_after_local_api_failure(self):
+        self.factory.side_effect = ProfileHttpError()
+        self.browser.return_value = nullcontext('127.0.0.1:5555')
+        page = Mock()
+        self.checker.browser_session_factory = Mock(return_value=nullcontext(SimpleNamespace(page=page)))
+        self.checker.identity_reader = self.client.read_identity
+        reply = {'status': 200, 'json': {'code': 0, 'data': {'archive': self.row}}}
+        with patch('wt_media_agent.platforms.bilibili.publication_check._browser_fetch', return_value=reply) as fetch:
+            result = self.check()
+        fetch.assert_called_once_with(page, 'https://member.bilibili.com/x/vupre/web/archive/view?aid=123')
+        page.close.assert_called_once()
+        self.assertEqual(result.conclusion, 'published')

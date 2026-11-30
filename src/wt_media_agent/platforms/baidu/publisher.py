@@ -203,15 +203,15 @@ class BrowserPublisher:
                             stage, cover_index, type(error).__name__)
             raise
 
-    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None):
+    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None, on_activity=None):
         self._wait_for_human = wait_for_human
         try:
-            self._fill_form(page, payload, stopped=stopped, replace_matching_draft=replace_matching_draft)
+            self._fill_form(page, payload, stopped=stopped, replace_matching_draft=replace_matching_draft, on_activity=on_activity)
         except Exception:
             self._record_failure()
             raise
 
-    def _fill_form(self, page, payload, *, stopped, replace_matching_draft=False):
+    def _fill_form(self, page, payload, *, stopped, replace_matching_draft=False, on_activity=None):
         if self.page is not None:
             raise PlatformFormError('form preparation cannot be replayed')
         self.page, self._stopped = page, stopped
@@ -279,6 +279,8 @@ class BrowserPublisher:
             # Select this video's action, never the separate .cover-add input.
             video_input = page.locator('#cover-tabs-container > :not(.cover-add) input[type=file][accept*=".mp4"]')
         self._initial_video_covers = page.locator('[data-testid=cover-preview] img').evaluate_all('(es)=>es.map(e=>e.src)')
+        if on_activity is not None:
+            on_activity('upload_video')
         video_input.set_input_files(str(payload.video.resolve()))
         if prior_sources is not None:
             self._wait(lambda: self._upload_ready() and page.locator('video').evaluate_all(
@@ -287,6 +289,8 @@ class BrowserPublisher:
         else:
             self._wait(self._upload_ready)
         self._wait(self._video_covers_ready, stage='video_processing_and_initial_covers')
+        if on_activity is not None:
+            on_activity('fill_form')
         self.fill_fields(page, payload, stopped=stopped)
 
     def _remember_video_response(self, response):
@@ -656,7 +660,8 @@ class BaiduPublisher:
                 control.on_prepared()
                 control.check_stopped()
             implementation.fill_form(session.page, payload, stopped=control.stopped,
-                                     replace_matching_draft=control.replace_matching_draft, wait_for_human=human)
+                                     replace_matching_draft=control.replace_matching_draft, wait_for_human=human,
+                                     on_activity=control.on_activity)
             control.check_stopped()
             self._verify_identity(payload.platform_uid, page=session.page)
             control.check_stopped()

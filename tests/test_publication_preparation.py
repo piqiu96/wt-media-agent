@@ -96,10 +96,15 @@ class PublicationPreparationTests(unittest.TestCase):
   self.assertEqual(self.bit.scans,0)
  def test_wrong_digest_grant_is_rejected_before_browser_open(self):
   value,i=self.p.claim('memory-token','3');value['files']['video']['sha256']='c'*64
+  logs=[]
   with patch.object(self.bit, 'open_profile_with_devtools') as browser:
-   with self.assertRaises(PublicationInputError):self.p.prepare('memory-token',value,i)
+   with self.assertRaises(PublicationInputError):
+    self.p.prepare('memory-token',value,i,task_log=lambda message,level:logs.append((level,message)))
    browser.assert_not_called()
   self.assertEqual(self.cloud.reports,[])
+  self.assertEqual(logs[0][0], 'ERROR')
+  self.assertIn('任务快照 ' + value['attempt']['input_snapshot']['video_sha256'], logs[0][1])
+  self.assertIn('Cloud 下载授权 ' + 'c'*64, logs[0][1])
  def test_lost_ready_response_remains_durable_and_never_reenters(self):
   value,i=self.p.claim('memory-token','3');self.cloud.fail_report=True
   with patch('wt_media_agent.runner.publication_preparation.download_verified'), patch.object(self.bit, 'open_profile_with_devtools', return_value='127.0.0.1:9999') as browser:
@@ -149,7 +154,7 @@ class PublicationPreparationTests(unittest.TestCase):
  def test_healthy_twenty_minute_resource_preparation_can_finish_before_browser_open(self):
   from wt_media_agent.services.files.verified_download import ResourceVerificationError
   value,i=self.p.claim('memory-token','3');clock=[0.0]
-  def downloading(grant,target,*,current,deadline):
+  def downloading(grant,target,*,current,deadline,on_fallback):
    clock[0]+=1200 if target.name=='video.mp4' else 1
    if not current() or clock[0]>=deadline:raise ResourceVerificationError('deadline reached')
   with patch('wt_media_agent.runner.publication_preparation.time.monotonic',side_effect=lambda:clock[0]), patch('wt_media_agent.runner.publication_preparation.download_verified',side_effect=downloading), patch.object(self.bit,'open_profile_with_devtools',return_value='127.0.0.1:9999') as browser:
@@ -163,7 +168,7 @@ class PublicationPreparationTests(unittest.TestCase):
   value['files']['video']['size']=value['attempt']['input_snapshot']['video_size']=10000
   value['files']['cover']['size']=value['attempt']['input_snapshot']['cover_size']=100
   value['files']['portrait_cover']['size']=value['attempt']['input_snapshot']['portrait_cover_size']=200
-  def downloading(grant,target,*,current,deadline):
+  def downloading(grant,target,*,current,deadline,on_fallback):
    if clock[0]>=900:raise ResourceVerificationError('source grant expired before opening')
    opened.append(target.name)
    clock[0]+=1200 if target.name=='video.mp4' else 1

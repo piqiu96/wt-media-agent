@@ -8,8 +8,7 @@ CREATOR_ORIGIN = 'https://member.bilibili.com'
 ADD_PATH = '/x/vu/web/add/v3'
 TYPE_PATH = '/x/vupre/web/archive/human/type2/list'
 PRE_PATH = '/x/vupre/web/archive/pre'
-ARCHIVES_PATH = '/x/web/archives'
-VIEW_URL = 'https://api.bilibili.com/x/web-interface/view'
+DETAIL_PATH = '/x/vupre/web/archive/view'
 
 
 class BilibiliPublicationError(ValueError):
@@ -57,62 +56,35 @@ def matching_partition(data, partition_id, name):
     return matches[0]
 
 
-def archives_url(page):
-    if type(page) is not int or not 1 <= page <= 1000:
-        raise BilibiliPublicationError('invalid archive page')
-    return CREATOR_ORIGIN + ARCHIVES_PATH + '?' + urlencode({
-        'status': 'is_pubing,pubed,not_pubed', 'pn': page, 'ps': 10,
-        'coop': 1, 'interactive': 1, 'client_type': 1,
-    })
-
-
-def find_submission(fetch, aid, *, current=lambda: True):
+def read_submission(fetch, aid):
     aid = submission_id(aid)
-    count = None
-    seen = set()
-    found = None
-    for page in range(1, 1001):
-        if not current():
-            raise BilibiliPublicationError('check authorization changed')
-        data = response_data(fetch(archives_url(page)))
-        paging, rows = data.get('page'), data.get('arc_audits')
-        if (not isinstance(paging, dict) or paging.get('pn') != page or paging.get('ps') != 10
-                or type(paging.get('count')) is not int or not 0 <= paging['count'] <= 10000
-                or not isinstance(rows, list) or len(rows) > 10):
-            raise BilibiliPublicationError('archive pagination changed')
-        if count is None:
-            count = paging['count']
-        if count != paging['count'] or len(rows) != min(10, max(0, count - (page - 1) * 10)):
-            raise BilibiliPublicationError('archive list changed during read')
-        for item in rows:
-            row = item.get('Archive') if isinstance(item, dict) else None
-            if not isinstance(row, dict):
-                raise BilibiliPublicationError('archive record changed')
-            row_id = submission_id(row.get('aid'))
-            if row_id in seen:
-                raise BilibiliPublicationError('duplicate archive identity')
-            seen.add(row_id)
-            if row_id == aid:
-                found = row
-        if page * 10 >= count:
-            return found
-    raise BilibiliPublicationError('archive pagination exceeds bounded read')
+    response = fetch(CREATOR_ORIGIN + DETAIL_PATH + '?' + urlencode({'aid': aid}))
+    body = response.get('json') if isinstance(response, dict) else None
+    status = response.get('status') if isinstance(response, dict) else None
+    code = body.get('code') if isinstance(body, dict) else None
+    if status == 200 and code == -404:
+        return None
+    if status != 200 or type(code) is not int or code != 0:
+        raise BilibiliPublicationError(f'B 站单稿详情读取失败，HTTP {status if type(status) is int else "未知"}，平台码 {code if type(code) is int else "未知"}')
+    row = response_data(response).get('archive')
+    if not isinstance(row, dict) or submission_id(row.get('aid')) != aid:
+        raise BilibiliPublicationError('B 站单稿详情返回的稿件 ID 不匹配')
+    return row
 
 
 class BilibiliPublicationClient:
     def __init__(self, environment, *, session_factory=ProfileHttpSession):
         self.session = session_factory(environment, allowed_endpoints={
             ('api.bilibili.com', '/x/web-interface/nav'),
-            ('api.bilibili.com', '/x/web-interface/view'),
-            ('member.bilibili.com', ARCHIVES_PATH),
+            ('member.bilibili.com', DETAIL_PATH),
         }, cookie_domains={'bilibili.com'}, headers={'Referer': CREATOR_ORIGIN + '/'})
 
     def read_identity(self):
         response = self.session.get_json(NAV_URL)
         return identify_bilibili([], response.get('json') if response.get('status') == 200 else None)
 
-    def find_submission(self, aid, *, current=lambda: True):
-        return find_submission(self.session.get_json, aid, current=current)
+    def read_submission(self, aid):
+        return read_submission(self.session.get_json, aid)
 
     def close(self):
         self.session.close()

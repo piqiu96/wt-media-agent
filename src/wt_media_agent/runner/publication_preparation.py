@@ -19,7 +19,7 @@ from wt_media_agent.runtime.constants import (
 )
 from wt_media_agent.storage.publication import ExecutionIdentity, JournalConflict, _environment, publication_content, publication_file_evidence
 from wt_media_agent.platforms.publish import PublicationInputError
-from wt_media_agent.services.files.verified_download import download_verified
+from wt_media_agent.services.files.verified_download import ResourceVerificationError, download_verified
 
 
 class CloudExecutionStopped(PublicationInputError):
@@ -86,7 +86,7 @@ class PublicationPreparation:
         self._fresh.add(identity.key)
         return value,identity
 
-    def prepare(self, token: str, claim, identity: ExecutionIdentity, *, current=lambda: True, task_log=lambda message, level="INFO": None) -> PreparedPublication:
+    def prepare(self, token: str, claim, identity: ExecutionIdentity, *, current=lambda: True, task_log=lambda message, level="INFO": None, on_activity=lambda _: None) -> PreparedPublication:
         if identity.key not in self._fresh:
             raise JournalConflict('preparation requires a fresh claim in this process')
         self._fresh.remove(identity.key)
@@ -104,10 +104,27 @@ class PublicationPreparation:
             raise PublicationInputError('BitBrowser owner or Profile differs')
         grants=claim.get('files',{})
         secondary = 'space_cover' if task['platform'] == 'bilibili' else 'portrait_cover'
-        for name in ('video','cover',secondary):
-            g=grants.get(name,{})
-            if g.get('sha256')!=i[name+'_sha256'] or g.get('size')!=i[name+'_size']:
-                raise PublicationInputError('download grant differs from frozen input')
+        labels = {'video': '成片', 'cover': '发布封面', 'portrait_cover': '竖版封面', 'space_cover': '空间封面'}
+        for name in ('video', 'cover', secondary):
+            grant = grants.get(name)
+            if not isinstance(grant, dict):
+                reason = f'{labels[name]}下载授权缺失（Cloud 未返回该文件的授权）'
+                task_log(reason, 'ERROR')
+                raise PublicationInputError(reason)
+            expected_size, actual_size = i[name + '_size'], grant.get('size')
+            expected_sha, actual_sha = i[name + '_sha256'], grant.get('sha256')
+            differences = []
+            if type(actual_size) is not int or actual_size != expected_size:
+                observed = actual_size if type(actual_size) is int else '缺失或格式无效'
+                differences.append(f'字节数，任务快照 {expected_size}，Cloud 下载授权 {observed}')
+            if actual_sha != expected_sha:
+                valid_sha = isinstance(actual_sha, str) and len(actual_sha) == 64 and all(c in '0123456789abcdef' for c in actual_sha)
+                observed = actual_sha if valid_sha else '缺失或格式无效'
+                differences.append(f'SHA-256，任务快照 {expected_sha}，Cloud 下载授权 {observed}')
+            if differences:
+                reason = f'{labels[name]}下载授权与任务快照不符（' + '。'.join(differences) + '）'
+                task_log(reason, 'ERROR')
+                raise PublicationInputError(reason)
         folder=self.directory/identity.key.replace(':','-')
         video=folder/'video.mp4';cover=folder/'cover'
         secondary_cover=folder/secondary.replace('_','-')
@@ -116,15 +133,18 @@ class PublicationPreparation:
         resources=(('video',video),('cover',cover),(secondary,secondary_cover))
         for name, target in sorted(resources,key=lambda item:grants[item[0]]['size']):
             check_current()
-            label = {'video': '成片', 'cover': '发布封面', 'portrait_cover': '竖版封面', 'space_cover': '空间封面'}[name]
+            label = labels[name]
+            on_activity('download_video' if name == 'video' else 'download_cover')
             started = time.monotonic()
-            task_log(f'开始检查或下载{label}（{grants[name]["size"]} 字节）')
+            task_log(f'开始下载{label}（任务快照 {grants[name]["size"]} 字节，下载后校验字节数和 SHA-256）')
             try:
-                download_verified(grants[name],target,current=current,deadline=deadline)
-            except Exception as error:
-                task_log(f'{label}下载或校验失败，耗时 {time.monotonic() - started:.2f} 秒（{type(error).__name__}）', 'ERROR')
+                download_verified(grants[name], target, current=current, deadline=deadline,
+                    on_fallback=lambda reason: task_log(f'{label}分段下载失败（{reason}），改用完整下载', 'WARN'))
+            except ResourceVerificationError as error:
+                task_log(f'{label}准备失败，耗时 {time.monotonic() - started:.2f} 秒。{error}', 'ERROR')
                 raise
-            task_log(f'{label}准备完成，耗时 {time.monotonic() - started:.2f} 秒')
+            task_log(f'{label}字节数和 SHA-256 校验通过，耗时 {time.monotonic() - started:.2f} 秒')
+        on_activity('check_account')
         check_current()
         with self.journal.profile_operations.registration(identity.bit_profile_id):
             if not self.journal.profile_available(identity):

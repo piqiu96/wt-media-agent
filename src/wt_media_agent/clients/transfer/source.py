@@ -33,6 +33,7 @@ and this module's own words, never the URL and never the upstream body.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from typing import Callable, Mapping, Optional, Protocol
 from urllib import error as urlerror
 from urllib import parse as urlparse
@@ -45,6 +46,13 @@ class SourceUnavailableError(RuntimeError):
     The message never contains the address (a short-lived credential) and never
     quotes the upstream body (`secret_policy.raw_upstream_messages_exposed`).
     """
+
+
+    def __init__(self, message: str, *, http_status: int | None = None,
+                 content_range: tuple[int | None, int | None, int | None] | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.content_range = content_range
 
 
 class SourceStalledError(RuntimeError):
@@ -109,7 +117,7 @@ def open_source(
         # the caller hands Cloud the failure and Cloud re-issues an address.
         code = getattr(exc, "code", 0)
         exc.close()
-        raise SourceUnavailableError(f"the source answered with HTTP {code}") from None
+        raise SourceUnavailableError(f"the source answered with HTTP {code}", http_status=code) from None
     except urlerror.URLError as exc:
         # `URLError.reason` can be a socket error whose text names the host. The
         # address is a credential, so the reason is used only to decide which of
@@ -140,8 +148,15 @@ def open_source(
     if end is not None and status != 200:
         expected = f"bytes {offset}-{end}/{total}"
         if status != 206 or total is None or end >= total or (content_range or "").lower() != expected:
+            span = (content_range or '').partition(' ')[2].partition('/')[0]
+            end_text = span.partition('-')[2]
+            try:
+                observed_end = int(end_text)
+            except ValueError:
+                observed_end = None
             response.close()
-            raise SourceUnavailableError("the source returned an invalid bounded byte range")
+            raise SourceUnavailableError("the source returned an invalid bounded byte range",
+                                         http_status=status, content_range=(start, observed_end, total))
     if offset > 0 and status == 206 and start is not None and start != offset:
         # The server resumed somewhere else. Trusting it would splice two
         # different regions of the file together.
@@ -194,7 +209,7 @@ class SourceStream:
             return reader(size)
         except TimeoutError as exc:
             raise SourceStalledError("no bytes arrived before the timeout") from exc
-        except OSError as exc:
+        except (OSError, IncompleteRead) as exc:
             # The stream is no longer readable, but the connection did not time
             # out -- a reset part-way through. The caller resumes from the bytes
             # it has, so this is the same operator action as a stall.

@@ -86,6 +86,37 @@ class PublicCheckJobTests(unittest.TestCase):
         self.assertEqual([call.args[-1] for call in self.cloud.report_publication_check_progress.call_args_list], ['api', 'report'])
         self.assertEqual(self.state()['phase'], 'settled')
 
+    def test_window_free_read_bypasses_local_window_capacity_and_profile_operations(self):
+        self.cloud.supports_window_free_checks.return_value = True
+        self.claim['window_free_check'] = True
+        self.job.admission_guard = Mock(side_effect=AssertionError('API cannot consult window capacity'))
+        self.job.publication_occupied = Mock(side_effect=AssertionError('API cannot inspect window use'))
+        self.checker._read_api.side_effect = None
+        self.checker._read_api.return_value = self.reader.read.return_value
+        self.run_check()
+        self.bit.scan_profiles.assert_not_called()
+        self.bit.is_profile_closed.assert_not_called()
+        self.bit.open_profile_for_check.assert_not_called()
+        self.bit.close_profile_verified.assert_not_called()
+        packet = self.cloud.observe_publication.call_args.args[2]
+        self.assertEqual(packet['profile_disposition'], 'untouched')
+        self.assertEqual(packet['observation']['conclusion'], 'published')
+        self.assertEqual(self.state()['phase'], 'settled')
+
+    def test_window_free_fallback_reuses_an_operator_window_without_closing_it(self):
+        self.cloud.supports_window_free_checks.return_value = True
+        self.claim['window_free_check'] = True
+        self.bit.is_profile_closed.return_value = False
+        self.bit.current_profile_endpoint.return_value = '127.0.0.1:9999'
+        self.run_check()
+        packet = self.cloud.observe_publication.call_args.args[2]
+        self.assertEqual(packet['profile_disposition'], 'untouched')
+        self.assertTrue(packet['browser_used'])
+        self.assertEqual(packet['observation']['conclusion'], 'published')
+        self.assertEqual([call.args[-1] for call in self.cloud.report_publication_check_progress.call_args_list], ['api', 'browser', 'report'])
+        self.bit.open_profile_for_check.assert_not_called()
+        self.bit.close_profile_verified.assert_not_called()
+
     def test_manual_window_blocks_only_fallback_and_reports_reason(self):
         self.claim['independent_profile_read'] = True
         self.bit.is_profile_closed.return_value = False

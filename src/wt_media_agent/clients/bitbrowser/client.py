@@ -210,7 +210,8 @@ class BitBrowserClient:
         except BitBrowserResponseError:
             pass  # Close may fail if already closed
 
-    def close_profile_verified(self, profile_id: str, endpoint: str, *, timeout: float = 10.0) -> bool:
+    def close_profile_verified(self, profile_id: str, endpoint: str, *, timeout: float = 10.0,
+                               owned_only: bool = False) -> bool:
         """Close this owned Profile and verify both the mirror and original socket.
 
         A missing mirror alone is insufficient. A timeout or unreadable state is
@@ -228,7 +229,14 @@ class BitBrowserClient:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                self.close_profile(profile_id)
+                if owned_only:
+                    current = self.current_profile_endpoint(profile_id)
+                    # If an operator has since opened a different scene, never
+                    # issue a close. Verify that the old socket is gone instead.
+                    if current and urlsplit('http://' + current).port == port:
+                        self.close_profile(profile_id)
+                else:
+                    self.close_profile(profile_id)
                 ports = self._check_success(self._post('/browser/ports', {'ids': [profile_id]}))
                 mirror_closed = not ports.get(profile_id)
                 socket_closed = False
@@ -237,7 +245,8 @@ class BitBrowserClient:
                         pass
                 except OSError as error:
                     socket_closed = error.errno == errno.ECONNREFUSED
-                if mirror_closed and socket_closed:
+                original_absent = owned_only and str(ports.get(profile_id) or '') != str(port)
+                if (mirror_closed or original_absent) and socket_closed:
                     return True
             except (BitBrowserUnavailableError, BitBrowserResponseError, OSError, ValueError):
                 return False

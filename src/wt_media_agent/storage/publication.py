@@ -171,6 +171,8 @@ def _check_profile_occupied(session, profile_id, exclude=None, *, closing=False)
             continue
         # An active check holds a reservation but has not attempted a browser
         # open. Only an explicit local close may pass this waiting reservation.
+        if state.get('window_free') and state['phase'] == 'active':
+            continue
         if closing and state['phase'] == 'active' and 'endpoint' not in state:
             continue
         if state['phase'] != 'settled' and state.get('claim', {}).get('attempt', {}).get('input_snapshot', {}).get('bit_profile_id') == profile_id:
@@ -369,7 +371,7 @@ class PublicationJournal:
         return self._attempts(cloud_env,user_id,pending=True)
 
     @retry_write
-    def save_result(self, identity: ExecutionIdentity, result: dict, *, report_seq: int) -> dict:
+    def save_result(self, identity: ExecutionIdentity, result: dict, *, report_seq: int, receipt_endpoint=None) -> dict:
         _safe_result(result)
         if type(report_seq) is not int or report_seq <= 0:
             raise JournalConflict('result sequence must advance')
@@ -385,9 +387,21 @@ class PublicationJournal:
             if report_seq <= state['report_seq'] or state['phase']==PublicationPhase.SETTLED:
                 raise JournalConflict('result sequence is stale')
             state.update(phase=PublicationPhase.RESULT_SAVED,report_seq=report_seq,result_hash=digest)
+            if receipt_endpoint is not None:
+                state['receipt_endpoint'] = receipt_endpoint
             self._write(session,row,state,checkpoint_status=PublicationCheckpointStatus.RESULT,final_status=result['status'],report_pending=1,finished_at=utc_now_iso())
             session.add(Result(checkpoint_id=row.id,status=result['status'],result_json=_json(packet),result_hash=digest,queued_at=utc_now_iso()))
         return packet
+
+    @retry_write
+    def receipt_scene_closed(self, identity: ExecutionIdentity):
+        with self.database.session.begin() as session:
+            row, state = self._state(session, identity)
+            if state.get('receipt_endpoint') is None and not state.get('receipt_scene_closed'):
+                raise JournalConflict('no owned receipt scene to close')
+            state.pop('receipt_endpoint', None)
+            state['receipt_scene_closed'] = True
+            self._write(session, row, state)
 
     def pending(self, cloud_env: str, user_id: str) -> list[dict]:
         with self.database.session() as session:

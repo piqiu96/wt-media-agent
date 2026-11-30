@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from wt_media_agent.clients.transfer.source import SourceStream
+from wt_media_agent.clients.transfer.source import SourceStalledError, SourceStream, SourceUnavailableError
 from wt_media_agent.services.files.verified_download import download_verified, ResourceVerificationError
 
 
@@ -36,6 +36,15 @@ class VerifiedDownloadTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ResourceVerificationError): self.download(body)
             self.assertEqual(self.target.read_bytes(), b'previous')
             self.assertFalse(self.target.with_suffix('.part').exists())
+
+    def test_mismatch_reports_which_values_and_sources_were_compared(self):
+        with self.assertRaisesRegex(ResourceVerificationError,
+                r'任务快照 21 字节，HTTP 响应体实际收到 20 字节'):
+            self.download(self.body[:-1])
+        actual_sha = hashlib.sha256(b'X' * len(self.body)).hexdigest()
+        with self.assertRaisesRegex(ResourceVerificationError,
+                f'任务快照 {self.grant["sha256"]}，下载文件 {actual_sha}'):
+            self.download(b'X' * len(self.body))
 
     def test_invalid_grants_do_not_open_network_or_create_files(self):
         for changes in ({'url': 'http://store.test/object'}, {'size': True}, {'sha256': 'invalid'}):
@@ -75,7 +84,7 @@ class VerifiedDownloadTests(unittest.TestCase):
         import socket
         import threading
         import time
-        from wt_media_agent.clients.transfer.source import SourceStream
+        from wt_media_agent.clients.transfer.source import SourceStalledError, SourceStream, SourceUnavailableError
         receiver, sender = socket.socketpair()
         self.addCleanup(receiver.close); self.addCleanup(sender.close)
         receiver.settimeout(.06)
@@ -140,11 +149,54 @@ class VerifiedDownloadTests(unittest.TestCase):
         self.assertNotIn('end', opened.call_args.kwargs)
         self.assertEqual(self.target.read_bytes(), self.body)
 
+    def test_range_faults_use_one_full_request_with_size_and_digest_verification(self):
+        for fault in ('refused', 'stalled', 'short', 'corrupt', 'wrong_total'):
+            def source(url, offset=0, *, end=None, timeout):
+                if end is None:
+                    return io.BytesIO(self.body)
+                if offset != 0:
+                    return self.range_source(url, offset, end=end, timeout=timeout)
+                if fault == 'refused':
+                    raise SourceUnavailableError('bounded range refused')
+                if fault == 'stalled':
+                    raise SourceStalledError('bounded range stalled')
+                body = self.body[offset:end + 1]
+                if fault == 'short':
+                    body = body[:-1]
+                if fault == 'corrupt':
+                    body = b'X' + body[1:]
+                return SourceStream(io.BytesIO(body), len(self.body) + (fault == 'wrong_total'), True, offset)
+
+            with self.subTest(fault=fault), \
+                 patch('wt_media_agent.services.files.verified_download.PARALLEL_MIN_BYTES', 4), \
+                 patch('wt_media_agent.services.files.verified_download.open_source', side_effect=source) as opened:
+                download_verified(self.grant, self.target)
+                self.assertEqual(sum('end' not in call.kwargs for call in opened.call_args_list), 1)
+                self.assertEqual(self.target.read_bytes(), self.body)
+
+    def test_stopped_attempt_does_not_open_full_request_after_a_range_error(self):
+        active = True
+
+        def source(url, offset=0, *, end=None, timeout):
+            nonlocal active
+            self.assertIsNotNone(end)
+            active = False
+            raise SourceUnavailableError('bounded range refused')
+
+        with patch('wt_media_agent.services.files.verified_download.PARALLEL_MIN_BYTES', 4), \
+             patch('wt_media_agent.services.files.verified_download.open_source', side_effect=source) as opened:
+            with self.assertRaises(ResourceVerificationError):
+                download_verified(self.grant, self.target, current=lambda: active)
+        self.assertTrue(all('end' in call.kwargs for call in opened.call_args_list))
+        self.assertFalse(self.target.exists())
+
     def test_failed_parallel_download_never_replaces_an_existing_file(self):
         self.target.parent.mkdir()
         self.target.write_bytes(b'previous')
         for fault in ('short', 'corrupt', 'wrong_total'):
             def source(url, offset=0, *, end=None, timeout):
+                if end is None:
+                    return io.BytesIO(b'X' * len(self.body))
                 data = self.body[offset:end + 1]
                 size = len(self.body)
                 if offset == 0:
@@ -161,6 +213,6 @@ class VerifiedDownloadTests(unittest.TestCase):
                  patch('wt_media_agent.services.files.verified_download.open_source', side_effect=source) as opened:
                 with self.assertRaises(ResourceVerificationError):
                     download_verified(self.grant, self.target)
-                self.assertTrue(all('end' in call.kwargs for call in opened.call_args_list))
+                self.assertEqual(sum('end' not in call.kwargs for call in opened.call_args_list), 1)
             self.assertEqual(self.target.read_bytes(), b'previous')
             self.assertFalse(self.target.with_suffix('.part').exists())

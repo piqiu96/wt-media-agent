@@ -12,6 +12,7 @@ EXPECTED_MAJOR_VERSION = "v1"
 # Older providers cannot safely admit this concurrent publication consumer.
 REQUIRED_CONTRACT_REVISION = "2026.11.26.2"
 INDEPENDENT_PROFILE_READ_REVISION = "2026.11.28.1"
+WINDOW_FREE_CHECK_REVISION = "2026.11.30.2"
 
 
 def is_cloud_agent_compatible(metadata: Mapping[str, object]) -> bool:
@@ -48,6 +49,12 @@ def supports_independent_profile_read(metadata: Mapping[str, object]) -> bool:
         and isinstance(revision, str)
         and _compare_revision(revision, INDEPENDENT_PROFILE_READ_REVISION) >= 0
     )
+
+
+def supports_window_free_checks(metadata: Mapping[str, object]) -> bool:
+    revision = metadata.get('contract_revision')
+    return (is_cloud_agent_compatible(metadata) and isinstance(revision, str)
+            and _compare_revision(revision, WINDOW_FREE_CHECK_REVISION) >= 0)
 
 
 def _string_list(value: object) -> list[str]:

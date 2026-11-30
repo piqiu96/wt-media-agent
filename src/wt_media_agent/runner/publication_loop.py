@@ -112,7 +112,7 @@ class PublicationLoop:
             yield not self._stop.is_set() and count < self.max_workers and (not automatic or self.automatic_admission.available())
 
     def _spawn(self, kind, operation, token, *, reserved=False, key=None):
-        window = kind not in {'recovery', 'maintenance'}
+        window = kind == 'run'
         if window and not reserved and not self._slots.acquire(blocking=False):
             return False
         with self._state_lock:

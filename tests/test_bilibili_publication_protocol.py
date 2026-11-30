@@ -1,7 +1,7 @@
 import unittest
 
 from wt_media_agent.clients.bilibili.publication import (
-    BilibiliPublicationError, accepted_receipt, find_submission,
+    BilibiliPublicationError, accepted_receipt, read_submission,
     matching_partition, submission_id, work_url,
 )
 
@@ -34,30 +34,19 @@ class BilibiliProtocolTest(unittest.TestCase):
             with self.assertRaises(BilibiliPublicationError):
                 matching_partition(data, number, name)
 
-    def test_finds_original_aid_across_real_pagination(self):
+    def test_reads_one_original_aid_from_creator_detail(self):
         calls = []
         def fetch(url):
             calls.append(url)
-            page = len(calls)
-            rows = range(1, 11) if page == 1 else [11]
-            return reply({'page': {'pn': page, 'ps': 10, 'count': 11},
-                          'arc_audits': [{'Archive': {'aid': i, 'title': 'same title'}} for i in rows]})
-        self.assertEqual(find_submission(fetch, '11')['aid'], 11)
-        self.assertEqual(len(calls), 2)
+            return reply({'archive': {'aid': 11}})
+        self.assertEqual(read_submission(fetch, '11')['aid'], 11)
+        self.assertEqual(calls, ['https://member.bilibili.com/x/vupre/web/archive/view?aid=11'])
 
-    def test_missing_original_is_not_latest_or_same_title(self):
-        result = find_submission(lambda _: reply({'page': {'pn': 1, 'ps': 10, 'count': 1},
-            'arc_audits': [{'Archive': {'aid': 999, 'title': 'same title'}}]}), '123')
-        self.assertIsNone(result)
-
-    def test_invalid_pagination_and_duplicates_fail_closed(self):
-        for data in (
-            {'page': {'pn': 1, 'ps': 10, 'count': 2}, 'arc_audits': []},
-            {'page': {'pn': 1, 'ps': 10, 'count': 2}, 'arc_audits': [{'Archive': {'aid': 1}}] * 2},
-            {'page': {'pn': 1, 'ps': 10, 'count': -1}, 'arc_audits': []},
-        ):
-            with self.subTest(data=data), self.assertRaises(BilibiliPublicationError):
-                find_submission(lambda _: reply(data), '1')
+    def test_missing_detail_is_distinct_from_login_failure_or_a_different_aid(self):
+        self.assertIsNone(read_submission(lambda _: {'status': 200, 'json': {'code': -404}}, '123'))
+        for body in (reply({'archive': {'aid': 999}}), {'status': 200, 'json': {'code': -101}}, reply({})):
+            with self.subTest(body=body), self.assertRaises(BilibiliPublicationError):
+                read_submission(lambda _: body, '123')
 
 
 if __name__ == '__main__':

@@ -58,9 +58,12 @@ class Preparation:
 class Platform:
     def __init__(self,journal,ident): self.journal=journal;self.ident=ident;self.fills=0;self.clicks=0;self.fail_click=False
     def protect_scene(self,page): pass
-    def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None):
+    def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
         self.fills+=1
         self.replace_matching_draft=replace_matching_draft
+        if on_activity is not None:
+            on_activity('upload_video')
+            on_activity('fill_form')
         assert not stopped()
     def submit(self):
         assert self.journal.get(self.ident)['phase']=='click_started'
@@ -117,7 +120,7 @@ class PublicationJobTests(unittest.TestCase):
     def test_human_scene_continues_same_stack_and_rechecks_cloud_without_refill(self):
         entered, shown, result = Event(), Event(), []
         original_fill = self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None):
+        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
             original_fill(page,payload,stopped=stopped,replace_matching_draft=replace_matching_draft)
             entered.set()
             wait_for_human(shown.set)
@@ -155,7 +158,7 @@ class PublicationJobTests(unittest.TestCase):
 
     def test_human_continuation_rechecks_changed_account_before_submit(self):
         original_fill=self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None):
+        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
             original_fill(page,payload,stopped=stopped)
             wait_for_human(lambda:None)
         self.platform.fill_form=fill
@@ -280,6 +283,41 @@ class PublicationJobTests(unittest.TestCase):
         self.assertEqual(result['status'],'uncertain');self.assertEqual(self.j.get(self.i)['phase'],'result_saved')
         self.assertFalse(result['evidence']['scene_closed']);self.assertEqual(self.platform.clicks,1)
         self.assertEqual(result['platform_work_id'],'1834567890123456789')
+
+    def test_receipt_is_durable_and_reported_before_closed_scene_then_recovers_after_restart(self):
+        self.value['receipt_before_close'] = True
+        self.closed = False
+        def check_before_close(*args, **options):
+            self.assertTrue(options['owned_only'])
+            complete = [p for op, p in self.cloud.reports if op == 'complete']
+            self.assertTrue(complete)
+            self.assertEqual(complete[0]['result']['status'], 'reviewing')
+            self.assertTrue(self.j.get(self.i).get('result_hash'))
+            return self.closed
+        self.bit.close_profile_verified = check_before_close
+        self.assertEqual(self.run_job()['status'], 'reviewing')
+        self.assertEqual(self.j.get(self.i)['phase'], 'result_saved')
+        self.assertEqual(self.j.get(self.i)['receipt_endpoint'], '127.0.0.1:9999')
+        self.assertTrue(self.j.profile_in_use(self.i.bit_profile_id))
+        self.closed = True
+        original = self.cloud.report_publication
+        def confirm(token, task, operation, packet):
+            response = original(token, task, operation, packet)
+            if packet.get('scene_closed'):
+                self.cloud.original_publication_attempt = lambda *_: {
+                    'attempt_id': self.i.attempt_id, 'result_hash': packet['result_hash'],
+                    'scene_resolved': True, 'resolved_status': 'reviewing'}
+            return response
+        self.cloud.report_publication = confirm
+        recovery = PublicationJob(self.prep, self.bit, self.job.platform_factory)
+        recovery.recover('memory-only-token', self.i.user_id)
+        self.assertEqual(self.j.get(self.i)['phase'], 'settled')
+        self.assertFalse(self.j.profile_in_use(self.i.bit_profile_id))
+        self.assertEqual(self.platform.clicks, 1)
+        packets = [p for op, p in self.cloud.reports if op == 'complete']
+        self.assertEqual({p['result_hash'] for p in packets}, {packets[0]['result_hash']})
+        self.assertNotIn('scene_closed', packets[0])
+        self.assertTrue(packets[-1]['scene_closed'])
 
     def test_explicit_resolution_releases_original_scene_even_after_task_advanced(self):
         self.closed=False
@@ -520,15 +558,15 @@ class PublicationJobTests(unittest.TestCase):
         report = self.cloud.report_publication
         def observed_report(token, task, operation, packet):
             value = report(token, task, operation, packet)
-            if 'stage' not in packet and operation != 'complete':
+            if 'stage' not in packet and 'activity' not in packet and operation != 'complete':
                 pulsed.set()
                 if self.j.get(self.i)['phase'] == 'click_started':
                     submitted_pulse.set()
             return value
         self.cloud.report_publication = observed_report
         fill = self.platform.fill_form
-        def wait_for_keepalive(page, payload, *, stopped, replace_matching_draft=False,wait_for_human=None):
-            fill(page, payload, stopped=stopped)
+        def wait_for_keepalive(page, payload, *, stopped, replace_matching_draft=False,wait_for_human=None,on_activity=None):
+            fill(page, payload, stopped=stopped, on_activity=on_activity)
             self.assertTrue(pulsed.wait(2), 'upload did not receive a keepalive')
         self.platform.fill_form = wait_for_keepalive
         receipt = self.platform.read_receipt
@@ -542,13 +580,15 @@ class PublicationJobTests(unittest.TestCase):
         self.assertTrue(pulsed.is_set())
         self.assertTrue(all(op in ('report', 'complete') for op, _ in self.cloud.reports))
         packets = [packet for op, packet in self.cloud.reports if op == 'report']
-        alive = [packet for packet in packets if 'stage' not in packet]
+        alive = [packet for packet in packets if 'stage' not in packet and 'activity' not in packet]
         self.assertTrue(alive)
         self.assertTrue(all(set(packet) == {'attempt_id', 'report_seq'} for packet in alive))
         sequences = [packet['report_seq'] for packet in packets]
         self.assertTrue(all(a < b for a, b in zip(sequences, sequences[1:])))
         self.assertEqual([packet['stage'] for packet in packets if 'stage' in packet],
                          ['preparing', 'ready', 'submitting'])
+        self.assertEqual([packet['activity'] for packet in packets if 'activity' in packet],
+                         ['upload_video', 'fill_form'])
 
     def test_rejected_tag_has_actionable_safe_failure_without_submitting(self):
         from wt_media_agent.platforms.publish import PublicationTagRejected

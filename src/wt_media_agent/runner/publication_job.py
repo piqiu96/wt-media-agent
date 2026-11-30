@@ -20,8 +20,10 @@ from wt_media_agent.runtime.constants import (
     PublicationStatus,
     PublishMethod,
 )
+from wt_media_agent.clients.cloud.errors import CloudError, CloudUnavailableError
 from wt_media_agent.runner.publication_preparation import CloudExecutionStopped
 from wt_media_agent.services.browser.publication_session import capture_verified_session
+from wt_media_agent.services.browser.session import BrowserSession
 from wt_media_agent.services.files.verified_download import ResourceVerificationError
 from wt_media_agent.storage.publication import JournalConflict, publication_file_evidence
 from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublicationTagRejected, PublishControl, PublishPayload
@@ -116,6 +118,7 @@ class PublicationJob:
         preparation_message = ""
         receipt = {}
         submission_denied = False
+        last_activity = None
         source = claim['attempt']['input_snapshot']
         evidence = publication_file_evidence(source)
         evidence['bit_profile_id'] = identity.bit_profile_id
@@ -143,9 +146,32 @@ class PublicationJob:
         def should_stop():
             return stopped.is_set() or not current()
 
+        def report_activity(activity, *, resumed=False):
+            nonlocal last_activity, stop_reason
+            if activity is None or (activity == last_activity and not resumed):
+                return
+            if should_stop():
+                raise JournalConflict('execution is no longer current')
+            last_activity = activity
+            if activity == 'upload_video':
+                task_log('开始向平台上传成片')
+            elif activity == 'fill_form':
+                task_log('开始填写发布信息')
+            try:
+                with self.preparation.reporting(identity):
+                    seq = self.journal.reserve_report(identity)
+                    feedback = self.cloud.report_publication(token, identity.task_id, PublicationReport.REPORT,
+                        {'attempt_id': identity.attempt_id, 'report_seq': seq, 'activity': activity})
+            except (CloudError, CloudUnavailableError):
+                # A display-only report may fail independently of execution authorization.
+                return
+            if feedback.get('stop_requested') is True:
+                stop_reason = feedback.get('stop_reason') or stop_reason
+                raise JournalConflict('Cloud stopped the execution')
+
         def on_prepared():
             nonlocal stop_reason
-            task_log('账号校验通过，开始上传与填写发布信息')
+            task_log('发布账号校验通过')
             feedback = self.preparation.mark_ready(token, identity)
             if feedback.get('stop_reason') == PUBLICATION_INPUT_CHANGED:
                 stop_reason = PUBLICATION_INPUT_CHANGED
@@ -183,6 +209,7 @@ class PublicationJob:
                         show()  # Only the original browser thread touches Playwright.
                 if should_stop():
                     raise JournalConflict('original human scene stopped')
+                report_activity(last_activity, resumed=True)
             finally:
                 with scene['action_lock']:
                     scene['active'] = False
@@ -229,6 +256,7 @@ class PublicationJob:
             # Reject unsupported platforms before resource preparation opens a Profile.
             publisher_factory = self.platform_factory(claim['task']['platform'])
             prepared = self.preparation.prepare(token, claim, identity, current=lambda: not should_stop(),
+                                                on_activity=report_activity,
                                                 **({'task_log': task_log} if self.task_logs is not None else {}))
             self.preparation.consume_prepared(prepared)
             if should_stop():
@@ -247,7 +275,8 @@ class PublicationJob:
             receipt = publisher.publish(
                 PublishPayload(prepared.video, prepared.cover, source['content'], source['platform_uid'], portrait_cover=prepared.portrait_cover, space_cover=getattr(prepared, 'space_cover', None)),
                 PublishControl(stopped=should_stop, on_prepared=on_prepared, before_submit=before_submit,
-                    replace_matching_draft=replace_draft, wait_for_human=wait_for_human, on_tag_skipped=tag_skipped),
+                    replace_matching_draft=replace_draft, wait_for_human=wait_for_human,
+                    on_tag_skipped=tag_skipped, on_activity=report_activity),
                 method=PublishMethod.BROWSER)
             work_id = receipt.get('platform_work_id', '')
             if not isinstance(work_id, str) or not work_id.isascii() or not work_id.isdecimal() or len(work_id) > 255 or int(work_id) <= 0 or str(int(work_id)) != work_id:
@@ -285,20 +314,28 @@ class PublicationJob:
             if pulse is not None:
                 pulse.join(timeout=1.0)
 
-        if receipt and prepared is not None and self.session_cache is not None and current():
-            try:
-                platform = claim['task']['platform']
-                scope = self.session_cache.scope(identity.user_id, platform, claim['task']['media_account_id'], identity.bit_profile_id)
-                cookies = capture_verified_session(self.bitbrowser, identity.bit_profile_id, platform,
-                                                   source['platform_uid'], prepared.endpoint)
-                if cookies and current():
-                    self.session_cache.save(scope, cookies)
-                    task_log('本机登录态已缓存')
+        if receipt and claim.get('receipt_before_close') is True:
+            BrowserSession(prepared.endpoint)
+            result = {'status': PublicationStatus.REVIEWING, 'platform_work_id': work_id,
+                      'evidence': dict(evidence, receipt_id=work_id)}
+            with self.journal.profile_operations.registration(identity.bit_profile_id):
+                with self.preparation.reporting(identity):
+                    seq = self.journal.get(identity)['report_seq'] + 1
+                    packet = self.journal.save_result(identity, result, report_seq=seq, receipt_endpoint=prepared.endpoint)
+                    task_log('投稿回执已保存，正在回报 Cloud')
+                    if self._send_result(token, identity, packet):
+                        task_log('Cloud 已确认投稿回执')
+                self._cache_receipt_session(claim, identity, source, prepared, current, task_log)
+                task_log('正在确认原窗口关闭')
+                if self._close_receipt_scene(identity, prepared.endpoint):
+                    task_log('已确认原窗口关闭，正在释放窗口占用')
+                    self._send_result(token, identity, packet, scene_closed=True)
                 else:
-                    task_log('未确认可缓存的原账号登录态', 'WARN')
-            except Exception as error:
-                task_log(f'本机登录态保存失败：{type(error).__name__}', 'WARN')
+                    task_log('原窗口关闭尚未确认，回执已保存，窗口占用将继续核对', 'WARN')
+            return result
 
+        if receipt:
+            self._cache_receipt_session(claim, identity, source, prepared, current, task_log)
         task_log('正在确认原窗口关闭')
         closed = False
         if prepared is not None:
@@ -307,9 +344,6 @@ class PublicationJob:
             except Exception:
                 pass
         else:
-            # Preparation may fail before an editor exists. A read-only check
-            # can prove the reserved Profile is closed without opening or
-            # closing an unrelated browser scene.
             try:
                 closed = self.bitbrowser.is_profile_closed(identity.bit_profile_id) is True
             except Exception:
@@ -325,20 +359,54 @@ class PublicationJob:
                       'error_message': preparation_message or '本次在投稿前停止，尚未向平台提交；浏览器现场已关闭，可核对后重试。',
                       'evidence': evidence}
         if receipt:
-            evidence['receipt_id'] = receipt['platform_work_id']
-            result['platform_work_id'] = receipt['platform_work_id']
+            evidence['receipt_id'] = work_id
+            result['platform_work_id'] = work_id
             if closed is True:
-                result = {'status': PublicationStatus.REVIEWING, 'platform_work_id': receipt['platform_work_id'], 'evidence': evidence}
-            # A receipt is not a verified public link. Public URLs are attached
-            # only by the later public-result verification flow.
-        # Save first; a network failure below only leaves this exact packet to
-        # replay. It cannot re-enter preparation or the platform.
+                result = {'status': PublicationStatus.REVIEWING, 'platform_work_id': work_id, 'evidence': evidence}
         with self.preparation.reporting(identity):
             seq = self.journal.get(identity)['report_seq'] + 1
             self.journal.save_result(identity, result, report_seq=seq)
         task_log('执行结果已保存，正在回报 Cloud')
         self.recover(token, identity.user_id)
         return result
+
+    def _cache_receipt_session(self, claim, identity, source, prepared, current, task_log):
+        if prepared is not None and self.session_cache is not None and current():
+            try:
+                platform = claim['task']['platform']
+                scope = self.session_cache.scope(identity.user_id, platform, claim['task']['media_account_id'], identity.bit_profile_id)
+                cookies = capture_verified_session(self.bitbrowser, identity.bit_profile_id, platform,
+                                                   source['platform_uid'], prepared.endpoint)
+                if cookies and current():
+                    self.session_cache.save(scope, cookies)
+                    task_log('本机登录态已缓存')
+                else:
+                    task_log('未确认可缓存的原账号登录态', 'WARN')
+            except Exception as error:
+                task_log(f'本机登录态保存失败：{type(error).__name__}', 'WARN')
+
+    def _close_receipt_scene(self, identity, endpoint):
+        try:
+            if self.bitbrowser.close_profile_verified(identity.bit_profile_id, endpoint, owned_only=True) is True:
+                self.journal.receipt_scene_closed(identity)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _send_result(self, token, identity, packet, *, scene_closed=False):
+        wire = {key: value for key, value in packet.items() if key != 'task_id'}
+        if scene_closed:
+            wire['scene_closed'] = True
+        try:
+            with self.preparation.reporting(identity):
+                feedback = self.cloud.report_publication(token, identity.task_id, PublicationReport.COMPLETE, wire)
+            if (feedback.get('attempt_id'), feedback.get('result_hash')) == (identity.attempt_id, packet['result_hash']):
+                self.journal.record_delivery(identity.cloud_env, identity.user_id, packet, accepted=True)
+                return feedback
+        except Exception:
+            pass
+        return None
 
     def recover(self, token, user_id):
         confirmed = 0
@@ -354,13 +422,18 @@ class PublicationJob:
             scene_resolution = None
             try:
                 if packet is not None:
-                    wire = {key: value for key, value in packet.items() if key != 'task_id'}
-                    with self.preparation.reporting(identity):
-                        feedback = self.cloud.report_publication(token, identity.task_id, PublicationReport.COMPLETE, wire)
-                    if (feedback.get('attempt_id'), feedback.get('result_hash')) == expected:
+                    state = self.journal.get(identity)
+                    sent_close = state.get('receipt_scene_closed') is True
+                    feedback = self._send_result(token, identity, packet, scene_closed=sent_close)
+                    if feedback is not None:
                         acknowledgement = feedback
                         if packet['result'].get('evidence', {}).get('scene_closed') is True and feedback.get('task_status') in PUBLICATION_RESOLVED_STATUSES:
                             resolved_status = feedback['task_status']
+                    if state.get('receipt_endpoint'):
+                        with self.journal.profile_operations.registration(identity.bit_profile_id):
+                            endpoint = self.journal.get(identity).get('receipt_endpoint')
+                            if endpoint and self._close_receipt_scene(identity, endpoint):
+                                self._send_result(token, identity, packet, scene_closed=True)
             except Exception:
                 pass
             if not resolved_status:
@@ -379,7 +452,10 @@ class PublicationJob:
                 if acknowledgement is not None:
                     self.journal.record_delivery(identity.cloud_env, user_id, packet, accepted=True)
                 if resolved_status:
-                    self.journal.settle(identity, packet['result_hash'], task_status=resolved_status)
+                    if scene_resolution and scene_resolution.get('scene_resolved') is True:
+                        self.journal.settle_resolved(identity, scene_resolution)
+                    else:
+                        self.journal.settle(identity, packet['result_hash'], task_status=resolved_status)
                 elif acknowledgement is None and scene_resolution is not None and not was_settled:
                     self.journal.settle_resolved(identity, scene_resolution)
                 elif acknowledgement is None:

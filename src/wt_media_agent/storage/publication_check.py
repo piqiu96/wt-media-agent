@@ -27,9 +27,9 @@ class PublicationCheckStore:
             return json.loads(row.value) if row else None
 
     @retry_write
-    def begin(self, environment, user, capacity):
+    def begin(self, environment, user, capacity, *, window_free=False):
         key = self._key(environment, user)
-        value = _json(dict(request_key=str(uuid.uuid4()), phase='claiming', capacity=capacity))
+        value = _json(dict(request_key=str(uuid.uuid4()), phase='claiming', capacity=capacity, **({'window_free': True} if window_free else {})))
         with self.database.session.begin() as session:
             self.database.insert_if_absent(session, AgentMetadata, dict(key=key, value=value, updated_at=utc_now_iso()))
             row = session.get(AgentMetadata, key)
@@ -47,7 +47,7 @@ class PublicationCheckStore:
     def transition(self, environment, user, request_key, phase, next_phase, **changes):
         key = self._key(environment, user)
         with self.database.session.begin() as session:
-            if phase == 'claiming' and next_phase == 'active':
+            if phase == 'claiming' and next_phase == 'active' and changes.get('claim', {}).get('window_free_check') is not True:
                 _lock_profile_admission(session)
                 profile_id = changes.get('claim', {}).get('attempt', {}).get('input_snapshot', {}).get('bit_profile_id')
                 if profile_id and (_publication_profile_occupied(session, profile_id) or
@@ -75,11 +75,12 @@ class PublicationCheckStore:
             count = 0
             for raw in values:
                 state = json.loads(raw)
-                if not state.get('claim') or state['phase'] == 'settled':
+                if not state.get('claim') or state['phase'] == 'settled' or (state.get('window_free') and state['phase'] == 'active'):
                     continue
                 packet = state.get('packet', {})
-                closed = (state['phase'] == 'packet' and packet.get('profile_disposition') in {'not_opened', 'closed'}
-                          and (packet.get('release_only') is True or packet.get('observation', {}).get('evidence', {}).get('scene_closed') is True))
+                closed = (state['phase'] == 'packet' and packet.get('profile_disposition') in {'not_opened', 'closed', 'untouched'}
+                          and (packet.get('release_only') is True or packet.get('observation', {}).get('evidence', {}).get('scene_closed') is True
+                               or packet.get('profile_disposition') == 'untouched'))
                 if not closed:
                     count += 1
             return count
