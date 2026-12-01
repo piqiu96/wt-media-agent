@@ -6,13 +6,29 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from wt_media_agent.runtime.publication_logs import PublicationLogs
-from wt_media_agent.services.browser.session import ProfileReadSession
+from wt_media_agent.services.browser.session import BrowserSession, ProfileReadSession
 from wt_media_agent.storage.account_session import AccountSessionStore, RETENTION_NS, SystemSessionCipher
 from wt_media_agent.storage.database import Database
 from wt_media_agent.storage.migration import apply_migrations
 
 
 class PublicationLocalStateTests(unittest.TestCase):
+    def test_publication_session_closes_only_its_tab_before_disconnecting(self):
+        owner = Mock()
+        runtime = owner.start.return_value
+        browser = runtime.chromium.connect_over_cdp.return_value
+        context = Mock()
+        browser.contexts = [context]
+        existing_tab = Mock()
+        context.pages = [existing_tab]
+
+        with BrowserSession.for_publication('127.0.0.1:12345', playwright_factory=lambda: owner) as session:
+            self.assertIs(session.page, context.new_page.return_value)
+
+        session.page.close.assert_called_once_with()
+        existing_tab.close.assert_not_called()
+        runtime.stop.assert_called_once_with()
+
     def test_encrypted_session_survives_reopen_and_rebinding_discards_old_scope(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'state.sqlite3'

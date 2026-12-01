@@ -14,6 +14,7 @@ from urllib import request as urlrequest
 
 from wt_media_agent.clients.bitbrowser.errors import (
     BitBrowserIdentityError,
+    BitBrowserProfileOpenUnconfirmed,
     BitBrowserResponseError,
     BitBrowserRejectedError,
     BitBrowserUnavailableError,
@@ -171,6 +172,19 @@ class BitBrowserClient:
         endpoint = str(data.get('http') or '').strip()
         if not endpoint:
             raise BitBrowserResponseError('New check Profile returned no owned endpoint')
+        return endpoint
+
+    def open_profile_for_publication(self, profile_id: str) -> str:
+        if not self.is_profile_closed(profile_id):
+            raise BitBrowserResponseError('Publication Profile is already open')
+        payload = {'id': profile_id, 'args': ['--headless'], 'ignoreDefaultUrls': True}
+        try:
+            data = self._check_success(self._post_with_timeout('/browser/open', payload, self._mutation_timeout()))
+            endpoint = str(data.get('http') or '').strip()
+        except BitBrowserResponseError:
+            raise BitBrowserProfileOpenUnconfirmed('Publication Profile open was not confirmed') from None
+        if not endpoint:
+            raise BitBrowserProfileOpenUnconfirmed('Publication Profile returned no new endpoint')
         return endpoint
 
     def open_profile_with_devtools(self, profile_id: str) -> str:

@@ -12,7 +12,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
-from wt_media_agent.platforms.publish import PublicationInputError, PublishControl, PublishPayload, PublishReceipt
+from wt_media_agent.platforms.publish import (
+    PublicationAccountActionRequired, PublicationInputError, PublishControl, PublishPayload, PublishReceipt,
+)
 from wt_media_agent.runtime.constants import PublishMethod
 from wt_media_agent.services.browser.session import BrowserSession
 
@@ -150,6 +152,8 @@ class BrowserPublisher:
         if self.page is None or self.page.is_closed():
             raise PlatformFormError('no owned editor')
         url = urlsplit(self.page.url)
+        if not self._submitted and self._wait_for_human is None and url.scheme == 'https' and url.netloc == 'passport.baidu.com':
+            raise PublicationAccountActionRequired()
         if url.scheme != 'https' or url.netloc != 'baijiahao.baidu.com':
             raise PlatformFormError('editor origin changed')
         while self._login_challenge_visible():
@@ -162,8 +166,10 @@ class BrowserPublisher:
                 self.page.wait_for_timeout(100)
             if not self._login_challenge_visible():
                 break
-            if self._submitted or self._wait_for_human is None:
+            if self._submitted:
                 raise PlatformFormError('platform requires human security verification')
+            if self._wait_for_human is None:
+                raise PublicationAccountActionRequired(verification=True)
             start = time.monotonic()
             self._wait_for_human(self.page.bring_to_front)
             self._human_seconds += time.monotonic() - start
@@ -597,7 +603,7 @@ class BaiduPublisher:
     A used instance is not a restart/retry capability.
     """
 
-    def __init__(self, endpoint, *, browser_session_factory=BrowserSession,
+    def __init__(self, endpoint, *, browser_session_factory=BrowserSession.for_publication,
                  identity_reader=None, browser_factory=None):
         self.endpoint = endpoint
         self.browser_session_factory = browser_session_factory
@@ -614,6 +620,8 @@ class BaiduPublisher:
 
     def _verify_identity(self, expected_uid, *, page=None):
         observed = self._read_identity(page)
+        if observed.get('login_status') in ('not_logged_in', 'expired'):
+            raise PublicationAccountActionRequired()
         if (observed.get('login_status') != 'normal'
                 or observed.get('platform_account_id') != expected_uid):
             raise PublicationInputError('live platform UID differs or login unavailable')
@@ -636,7 +644,9 @@ class BaiduPublisher:
             control.on_prepared()
             control.check_stopped()
         elif control.wait_for_human is None:
-            raise PublicationInputError('platform login requires human verification')
+            if observed.get('login_status') in ('not_logged_in', 'expired'):
+                raise PublicationAccountActionRequired()
+            raise PublicationInputError('未能核对百家号账号登录状态')
         implementation = self.browser_factory()
         def human(show):
             if control.wait_for_human is None:
@@ -660,7 +670,8 @@ class BaiduPublisher:
                 control.on_prepared()
                 control.check_stopped()
             implementation.fill_form(session.page, payload, stopped=control.stopped,
-                                     replace_matching_draft=control.replace_matching_draft, wait_for_human=human,
+                                     replace_matching_draft=control.replace_matching_draft,
+                                     wait_for_human=human if control.wait_for_human is not None else None,
                                      on_activity=control.on_activity)
             control.check_stopped()
             self._verify_identity(payload.platform_uid, page=session.page)

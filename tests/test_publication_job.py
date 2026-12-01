@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
+from wt_media_agent.clients.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
 from wt_media_agent.storage.migration import apply_migrations
 from wt_media_agent.storage.database import Database
 from wt_media_agent.storage.publication import ExecutionIdentity, PublicationJournal, JournalConflict
@@ -42,11 +43,12 @@ class Cloud:
 class Preparation:
     def __init__(self,journal,cloud,ident,root):
         self.journal=journal;self.cloud_env=ident.cloud_env;self.cloud=cloud;self._locks_guard=RLock();self._report_locks={};self.ident=ident;self.root=root;self.fresh=True
+        self.headless = False
     def reporting(self,ident):
         from wt_media_agent.runner.publication_preparation import PublicationPreparation
         return PublicationPreparation.reporting(self,ident)
     def prepare(self,token,value,ident,**kwargs):
-        return SimpleNamespace(identity=ident,video=self.root/'video',cover=self.root/'cover',portrait_cover=self.root/'portrait-cover',endpoint='127.0.0.1:9999')
+        return SimpleNamespace(identity=ident,video=self.root/'video',cover=self.root/'cover',portrait_cover=self.root/'portrait-cover',endpoint='127.0.0.1:9999',headless=self.headless)
     def mark_ready(self, token, ident):
         from wt_media_agent.runner.publication_preparation import PublicationPreparation
         return PublicationPreparation.mark_ready(self,token,ident)
@@ -94,6 +96,39 @@ class PublicationJobTests(unittest.TestCase):
         s=snapshot();s.pop('platform')
         self.value={'task':{'id':self.i.task_id,'platform':'baidu'},'attempt':{'input_snapshot':dict(s,bit_profile_id=self.i.bit_profile_id)}}
     def run_job(self):return self.job.run('memory-only-token',self.value,self.i)
+
+    def test_headless_login_failure_closes_owned_scene_and_uses_existing_failure(self):
+        self.prep.headless = True
+        self.live_identity.return_value = {'login_status': 'expired', 'platform_account_id': ''}
+        closes = []
+        logs = []
+        self.bit.close_profile_verified = lambda *args, **kwargs: closes.append((args, kwargs)) or True
+        self.job.task_logs = SimpleNamespace(append=lambda *args, **kwargs: logs.append(args[-1]))
+
+        result = self.run_job()
+
+        self.assertEqual(result['status'], 'failed')
+        self.assertTrue(result['evidence']['not_submitted'])
+        self.assertIn('登录', result['error_message'])
+        self.assertIn('账号名称', result['error_message'])
+        self.assertIn(result['error_message'], logs)
+        self.assertEqual(closes, [((self.i.bit_profile_id, '127.0.0.1:9999'), {'owned_only': True})])
+        self.assertEqual((self.platform.fills, self.platform.clicks), (0, 0))
+        self.assertFalse(any(packet.get('stage') == 'awaiting_human' for _, packet in self.cloud.reports))
+
+    def test_unconfirmed_headless_launch_does_not_adopt_or_close_another_scene(self):
+        def lose_launch_reply(*args, **kwargs):
+            raise BitBrowserProfileOpenUnconfirmed('no open reply')
+
+        self.prep.prepare = lose_launch_reply
+        self.bit.is_profile_closed = lambda *args: self.fail('a missing port does not disprove a pending launch')
+        self.bit.close_profile_verified = lambda *args, **kwargs: self.fail('no owned endpoint')
+
+        result = self.run_job()
+
+        self.assertEqual(result['status'], 'uncertain')
+        self.assertFalse(result['evidence']['scene_closed'])
+        self.assertEqual((self.platform.fills, self.platform.clicks), (0, 0))
     def test_settled_scene_keeps_original_result_visible_after_restart_and_network_restore(self):
         self.closed=False
         self.cloud.lose_result=True

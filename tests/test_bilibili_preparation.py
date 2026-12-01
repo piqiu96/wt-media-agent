@@ -74,7 +74,7 @@ class BilibiliPreparationTests(unittest.TestCase):
     def test_changed_secondary_grant_or_cross_platform_snapshot_never_opens_browser(self):
         claim, identity = self.prep.claim('in-memory-token', '3')
         claim['files']['space_cover']['sha256'] = 'e'*64
-        with patch.object(self.bit, 'open_profile_with_devtools') as opened:
+        with patch.object(self.bit, 'open_profile_for_publication') as opened:
             with self.assertRaises(PublicationInputError):
                 self.prep.prepare('in-memory-token', claim, identity)
             opened.assert_not_called()

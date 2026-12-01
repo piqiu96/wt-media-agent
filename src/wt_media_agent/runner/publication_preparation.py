@@ -36,6 +36,7 @@ class PreparedPublication:
     endpoint: str
     portrait_cover: Path | None = None
     space_cover: Path | None = None
+    headless: bool = True
 
 
 
@@ -150,8 +151,8 @@ class PublicationPreparation:
             if not self.journal.profile_available(identity):
                 raise JournalConflict('Profile has another unresolved local holder')
             check_current()
-            task_log('打开原账号浏览器窗口')
-            endpoint=self.bitbrowser.open_profile_with_devtools(identity.bit_profile_id)
+            task_log('以无头模式启动原账号窗口')
+            endpoint=self.bitbrowser.open_profile_for_publication(identity.bit_profile_id)
         self._prepared.add(identity.key)
         return PreparedPublication(identity,video,cover,endpoint,
             portrait_cover=secondary_cover if secondary=='portrait_cover' else None,

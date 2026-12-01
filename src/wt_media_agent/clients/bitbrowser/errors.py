@@ -19,5 +19,9 @@ class BitBrowserUnavailableError(BitBrowserResponseError):
     """The BitBrowser Local API could not be reached."""
 
 
+class BitBrowserProfileOpenUnconfirmed(BitBrowserResponseError):
+    """An open request may have reached BitBrowser without a usable reply."""
+
+
 class BitBrowserIdentityError(BitBrowserError):
     """Profile ownership could not be verified safely."""

@@ -8,7 +8,7 @@ import unittest
 
 import test_baidu_publisher_browser as browser_harness
 from wt_media_agent.platforms.bilibili.publisher import BrowserPublisher, PlatformFormError
-from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublishPayload
+from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublicationAccountActionRequired, PublishPayload
 from wt_media_agent.services.browser.session import BrowserSession
 from wt_media_agent.clients.bilibili.cover import cover_upload_kind
 
@@ -54,6 +54,8 @@ class BilibiliPublisherBrowserTests(unittest.TestCase):
             url = route.request.url
             if url == 'https://member.bilibili.com/platform/upload/video/frame':
                 route.fulfill(content_type='text/html', body=FIXTURE)
+            elif url == 'https://member.bilibili.com/x/vupre/web/profile':
+                route.fulfill(json={'code': 0, 'data': {'profile': {'upload': {'fixture': True}}}})
             elif '/x/vupre/web/archive/pre' in url:
                 route.fulfill(json={'code': 0, 'data': {'neutral_mark': {'mark_list': [{'id': 7, 'content': '内容含营销信息'}]}}})
             elif '/x/vupre/web/archive/human/type2/list' in url:
@@ -358,6 +360,40 @@ self.addEventListener('message',e=>e.waitUntil(fetch('/preupload?name=video.mp4&
         self.adapter.submit()
         self.assertEqual(self.adapter.read_receipt(), {'platform_work_id':'123'})
         self.assertEqual(self.sent, 1)
+
+    def test_enabled_upload_input_waits_for_editor_upload_settings(self):
+        html = FIXTURE.replace("fetch('/x/vupre/web/profile');", "") + """<script>
+        const file = document.querySelector('#video-file');
+        const upload = file.onchange;
+        let ready = false;
+        file.onchange = event => { if (ready) return upload(event); };
+        setTimeout(async () => {
+          await (await fetch('/x/vupre/web/profile')).json();
+          ready = true;
+        }, 750);
+        </script>"""
+        self.page.route('https://member.bilibili.com/platform/upload/video/frame',
+                        lambda route: route.fulfill(content_type='text/html', body=html))
+        self.fill()
+        self.adapter.submit()
+        self.assertEqual(self.adapter.read_receipt(), {'platform_work_id': '123'})
+
+    def test_public_visibility_label_ignores_adjacent_explanatory_text(self):
+        self.fill()
+        self.page.locator('.vu-only-self .check-radio-v2-container').filter(
+            has=self.page.locator('.check-radio-v2-box-checked')
+        ).evaluate("(element) => element.insertAdjacentHTML('beforeend', '<small>公开后可被其他用户看到</small>')")
+        self.adapter.submit()
+        self.assertEqual(self.adapter.read_receipt(), {'platform_work_id': '123'})
+        self.assertEqual(self.adapter._request.post_data_json['is_only_self'], 0)
+
+    def test_headless_security_challenge_ends_preparation(self):
+        html = FIXTURE + '<div class="bili-captcha">security verification</div>'
+        self.page.route('https://member.bilibili.com/platform/upload/video/frame',
+                        lambda route: route.fulfill(content_type='text/html', body=html))
+        with self.assertRaisesRegex(PublicationAccountActionRequired, '安全验证'):
+            self.adapter.fill_form(self.page, self.payload, stopped=lambda: False)
+        self.assertEqual(self.sent, 0)
 
     def test_async_tag_validation_preserves_every_confirmed_tag(self):
         html=FIXTURE+"""<script>

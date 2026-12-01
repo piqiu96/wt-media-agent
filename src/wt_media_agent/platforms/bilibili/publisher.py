@@ -14,7 +14,9 @@ from wt_media_agent.clients.bilibili.publication import (
     accepted_receipt, matching_partition, response_data, submission_id,
 )
 from wt_media_agent.platforms.bilibili.identity import read_bilibili_identity
-from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublicationInputError, PublicationTagRejected
+from wt_media_agent.platforms.publish import (
+    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationInputError, PublicationTagRejected,
+)
 from wt_media_agent.runtime.constants import PublishMethod
 from wt_media_agent.services.browser.session import BrowserSession
 
@@ -25,6 +27,7 @@ _TAG_VALIDATORS = {
     '/x/app/h5/archive/tag/info': ('custom_tag', 'tag_name', 'msg'),
     '/x/vupre/web/topic/tag/check': ('topic_name', 'tag', 'content'),
 }
+_UPLOAD_PROFILE_PATH = '/x/vupre/web/profile'
 
 
 class PlatformFormError(PublicationInputError):
@@ -106,6 +109,7 @@ class BrowserPublisher:
         self._statement_id = None
         self._pre = None
         self._types = None
+        self._upload_profile_ready = False
         self._cover_fingerprint = None
         self._canvas_fingerprints = None
         self._cover_export_open = False
@@ -118,12 +122,16 @@ class BrowserPublisher:
         if self._stopped() or self.page is None or self.page.is_closed():
             raise PlatformFormError('原发布现场已停止或关闭，请回到任务核实状态')
         location = urlsplit(self.page.url)
+        if not self._submitted and self._human is None and location.scheme == 'https' and location.netloc == 'passport.bilibili.com':
+            raise PublicationAccountActionRequired()
         if location.scheme != 'https' or location.netloc != 'member.bilibili.com':
             raise PlatformFormError('发布页面地址已变化，请核对原账号现场')
         challenge = self.page.locator('.geetest_panel:visible, .bili-captcha:visible, .bili-mini-login:visible')
         if challenge.count():
-            if self._human is None or self._submitted:
+            if self._submitted:
                 raise PlatformFormError('请在原账号窗口完成安全验证后继续原尝试')
+            if self._human is None:
+                raise PublicationAccountActionRequired(verification=not self.page.locator('.bili-mini-login:visible').count())
             before = time.monotonic()
             try:
                 self._human(self.page.bring_to_front)
@@ -353,6 +361,11 @@ class BrowserPublisher:
                 logger.info('Bilibili cover response: http_status=%s ratio=%s', response.status, self._cover_requests[response.request])
             if response.status != 200:
                 return
+            if url.scheme == 'https' and url.path == _UPLOAD_PROFILE_PATH:
+                data = response_data({'status': response.status, 'json': response.json()})
+                profile = data.get('profile')
+                self._upload_profile_ready = isinstance(profile, dict) and bool(profile.get('upload'))
+                return
             if response.request in self._cover_requests:
                 body = response.json()
                 code = body.get('code') if isinstance(body, dict) else None
@@ -446,6 +459,7 @@ class BrowserPublisher:
         # Fill the actual upload component, never an image/cover file input.
         file_input = page.locator('.upload-wrp .upload input[type=file]')
         self._wait(lambda: file_input.count() == 1 and file_input.is_enabled(), timeout=60)
+        self._wait(lambda: self._upload_profile_ready and self._pre is not None, timeout=45)
         self._selected_upload = page.evaluate_handle('() => ({file:null})')
         file_input.evaluate("""(input, state) => {
           input.addEventListener('change', () => {
@@ -730,8 +744,9 @@ class BrowserPublisher:
             raise PlatformFormError('当前视频已变化，请回到原任务核对后再提交')
         page, content = self.page, self._payload.content
         options = content['bilibili']
-        visible = page.locator('.vu-only-self .check-radio-v2-container').filter(
-            has=page.locator('.check-radio-v2-box-checked')).inner_text().strip()
+        selected_visibility = page.locator('.vu-only-self .check-radio-v2-container').filter(
+            has=page.locator('.check-radio-v2-box-checked'))
+        visible = selected_visibility.get_by_text(re.compile(r'^(公开可见|仅自己可见)$')).inner_text().strip()
         observed = {
             'title': page.get_by_placeholder('请输入稿件标题', exact=True).input_value(),
             'description': self._description_text(),
@@ -790,7 +805,7 @@ class BrowserPublisher:
 
 
 class BilibiliPublisher:
-    def __init__(self, endpoint, *, browser_session_factory=BrowserSession,
+    def __init__(self, endpoint, *, browser_session_factory=BrowserSession.for_publication,
                  identity_reader=None, browser_factory=BrowserPublisher):
         self.endpoint = endpoint
         self.browser_session_factory = browser_session_factory
@@ -805,6 +820,8 @@ class BilibiliPublisher:
 
     def _verify(self, expected, page=None):
         observed = self._identity(page)
+        if observed.get('login_status') in ('not_logged_in', 'expired'):
+            raise PublicationAccountActionRequired()
         if observed.get('login_status') != 'normal' or observed.get('platform_account_id') != expected:
             raise PublicationInputError('B站当前登录身份与原任务不一致或登录已失效，请核对原账号')
 
@@ -820,7 +837,9 @@ class BilibiliPublisher:
             control.on_prepared()
             control.check_stopped()
         elif control.wait_for_human is None:
-            raise PublicationInputError('B站登录需要人工处理，请在原账号窗口完成验证')
+            if observed.get('login_status') in ('not_logged_in', 'expired'):
+                raise PublicationAccountActionRequired()
+            raise PublicationInputError('未能核对B站账号登录状态')
         implementation = self.browser_factory()
         with self.browser_session_factory(self.endpoint) as session:
             def human(show):
@@ -840,7 +859,8 @@ class BilibiliPublisher:
                 control.on_prepared()
                 control.check_stopped()
             implementation.fill_form(session.page, payload, stopped=control.stopped,
-                replace_matching_draft=control.replace_matching_draft, wait_for_human=human,
+                replace_matching_draft=control.replace_matching_draft,
+                wait_for_human=human if control.wait_for_human is not None else None,
                 on_tag_skipped=control.on_tag_skipped, on_activity=control.on_activity)
             control.check_stopped()
             self._verify(payload.platform_uid, session.page)

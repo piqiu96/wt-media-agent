@@ -165,10 +165,11 @@ class BaiduPublicationChecker:
         shown_status = status if isinstance(status, str) and status.isascii() and status.isidentifier() else '缺失或不符合格式'
         shown_published = published if type(published) is int else '缺失'
         log(f'百度单稿详情 article_id={reference.submission_id}，status={shown_status}，is_published={shown_published}')
-        if (not isinstance(status, str) or not status or type(published) is not int
-                or published not in (0, 1) or (status == 'publish') != (published == 1)):
+        if (not isinstance(status, str) or not status or type(published) is not int or published not in (0, 1)
+                or (status == 'publish' and published != 1)
+                or (published == 1 and status not in ('publish', 'analyze', 'audit'))):
             raise BaiduPublicationApiError('submission publication status is incomplete or inconsistent')
-        if published == 0:
+        if status != 'publish':
             return PublicWorkObservation('reviewing', '平台尚未确认原稿已发布',
                 '原账号和投稿 ID 匹配，百度稿件详情尚未确认发布',
                 reference.submission_id, target, lookup_result='found')

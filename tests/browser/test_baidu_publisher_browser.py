@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from wt_media_agent.platforms.baidu.publisher import BrowserPublisher, PlatformFormError
-from wt_media_agent.platforms.publish import PublishPayload
+from wt_media_agent.platforms.publish import PublicationAccountActionRequired, PublishPayload
 from wt_media_agent.services.browser.session import BrowserSession
 
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
@@ -418,7 +418,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         with self.assertRaises(PlatformFormError):self.fill()
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
         self.page.evaluate("document.body.insertAdjacentHTML('beforeend','<div class=passMod_dialog-wrapper>security verification</div>')")
-        with self.assertRaisesRegex(PlatformFormError,'human security'):self.publisher._check()
+        with self.assertRaisesRegex(PublicationAccountActionRequired, '安全验证'):
+            self.publisher._check()
 
     def test_browser_repeated_publish_request_is_blocked_and_result_stays_unknown(self):
         self.fill()

@@ -1,6 +1,6 @@
 import unittest
 
-from wt_media_agent.clients.bitbrowser import BitBrowserClient
+from wt_media_agent.clients.bitbrowser import BitBrowserClient, BitBrowserResponseError
 from wt_media_agent.clients.bitbrowser.timeouts import (
     DEFAULT_OPERATION_TIMEOUT,
     effective_timeout,
@@ -36,6 +36,31 @@ class EffectiveTimeoutTest(unittest.TestCase):
 
 
 class ClientSeamTest(unittest.TestCase):
+    def test_publication_opens_a_new_profile_headless_without_startup_tabs(self):
+        transport = FakeTransport([
+            {"success": True, "data": {}},
+            {"success": True, "data": {"http": "127.0.0.1:12345"}},
+        ])
+        client = BitBrowserClient("http://127.0.0.1:54345", transport=transport)
+        self.assertEqual(client.open_profile_for_publication("profile-1"), "127.0.0.1:12345")
+        self.assertEqual([call[0].rsplit("/", 1)[-1] for call in transport.calls], ["ports", "open"])
+        self.assertEqual(transport.calls[1][1], {
+            "id": "profile-1", "args": ["--headless"], "ignoreDefaultUrls": True,
+        })
+
+    def test_publication_refuses_an_existing_or_racing_profile(self):
+        for responses in (
+            [{"success": True, "data": {"profile-1": 12345}}],
+            [{"success": True, "data": {}}, {"success": False, "msg": "窗口已打开"}],
+            [{"success": True, "data": {}}, {"success": True, "data": {}}],
+        ):
+            with self.subTest(responses=responses):
+                transport = FakeTransport(responses)
+                client = BitBrowserClient("http://127.0.0.1:54345", transport=transport)
+                with self.assertRaises(BitBrowserResponseError):
+                    client.open_profile_for_publication("profile-1")
+                self.assertEqual(len(transport.calls), len(responses))
+
     def test_the_operation_default_is_the_single_source_for_30(self):
         self.assertEqual(BitBrowserClient.DEFAULT_CREATE_TIMEOUT, DEFAULT_OPERATION_TIMEOUT)
         self.assertEqual(BitBrowserClient.DEFAULT_MUTATION_TIMEOUT, DEFAULT_OPERATION_TIMEOUT)

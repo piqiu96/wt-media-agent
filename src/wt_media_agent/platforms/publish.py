@@ -10,6 +10,14 @@ class PublicationInputError(RuntimeError):
     """Publication input or execution control does not permit the next action."""
 
 
+class PublicationAccountActionRequired(PublicationInputError):
+    """An explicitly detected login or verification requirement."""
+
+    def __init__(self, *, verification: bool = False):
+        reason = '平台要求安全验证' if verification else '发布账号未登录或登录已失效'
+        super().__init__(f'{reason}。请在发布任务中点击账号名称，打开窗口处理，完成后关闭窗口并重试。')
+
+
 class PublicationTagRejected(PublicationInputError):
     """The platform explicitly rejected configured tags; no upstream text."""
     def __init__(self, position: int | None = None):

@@ -40,7 +40,7 @@ $('.ql-editor').oninput=()=>{
  copy.querySelectorAll('br').forEach(br=>br.replaceWith(document.createTextNode('\n')));
  window.fixture.description=copy.textContent;
 };
-fetch('/x/vupre/web/archive/pre');fetch('/x/vupre/web/archive/human/type2/list');
+fetch('/x/vupre/web/profile');fetch('/x/vupre/web/archive/pre');fetch('/x/vupre/web/archive/human/type2/list');
 $('#upload').onclick=()=>$('#video-file').click();
 $('#video-file').onchange=async e=>{
  const f=e.target.files[0];

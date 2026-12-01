@@ -20,13 +20,16 @@ from wt_media_agent.runtime.constants import (
     PublicationStatus,
     PublishMethod,
 )
+from wt_media_agent.clients.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
 from wt_media_agent.clients.cloud.errors import CloudError, CloudUnavailableError
 from wt_media_agent.runner.publication_preparation import CloudExecutionStopped
 from wt_media_agent.services.browser.publication_session import capture_verified_session
 from wt_media_agent.services.browser.session import BrowserSession
 from wt_media_agent.services.files.verified_download import ResourceVerificationError
 from wt_media_agent.storage.publication import JournalConflict, publication_file_evidence
-from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublicationTagRejected, PublishControl, PublishPayload
+from wt_media_agent.platforms.publish import (
+    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationTagRejected, PublishControl, PublishPayload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +121,7 @@ class PublicationJob:
         preparation_message = ""
         receipt = {}
         submission_denied = False
+        open_unconfirmed = False
         last_activity = None
         source = claim['attempt']['input_snapshot']
         evidence = publication_file_evidence(source)
@@ -275,7 +279,7 @@ class PublicationJob:
             receipt = publisher.publish(
                 PublishPayload(prepared.video, prepared.cover, source['content'], source['platform_uid'], portrait_cover=prepared.portrait_cover, space_cover=getattr(prepared, 'space_cover', None)),
                 PublishControl(stopped=should_stop, on_prepared=on_prepared, before_submit=before_submit,
-                    replace_matching_draft=replace_draft, wait_for_human=wait_for_human,
+                    replace_matching_draft=replace_draft, wait_for_human=None if prepared.headless else wait_for_human,
                     on_tag_skipped=tag_skipped, on_activity=report_activity),
                 method=PublishMethod.BROWSER)
             work_id = receipt.get('platform_work_id', '')
@@ -283,6 +287,7 @@ class PublicationJob:
                 raise JournalConflict('no credible platform receipt')
             task_log(f'平台已受理，投稿回执 {work_id}')
         except Exception as error:
+            open_unconfirmed = isinstance(error, BitBrowserProfileOpenUnconfirmed)
             if isinstance(error, CloudExecutionStopped) and error.reason == PUBLICATION_INPUT_CHANGED:
                 stop_reason = PUBLICATION_INPUT_CHANGED
             location = error.__traceback__
@@ -301,6 +306,10 @@ class PublicationJob:
                 _browser_error_kind(error), ">".join(failure_path))
             if isinstance(error, ExistingPublicationDraft):
                 preparation_message = '平台恢复了未提交的视频，本次任务未投稿。请核对原账号窗口中的未提交视频后再重试；系统不会自动覆盖或丢弃。'
+            elif isinstance(error, PublicationAccountActionRequired):
+                preparation_message = str(error)
+            elif open_unconfirmed:
+                preparation_message = '无法确认比特窗口是否已启动，请核对原发布任务和窗口。'
             elif isinstance(error, PublicationTagRejected):
                 preparation_message = error.operator_message
             elif isinstance(error, ResourceVerificationError):
@@ -340,10 +349,12 @@ class PublicationJob:
         closed = False
         if prepared is not None:
             try:
-                closed = self.bitbrowser.close_profile_verified(identity.bit_profile_id, prepared.endpoint)
+                options = {'owned_only': True} if prepared.headless else {}
+                with self.journal.profile_operations.registration(identity.bit_profile_id):
+                    closed = self.bitbrowser.close_profile_verified(identity.bit_profile_id, prepared.endpoint, **options)
             except Exception:
                 pass
-        else:
+        elif not open_unconfirmed:
             try:
                 closed = self.bitbrowser.is_profile_closed(identity.bit_profile_id) is True
             except Exception:

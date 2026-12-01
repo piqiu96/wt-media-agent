@@ -28,7 +28,7 @@ class HumanConcurrencyTests(unittest.TestCase):
         self.cloud.original_publication_attempt.side_effect=ConnectionError('not needed')
         self.bit=SimpleNamespace(close_profile_verified=lambda *args:True)
         self.prep=PublicationPreparation(self.cloud,self.bit,self.j,PublicationClaimStore(self.db),self.tmp.name,cloud_env='dev')
-        self.prep.prepare=lambda token,claim,i,**kw:SimpleNamespace(identity=i,video=Path('video'),cover=Path('cover'),portrait_cover=Path('portrait'),endpoint=i.task_id)
+        self.prep.prepare=lambda token,claim,i,**kw:SimpleNamespace(identity=i,video=Path('video'),cover=Path('cover'),portrait_cover=Path('portrait'),endpoint=i.task_id,headless=False)
         self.prep.consume_prepared=lambda prepared:None
         self.threads=[];self.results={};self.shown_threads={};self.worker_threads={}
         outer=self

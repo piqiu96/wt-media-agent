@@ -4,15 +4,20 @@ from contextlib import contextmanager
 
 
 class BrowserSession:
-    def __init__(self, endpoint, *, playwright_factory=None):
+    def __init__(self, endpoint, *, playwright_factory=None, close_page_on_exit=False):
         parsed = urlsplit('http://' + endpoint)
         if (parsed.hostname not in ('127.0.0.1', 'localhost', '::1') or not parsed.port
                 or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
             raise ValueError('browser endpoint must be a local host and port')
         self.endpoint = 'http://' + endpoint
         self._factory = playwright_factory
+        self._close_page_on_exit = close_page_on_exit
         self._runtime = None
         self.page = None
+
+    @classmethod
+    def for_publication(cls, endpoint, *, playwright_factory=None):
+        return cls(endpoint, playwright_factory=playwright_factory, close_page_on_exit=True)
 
     def __enter__(self):
         if self._factory is None:
@@ -41,7 +46,12 @@ class BrowserSession:
             runtime.stop()  # disconnect; retain editor for reconciliation
 
     def __exit__(self, exc_type, *_):
-        if exc_type is None:
+        if self._close_page_on_exit:
+            try:
+                self.page.close()
+            except Exception:
+                pass
+        if exc_type is None and not self._close_page_on_exit:
             self.close()
         else:
             try:

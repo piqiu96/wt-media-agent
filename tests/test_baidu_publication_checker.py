@@ -46,6 +46,24 @@ class BaiduPublicationCheckerTests(unittest.TestCase):
         self.browser.assert_not_called()
         self.client.close.assert_called_once()
 
+    def test_analyzing_and_auditing_stay_in_review_even_with_publication_flag(self):
+        from dataclasses import replace
+
+        control = replace(self.control(), load_session=Mock(return_value=Mock(cookies=[])),
+                          confirm_session=Mock())
+        for status in ('analyze', 'audit'):
+            with self.subTest(status=status):
+                self.client.read_submission.return_value = dict(
+                    self.row, status=status, is_published=1)
+                result = self.checker.check(self.reference, control)
+                self.assertEqual((result.conclusion, result.lookup_result), ('reviewing', 'found'))
+                self.assertEqual(result.submission_id, '123')
+                self.assertEqual(result.work_id, '')
+                self.assertEqual(result.work_url, '')
+                self.assertIsNone(result.published_at)
+        self.client.read_work_url.assert_not_called()
+        self.browser.assert_not_called()
+
     def test_published_detail_uses_backend_publish_at_without_opening_browser(self):
         self.published()
         result = self.checker.check(self.reference, self.control())

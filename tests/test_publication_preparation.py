@@ -57,7 +57,7 @@ class FakeCloud:
 class FakeBit:
  def __init__(self):self.scans=0
  def scan_profiles(self):self.scans+=1;return SimpleNamespace(profiles=[SimpleNamespace(bit_profile_id='actual-bit-profile',main_user_id='main-3')])
- def open_profile_with_devtools(self, profile):return '127.0.0.1:9999'
+ def open_profile_for_publication(self, profile):return '127.0.0.1:9999'
 
 class PublicationPreparationTests(unittest.TestCase):
  def setUp(self):
@@ -97,7 +97,7 @@ class PublicationPreparationTests(unittest.TestCase):
  def test_wrong_digest_grant_is_rejected_before_browser_open(self):
   value,i=self.p.claim('memory-token','3');value['files']['video']['sha256']='c'*64
   logs=[]
-  with patch.object(self.bit, 'open_profile_with_devtools') as browser:
+  with patch.object(self.bit, 'open_profile_for_publication') as browser:
    with self.assertRaises(PublicationInputError):
     self.p.prepare('memory-token',value,i,task_log=lambda message,level:logs.append((level,message)))
    browser.assert_not_called()
@@ -107,7 +107,7 @@ class PublicationPreparationTests(unittest.TestCase):
   self.assertIn('Cloud 下载授权 ' + 'c'*64, logs[0][1])
  def test_lost_ready_response_remains_durable_and_never_reenters(self):
   value,i=self.p.claim('memory-token','3');self.cloud.fail_report=True
-  with patch('wt_media_agent.runner.publication_preparation.download_verified'), patch.object(self.bit, 'open_profile_with_devtools', return_value='127.0.0.1:9999') as browser:
+  with patch('wt_media_agent.runner.publication_preparation.download_verified'), patch.object(self.bit, 'open_profile_for_publication', return_value='127.0.0.1:9999') as browser:
    prepared=self.p.prepare('memory-token',value,i)
    self.p.consume_prepared(prepared)
    publisher=BaiduPublisher(prepared.endpoint, identity_reader=lambda endpoint: {'login_status':'normal','platform_account_id':snapshot()['platform_uid']})
@@ -142,7 +142,7 @@ class PublicationPreparationTests(unittest.TestCase):
   from wt_media_agent.runner.publication_preparation import CloudExecutionStopped
   value,i=self.p.claim('memory-token','3');active=[True]
   def downloaded(*args,**kw):active[0]=False
-  with patch('wt_media_agent.runner.publication_preparation.download_verified',side_effect=downloaded) as download, patch.object(self.bit,'open_profile_with_devtools') as browser:
+  with patch('wt_media_agent.runner.publication_preparation.download_verified',side_effect=downloaded) as download, patch.object(self.bit,'open_profile_for_publication') as browser:
    with self.assertRaises(CloudExecutionStopped):self.p.prepare('memory-token',value,i,current=lambda:active[0])
    self.assertEqual(download.call_count,1);browser.assert_not_called()
  def test_three_files_share_one_preparation_deadline(self):
@@ -157,7 +157,7 @@ class PublicationPreparationTests(unittest.TestCase):
   def downloading(grant,target,*,current,deadline,on_fallback):
    clock[0]+=1200 if target.name=='video.mp4' else 1
    if not current() or clock[0]>=deadline:raise ResourceVerificationError('deadline reached')
-  with patch('wt_media_agent.runner.publication_preparation.time.monotonic',side_effect=lambda:clock[0]), patch('wt_media_agent.runner.publication_preparation.download_verified',side_effect=downloading), patch.object(self.bit,'open_profile_with_devtools',return_value='127.0.0.1:9999') as browser:
+  with patch('wt_media_agent.runner.publication_preparation.time.monotonic',side_effect=lambda:clock[0]), patch('wt_media_agent.runner.publication_preparation.download_verified',side_effect=downloading), patch.object(self.bit,'open_profile_for_publication',return_value='127.0.0.1:9999') as browser:
    prepared=self.p.prepare('memory-token',value,i)
    self.assertEqual(prepared.endpoint,'127.0.0.1:9999')
    browser.assert_called_once()
@@ -173,7 +173,7 @@ class PublicationPreparationTests(unittest.TestCase):
    opened.append(target.name)
    clock[0]+=1200 if target.name=='video.mp4' else 1
    if not current() or clock[0]>=deadline:raise ResourceVerificationError('deadline reached')
-  with patch('wt_media_agent.runner.publication_preparation.time.monotonic',side_effect=lambda:clock[0]), patch('wt_media_agent.runner.publication_preparation.download_verified',side_effect=downloading), patch.object(self.bit,'open_profile_with_devtools',return_value='127.0.0.1:9999') as browser:
+  with patch('wt_media_agent.runner.publication_preparation.time.monotonic',side_effect=lambda:clock[0]), patch('wt_media_agent.runner.publication_preparation.download_verified',side_effect=downloading), patch.object(self.bit,'open_profile_for_publication',return_value='127.0.0.1:9999') as browser:
    self.p.prepare('memory-token',value,i)
    browser.assert_called_once()
   self.assertEqual(opened,['cover','portrait-cover','video.mp4'])
