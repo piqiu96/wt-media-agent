@@ -17,7 +17,7 @@ BitBrowser settings come from `config/agent.toml`; each key can be overridden by
 - `WT_MEDIA_BITBROWSER_API_URL`: local service base URL. Its default is a runtime
   parameter and lives where runtime parameters live — `config/agent.toml`
   (`runtime/constants.py` carries the built-in fallback). It is not restated here.
-- `WT_MEDIA_BITBROWSER_TIMEOUT_SECONDS`: request timeout, default `5`.
+- `WT_MEDIA_BITBROWSER_TIMEOUT_SECONDS` overrides `bitbrowser.timeout_seconds` for BitBrowser requests. For a packaged Agent, the release replaces `config/agent.toml` with `config_online/agent.toml`. SQLite lock waits use the separate `database.timeout_seconds` setting described in the [configuration guide](config/README.md).
 
 ## Key Directories
 
