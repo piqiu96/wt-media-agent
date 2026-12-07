@@ -1,31 +1,12 @@
-# Agent config
+# Agent 运行配置（`config/`）
 
-Runtime configuration. This directory is the only one the Agent reads.
+运行期唯一读取的配置目录。单键优先级为：**环境变量 > `config/agent.toml` > 代码内置默认值**（具体键映射见 `src/wt_media_agent/runtime/config.py`）。
 
-- `agent.toml` -- the development configuration. Precedence per key is
-  environment variable > this file > built-in default.
-- Credentials. `runtime_token` is read from the environment only, and the loader
-  ignores *any* sensitive key it finds in a TOML file -- token, password,
-  secret, cookie and friends -- reporting it by name and never by value. Do not
-  put a working credential here expecting the runtime to pick it up. The
-  environment does not ship in the release artifact; this file does.
-- A missing file is not an error: every key falls back to its built-in default,
-  which is how a bundled sidecar starts before Desktop passes anything in. A
-  malformed file *is* an error, and startup fails with the file and the parse
-  problem named.
+## 核心规则
 
-`config_online/` is the release replacement source. Shipping copies that
-directory over this one, wholesale. The two directories are kept 1:1 in
-filenames and key sets, and a test asserts it.
-
-
-Cloud 连接使用 `[cloud].cloud_env`（`dev/test/pre/prod`，环境变量 `WT_MEDIA_CLOUD_ENV`）。
-应用运行环境 `environment` 同样只接受 `dev/test/pre/prod`，默认开发配置为 `dev`、发布配置为 `prod`；两者独立，例如 `environment=dev` 可连接 `cloud_env=prod`。debug/release 是构建模式。旧的 development/production/staging 配置值需改为 dev/prod/pre。
-地址和环境必须对应；更换地址别名不改变环境身份。发布替换源为 prod，开发配置为 dev。
-
-SQLite 的持久化策略和锁等待分别读 `database.synchronous` 和 `database.timeout_seconds`，BitBrowser 请求单独读 `bitbrowser.timeout_seconds`。开发值见本目录 `agent.toml`，随包值见 `config_online/agent.toml`；逐键环境覆盖与回退见 `src/wt_media_agent/runtime/config.py`。新数据库连接统一设置持久化策略、外键与 WAL。
-业务代码使用 ORM 默认事务。SQLite 文件仍由既有 data_dir 规则决定，不按 Cloud 环境拆文件。
-
-旧库升级遇到缺少环境或用户的记录时会保留原库并拒绝猜测身份。核实后使用迁移入口的
-`--legacy-cloud-env`、`--legacy-user-id`，涉及历史发布或未确认领取时再提供 `--legacy-cloud-url`。
-升级失败不删除旧数据，不会创建新领取键绕过结果未知的旧请求。
+- **缺失容错与语法强校验**：配置文件不存在时全部回退至内置默认值（保证冻结 Sidecar 在 Desktop 注入参数前可先行启动）；但文件语法或字段类型非法会直接终止启动并指明错误位置。
+- **凭据隔离**：`runtime_token` 等敏感信息只从环境变量读取；加载器会自动忽略 TOML 中任何包含 `token`、`password`、`secret`、`cookie` 等敏感词的键名（仅告警键名、不打印值）。
+- **发布镜像约束**：`config_online/` 在打包时整体覆盖本目录，两目录的文件名与配置键集合必须保持 `1:1` 一致（由单测强制校验）。
+- **环境矩阵**：`environment`（应用自身环境，开发默认 `dev`、发布默认 `prod`）与 `[cloud].cloud_env`（目标云端环境，对应 `WT_MEDIA_CLOUD_ENV`）均仅接受 `dev / test / pre / prod` 且彼此独立；`cloud.base_url` 须与所选 `cloud_env` 匹配。
+- **SQLite 与超时参数**：数据库持久化策略与锁等待由 `database.synchronous`、`database.timeout_seconds` 控制（连接统一开启外键与 WAL）；BitBrowser 请求超时独立读取 `bitbrowser.timeout_seconds`。
+- **历史本地库升级**：旧版 SQLite 记录若缺失环境或用户归属，迁移会保留原库并拒绝猜测身份；核实后通过 `--legacy-cloud-env`、`--legacy-user-id`（含在途发布领取时补充 `--legacy-cloud-url`）显式迁移，严禁生成新领取键绕过结果未知的历史请求。

@@ -1,50 +1,31 @@
 # WT Media Agent：目录地图
 
-本文件只用于代码定位、运行模式、验证入口和默认扫描边界。架构与执行规则见 `AGENT-INDEX.md`，实现事实以当前代码为准。
+用于定位模块、区分运行模式与查找验证入口；架构约束见 `AGENT-INDEX.md`。
 
-## Python 运行时
+## Python 源码与配置
 
-| 位置 | 主要内容 | 模式 | 适用任务 |
-| --- | --- | --- | --- |
-| `src/wt_media_agent/bootstrap/` | 生产装配与进程入口 | Local／Cloud／Sidecar | 启动顺序、服务装配 |
-| `src/wt_media_agent/runtime/` | 配置、路径、日志和运行环境 | 共用 | 配置、日志、发布环境 |
-| `src/wt_media_agent/clients/cloud/` | Cloud 通信与兼容检查 | 共用 | Agent Token、绑定、file-transfer 租约 |
-| `src/wt_media_agent/clients/bitbrowser/` | BitBrowser 客户端 | Local | Profile 与浏览器窗口 |
-| `src/wt_media_agent/clients/` | 平台基础 API 与身份适配 | 主要为 Local | 出站请求与响应处理 |
-| `src/wt_media_agent/platforms/` | 独立平台业务能力；`publish.py` 公共协议，`baidu/publisher.py` 发布实现 | 主要为 Local | 组合 API／浏览器的业务执行；一期发布方式仅 browser |
-| `src/wt_media_agent/services/` | 浏览器、Cookie、代理等执行辅助能力 | 主要为 Local | 本机执行细节 |
-| `src/wt_media_agent/services/files/` | 文件准备、大小与摘要校验 | 共用 | 已授权资源完整性 |
-| `src/wt_media_agent/executors/` | file-transfer 执行 | 共用 | 下载、校验和恢复结果 |
-| `src/wt_media_agent/runner/` | file-transfer 租约循环与恢复 | 共用 | 下载租约语义 |
-| `src/wt_media_agent/storage/` | 本进程状态与检查点 | 共用 | 恢复、本地持久化 |
-| `src/wt_media_agent/local_api/` | Desktop 使用的本地控制 API | Local | 本机接口、健康状态 |
-| `src/wt_media_agent/adapters/` | 平台适配预留目录，当前不视为已交付实现 | 按任务确认 | 新平台适配 |
-| `contracts/` | 本地 API、错误与事件契约 | Local／共用 | 对外接口变化 |
-| `config/`、`config_online/` | 运行配置与发布替换源 | 共用 | 配置和打包 |
+| 位置 | 职责 | 运行模式 | 适用任务 |
+| :--- | :--- | :--- | :--- |
+| `src/wt_media_agent/bootstrap/` | 统一资源装配与各模式进程入口 | Local / Cloud / Sidecar | 启动顺序、服务注册 |
+| `src/wt_media_agent/runtime/` | 配置解析、路径、日志、内置 CA 选择与版本信息 | 共用 | 配置项、日志与冻结包环境 |
+| `src/wt_media_agent/clients/cloud/` | Cloud 协议客户端与版本兼容握手 | 共用 | Agent Token、文件传输与发布/指标租约 |
+| `src/wt_media_agent/clients/bitbrowser/` | BitBrowser 本地 API 客户端 | Local | Profile 扫描、窗口开关与配置读写 |
+| `src/wt_media_agent/clients/` | 各平台基础 HTTP 客户端与身份查询 | 主要为 Local | 平台接口调用与响应解析 |
+| `src/wt_media_agent/platforms/` | 平台级发布、原稿核验与公开指标采集实现 | 主要为 Local | 百度/B 站等浏览器与 API 组合能力 |
+| `src/wt_media_agent/services/` | 浏览器会话/CDP、Cookie、代理与本地文件校验（`files/`） | Local / 共用 | 浏览器控制细节与文件摘要校验 |
+| `src/wt_media_agent/runner/`、`executors/` | 任务租约循环、恢复编排与文件下载执行 | 共用 | 租约续期、断点恢复与结果结算 |
+| `src/wt_media_agent/storage/` | 本地 SQLite 状态存储与迁移 | 共用 | 检查点、发布草稿与本地幂等记录 |
+| `src/wt_media_agent/local_api/` | 供 Desktop Rust 层代理的回环 HTTP 控制接口 | Local | 本机状态、Profile/Cookie/代理操作、草稿 |
+| `src/wt_media_agent/adapters/` | 适配扩展预留目录 | 按需 | 新执行器适配 |
+| `contracts/` | 本地 API、事件、状态枚举与错误码契约 | Local / 共用 | 对 Desktop 接口与契约演进 |
+| `config/`、`config_online/`、`resources/` | 开发运行配置、发布替换配置与内置根证书 | 共用 | 配置默认值、打包替换与 HTTPS 信任链 |
 
-## 测试与验证入口
+## 测试与工具入口
 
-| 范围 | 优先入口 |
-| --- | --- |
-| Python 模块 | `tests/` 和目标模块附近的测试；仓库已有 `pyproject.toml` 配置 |
-| Cloud 任务协议 | `contracts/`、`src/wt_media_agent/clients/cloud/` 与 Cloud 提供方 |
-| Desktop 本地接口 | `src/wt_media_agent/local_api/`、`contracts/` 与 Desktop 调用方 |
-| Sidecar 与发布 | `scripts/` 中已有的构建、打包和验证脚本 |
+- **单元与契约测试**：`tests/`（如契约一致性 `tests/test_contract_docs.py`、发布配置检查 `tests/test_config_shipping.py`、隔离浏览器测试 `tests/browser/`）。
+- **开发与打包脚本**：`scripts/`（详见 `scripts/README.md`，含 Sidecar 打包 `scripts/build_desktop_sidecar.py` 与冻结包冒烟 `scripts/verify/smoke_frozen_browser.py`）。
+- **本地启停**：`bin/control.sh {start|status|stop|help}`。
 
-优先复用仓库已有验证方式，不在本文件复制具体命令。
+## 默认跳过目录
 
-## 工具
-
-- `scripts/`：开发、验证和发布脚本。
-- `bin/`：本地进程控制及运行辅助。
-
-## 默认跳过
-
-日常代码检索默认跳过：
-
-- Python 缓存、虚拟环境和依赖目录，如 `__pycache__/`、`.venv/`。
-- 构建产物、日志、缓存、临时文件和覆盖率结果。
-- 依赖锁文件与其他生成内容。
-- `.git/` 等版本控制元数据。
-
-任务直接涉及这些内容时再进入。
+日常检索默认跳过：`__pycache__/`、`.pytest_cache/`、`.venv/`、构建产物、日志/覆盖率输出、锁文件与 `.git/`。

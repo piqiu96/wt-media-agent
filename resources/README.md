@@ -1,25 +1,11 @@
-# Frozen Agent CA bundle
+# 冻结包内置根证书（`resources/`）
 
-`ca-bundle.pem` is the unmodified `cacert.pem` from certifi 2026.7.22. certifi
-packages Mozilla's public root certificates; it is a public trust store, not a
-private key or a certificate issued specifically for WT Media. Its MPL-2.0
-license notice is included in `ca-bundle.LICENSE`. The source version and exact
-file SHA-256 are pinned in `ca-bundle.json`.
+`ca-bundle.pem` 原样提取自官方 PyPI 发布的 `certifi 2026.7.22`（Mozilla 公共根证书库，采用 `ca-bundle.LICENSE` 中的 MPL-2.0 协议），来源版本与文件 SHA-256 锁定在 `ca-bundle.json` 中。
 
-The sidecar build checks the SHA-256 and embeds the PEM, metadata, and license
-under `certs/` in the executable. A frozen Agent selects that PEM at startup.
-`SSL_CERT_FILE` can override it for an explicitly managed private CA store.
-Certificate and hostname verification remain enabled.
+Sidecar 打包时会校验哈希并将 PEM、元数据与许可证嵌入可执行文件的 `certs/` 目录。冻结态 Agent 启动时默认加载该证书包以完成 Cloud HTTPS 校验（始终开启证书链与主机名校验）；私有 CA 环境可通过显式设置 `SSL_CERT_FILE` 覆盖。
 
-To update the bundle:
+## 升级步骤
 
-1. Select a published certifi release from its official PyPI project page.
-2. In a temporary environment, obtain that release's `certifi/cacert.pem` and
-   license file from the same wheel. Copy them without editing certificate text.
-3. Update `ca-bundle.json` with the source version and the SHA-256 of the PEM.
-4. Run `python -m unittest tests.test_bundled_ca`, build the sidecar, and check
-   that a frozen instance reaches Cloud HTTPS without `SSL_CERT_FILE`.
-
-Do not generate a new CA, copy a developer machine's system trust store, or
-bundle a server leaf certificate. Those sources are not stable public release
-inputs.
+1. 从官方 PyPI 获取新版本 `certifi` wheel 包，原样复制其中的 `certifi/cacert.pem` 与许可证文件（禁止手工编辑证书内容、导出开发机系统钥匙串或绑定单站点业务证书）。
+2. 更新 `ca-bundle.json` 中的版本号与 PEM 文件 SHA-256。
+3. 运行 `python3 -m unittest tests.test_bundled_ca`，重新构建 Sidecar，并在不设置 `SSL_CERT_FILE` 的前提下验证冻结进程可正常访问线上 Cloud HTTPS。

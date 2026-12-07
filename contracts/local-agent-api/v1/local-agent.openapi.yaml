@@ -1,29 +1,9 @@
 openapi: 3.0.3
 info:
   title: WT Media Local Agent Loopback API
-  # Bumped by CHG-20260923-057 T-08: /api/v1/health added, /healthz untouched.
-  # Bumped by CHG-20260924-061 T-04: /api/v1/save-directory added.
-  # Bumped by CHG-20261002-074: `scan` parameter added to /api/v1/status.
-  # Bumped by CHG-20261023-101: Agent Token, BitBrowser bind, sensitive preflight and
-  # permit finish, profile CRUD, cookie read; scan observations now carry `observed_at`.
-  # Bumped by CHG-20261015-098 (round 3): platform id `baijiahao` renamed to `baidu`.
-  # Bumped by CHG-20261028-099: retire generic task preflight/permit routes and proxy-check.
   version: 2026.11.28.2
-  description: |
-    The loopback API the Desktop drives on this machine. Every route requires the
-    local runtime token (`Authorization: Bearer <runtime token>`) when one is
-    configured; an unauthenticated request answers `401 {"error": "unauthorized"}`.
-
-    Routes that act for the signed-in user (`/api/v1/agent-token`,
-    `/api/v1/bit-account/bind`) additionally need the Agent
-    Token that the Desktop obtained from Cloud and handed to
-    `POST /api/v1/agent-token`. That token lives in memory only: this API never
-    echoes it back, never writes it to disk, and answers `400 agent_token_required`
-    when none has been provided. Publication scene actions also call Cloud to verify
-    the current session, original task, attempt and revision before proceeding.
-
-    Errors use `{error: {code, message?, retryable?, recovery_action?}}`; codes are
-    listed in `contracts/local-error-codes/`.
+  description: >-
+    Desktop 本机回环控制 API。配置 runtime token 时所有路由均要求 `Authorization: Bearer <runtime token>`；涉及当前登录用户的路由还需先通过 `POST /api/v1/agent-token` 注入内存态 Agent Token。错误码见 `contracts/local-error-codes/`。
 servers:
   - url: http://127.0.0.1:8765
 paths:
@@ -39,21 +19,7 @@ paths:
   /api/v1/health:
     get:
       operationId: localAgentAggregateHealth
-      description: |
-        Aggregate health: Agent version and Agent status, plus the status of
-        Cloud, BitBrowser and Storage (CHG-20260923-057 T-08; architecture
-        baseline §5.6, ADR-0016 §10). `/healthz` is frozen and is not this.
-
-        Two guarantees, both about what this endpoint does *not* do:
-
-        - It sends no outbound write request for any reason -- no heartbeat, no
-          task claim, nothing that changes state on the far side. Cloud is
-          probed with a TCP connection to the configured host and port and
-          nothing else, so `cloud.status` is *reachability*: a Cloud that
-          accepts the connection and then rejects this Agent's token still
-          reports `normal`.
-        - It never fails because a dependency is unavailable. Each dependency
-          degrades on its own and the response is 200 either way.
+      description: 聚合健康检查（Agent、Cloud TCP 可达性、BitBrowser 与本地存储只读探活，始终返回 200，不发起任何远端写请求）。
       responses:
         '200':
           description: Aggregate health; one or more dependencies may be degraded.
@@ -63,18 +29,7 @@ paths:
   /api/v1/status:
     get:
       operationId: localAgentStatus
-      description: |
-        Current observable Agent state, including the BitBrowser profile scan.
-        That scan is one `POST /browser/list` against the BitBrowser app, so a
-        caller that polls only to show a health verdict may ask to reuse a
-        recent one instead of paying for a fresh one every time.
-
-        `scan=reuse` serves the last *successful* scan if it is under five
-        minutes old (otherwise it scans anyway), and is only for background
-        polling. The live scan is the default because `main_user_id` is what
-        Cloud's execution gate and the account-bind flow act on: a reused one
-        can describe a machine that has since changed account, and a stale id
-        there is a wrong answer rather than a late one.
+      description: 查询当前 Agent 状态与 BitBrowser Profile 扫描结果（默认 `live` 实时扫描，`reuse` 允许后台轮询复用 5 分钟内的最近一次成功快照）。
       parameters:
         - name: scan
           in: query
@@ -83,10 +38,7 @@ paths:
             type: string
             enum: [live, reuse]
             default: live
-          description: |
-            `live` (default, and what an absent parameter means) scans
-            BitBrowser now. `reuse` accepts a scan up to five minutes old and
-            may still scan when none is cached.
+          description: "`live` 立即扫描 BitBrowser；`reuse` 复用 5 分钟内的成功缓存（无缓存时仍实时扫描）。"
       responses:
         '200':
           description: Current observable Agent state.
@@ -109,11 +61,7 @@ paths:
   /api/v1/agent-token:
     post:
       operationId: setAgentToken
-      description: |
-        The Desktop hands over the Agent Token it exchanged from its Cloud
-        Desktop session. Write-only: the answer says whether the Agent holds a
-        token and when it expires, never the token itself. Replacing it does not
-        interrupt a running task.
+      description: 注入 Desktop 会话置换的 Agent Token（仅驻留内存，只写不回显；替换 Token 不打断在途任务）。
       requestBody:
         required: true
         content:
@@ -134,9 +82,7 @@ paths:
   /api/v1/bit-browser/profile-scans:
     post:
       operationId: scanBitBrowserProfiles
-      description: |
-        A fresh real read of BitBrowser. `observed_at` is when that read happened;
-        Cloud refuses facts older than its freshness window.
+      description: 实时扫描本机 BitBrowser Profile 快照并记录 `observed_at`。
       responses:
         '200':
           description: Full secret-free Profile snapshot with one verified normalized BitBrowser main account.
@@ -169,14 +115,7 @@ paths:
   /api/v1/bit-browser/profile-create:
     post:
       operationId: createBitBrowserProfile
-      description: |
-        With creation_marker WT_IMPORT:batch:row:attempt, persist the marker in remark and
-        scan for an exact marker before creation. inspect_only never creates.
-        Returns data.status created|existing|unavailable|uncertain; only an explicit
-        vendor rejection means unavailable. Transport/scan ambiguity remains uncertain.
-        Without a marker, creates one Profile and answers its id.
-        The body is the BitBrowser creation payload (`name`, `groupId`, proxy
-        fields, ...) except credentials, which are never echoed.
+      description: 创建或按 `creation_marker`（`WT_IMPORT:batch:row:attempt`）幂等核查 BitBrowser Profile；`inspect_only` 仅扫描不创建，不回显代理凭据。
       requestBody:
         required: true
         content:
@@ -298,12 +237,8 @@ paths:
   /api/v1/bit-account/bind:
     post:
       operationId: bindBitAccount
-      description: |
-        First bind or rebind of the BitBrowser main account. The main account is
-        read from the running BitBrowser by the Agent and sent to Cloud as
-        observed facts; the caller's body only says whether a change is
-        confirmed (`rebind: true`). There is deliberately no way to type a
-        `main_user_id` into this API.
+      description: >-
+        首次绑定或确认换绑（`rebind: true`）BitBrowser 主账号；`main_user_id` 由 Agent 直接从运行中的 BitBrowser 读取上报。
       requestBody:
         required: true
         content:
@@ -511,13 +446,7 @@ paths:
   /api/v1/proxy-assignment:
     post:
       operationId: applyProfileProxy
-      description: |
-        Assigns one Profile proxy. A 200 means BitBrowser explicitly accepted the
-        update; it does not assert read-back or proxy connectivity. Credentials
-        are write-only. The Agent may read existing fingerprint before mutation
-        to preserve browser identity, but does not scan after a successful write.
-        A transport failure or invalid response after sending the write is an
-        uncertain result and must not trigger an automatic retry.
+      description: 为单个 Profile 分配代理（写前保留指纹、凭据只写不回显；200 仅代表 BitBrowser 显式受理，结果未知时返回 503 且禁止自动重试）。
       requestBody:
         required: true
         content:
@@ -539,19 +468,7 @@ paths:
   /api/v1/save-directory:
     get:
       operationId: readSaveDirectory
-      description: |
-        Reports where downloads are saved on this machine: the operator's stored
-        choice, whether it is writable now, and the free bytes on its volume.
-
-        `save_dir` is `null` when no choice has been stored, and the download
-        executor refuses to save anything in that state rather than guessing a
-        directory. Desktop pushes the choice on every start, so `null` here means
-        a fresh Agent or one whose Desktop has not started yet -- never a directory
-        the operator did not pick.
-
-        `writable` and `free_bytes` are read at request time and are not part of the
-        stored choice: a directory can be removed, unmounted or filled up long after
-        it was chosen, and the answer worth having is the state now.
+      description: 读取本机已保存的下载目录及实时可写状态、剩余磁盘空间（未配置时 `save_dir` 为 `null`）。
       responses:
         '200':
           description: The stored choice and its current facts; `save_dir` is null when nothing has been chosen.
@@ -564,16 +481,7 @@ paths:
                   data: {$ref: '#/components/schemas/SaveDirectoryFacts'}
     post:
       operationId: setSaveDirectory
-      description: |
-        Stores where downloads are saved on this machine, and answers with the same
-        facts `GET` reports, read back from the stored value rather than from the
-        request.
-
-        The directory must be absolute and must already exist as a directory. It is
-        deliberately not required to be writable: an unwritable directory is a state
-        the operator has to be told about, and refusing the choice would leave them
-        nowhere to see which of the two is wrong. `writable: false` in the answer
-        says so, and the download executor refuses to save into it.
+      description: 保存本机下载目录（须为已存在的绝对路径）并返回实时可写状态与剩余空间。
       requestBody:
         required: true
         content:
@@ -728,8 +636,7 @@ paths:
   /api/v1/publication-run/{attempt_id}/scene:
     post:
       operationId: showPublicationScene
-      summary: Bring only the still-live original human scene to front.
-      description: Requires configured runtime authentication and native authenticated user. Never creates an attempt, opens a replacement browser or uploads again. Missing scene, changed identity/input, stop request or submission barrier refuses continuation. A missing resume reply can be retried with the exact original revision while the original scene is still waiting.
+      summary: 唤起本人仍存活的待人工发布原窗口现场（核验当前会话、原任务与修订，不新建尝试或重传）。
       parameters:
         - {in: path, name: attempt_id, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
         - {in: header, name: X-Publication-User-ID, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
@@ -754,8 +661,7 @@ paths:
   /api/v1/publication-run/{attempt_id}/resume:
     post:
       operationId: resumePublication
-      summary: Continue the same paused call stack after strict Cloud and live account checks.
-      description: Requires configured runtime authentication and native authenticated user. Never creates an attempt, opens a replacement browser or uploads again. Missing scene, changed identity/input, stop request or submission barrier refuses continuation. A missing resume reply can be retried with the exact original revision while the original scene is still waiting.
+      summary: 在严格核验 Cloud 会话与现场账号一致后，恢复同一暂停尝试继续执行。
       parameters:
         - {in: path, name: attempt_id, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
         - {in: header, name: X-Publication-User-ID, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
@@ -822,14 +728,7 @@ components:
         status:
           type: string
           enum: [normal, unreachable, abnormal, unknown]
-          description: |
-            `normal` the dependency answered for itself; `unreachable`
-            BitBrowser's local API could not be reached (the same value
-            `/api/v1/status` reports as `bitbrowser_status`); `abnormal` the
-            dependency is configured and not answering; `unknown` this probe
-            could not tell -- no endpoint configured, or a failure nobody
-            anticipated, which is logged with its traceback rather than
-            reported as an outage.
+          description: 依赖探活状态（`normal` 正常，`unreachable` BitBrowser 不可达，`abnormal` 已配置但异常，`unknown` 未配置或探测异常）。
       additionalProperties: false
     AggregateHealth:
       type: object
@@ -838,10 +737,7 @@ components:
         status:
           type: string
           enum: [ok, abnormal]
-          description: |
-            `ok` only when all three dependencies report `normal`. `unknown`
-            counts as degraded: "nobody can tell" is not "fine", and this is
-            the field a monitor reads.
+          description: 仅当三项依赖均为 `normal` 时返回 `ok`，其余（含 `unknown`）均为 `abnormal`。
         service: {type: string, enum: [wt-media-agent]}
         agent_version: {type: string, description: The Agent version, normalized to its numeric form; `/api/v1/status` reports the same string.}
         agent_status: {type: string, description: The Agent's own status; the roll-up is the top-level status.}

@@ -1,41 +1,12 @@
 schema_version: 1
 revision: "2026.10.23.1"
 
-# Two vocabularies, kept apart because they answer different questions and only one
-# of them is an HTTP answer.
-#
-# `errors` is what the local API returns, and each code carries the status it is
-# returned with -- the same shape `v1/bitbrowser.yaml` uses. The codes this file
-# owns are the save-directory and Agent Token refusals, which is checked by
-# `tests/test_local_api_server.py::ContractCodeTests` in both directions: a code
-# under those prefixes that the module returns and this file does not name, and a
-# name here that the module never returns, are both failures. Refusals from the
-# BitBrowser and Cloud-facing routes are declared in `v1/bitbrowser.yaml`.
 errors:
   save_directory_invalid: {http_status: 400}
-  # Deliberately absent from `local-agent-api/v1/local-agent.openapi.yaml`, which
-  # describes the deployable Agent and names only 200 and 400 for this route --
-  # every Agent that runs has a database, and one that does not cannot hold a save
-  # directory at all. The status is still a real answer from this build, so the
-  # vocabulary says so even though the route contract does not.
   save_directory_unavailable: {http_status: 503}
-  # `POST /api/v1/agent-token` is how Desktop hands over the Agent Token it
-  # exchanged for its Desktop session. An empty token is a caller error, not a
-  # token that happens to be unset: the sidecar would otherwise report
-  # `has_agent_token: true` while claims reached Cloud with no credential.
   agent_token_required: {http_status: 400}
-  # Same shape as the save-directory pair: this process was assembled without
-  # anywhere to keep the token, so it answers truthfully instead of dropping it.
   agent_token_unavailable: {http_status: 503}
 
-# `executor_errors` is what the download executor writes down as a task's terminal
-# reason. Nothing calls the Agent to ask why a download failed: the reason travels
-# to Cloud on the task and the Cloud row is where a person reads it. They carry no
-# `http_status` because none of them is returned to anybody, and inventing one would
-# state a fact that is not true.
-#
-# A download that fails is retried while its attempts last; the code below is what
-# survives when they run out, so each one names the thing an operator would change.
 executor_errors:
   download_save_dir_unset: "no save directory has been chosen on this machine, and the executor does not guess one"
   download_save_dir_unwritable: "the chosen save directory is no longer writable"
@@ -47,12 +18,6 @@ executor_errors:
   download_name_unusable: "the material's title leaves no usable file name"
 
 secret_policy:
-  # `agent_token` is a bearer credential for the Agent API: it stays in memory,
-  # and neither the local API's replies nor any log line echo it back.
   forbidden_fields: [source_address, storage_credential, agent_token]
-  # A save directory is an absolute path naming somebody's machine and the account
-  # they run as. It is carried by the API that exists to carry it and appears
-  # nowhere else: not in a log line, not in an error message, and not in the failure
-  # reason a download reports to Cloud.
   local_paths_echoed_in_errors: false
   raw_upstream_messages_exposed: false

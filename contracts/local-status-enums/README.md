@@ -1,7 +1,5 @@
-# Local Status Enums
+# Local Agent 状态枚举
 
-Local Agent status and component state enums.
+Local Agent 进程与组件运行状态枚举定义（由 `tests/test_contract_docs.py` 校验）：
 
-Formal definition: `v1/status.yaml`, revision `2026.07.14.8`. The file's own
-`revision` field is the source; `tests/test_contract_docs.py` fails if this line
-stops matching it.
+- 正式定义文件：`v1/status.yaml`，revision `2026.07.14.8`。

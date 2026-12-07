@@ -1,48 +1,17 @@
-# Local Agent API
+# Local Agent API 契约
 
-Local Agent loopback HTTP control contract owned by `wt-media-agent`.
+供 Desktop Rust 桥通过本机回环调用的控制接口定义：
 
-Paths the formal definition holds, by the change that added them:
+- 正式定义文件：`v1/local-agent.openapi.yaml`，revision `2026.11.28.2`（由 `tests/test_contract_docs.py` 强校验方法、路径与版本号一致性）。
 
-- M1: `GET /healthz`, `GET /api/v1/status`, `GET /api/v1/events`
-- M2-C: `POST /api/v1/bit-browser/profile-scans`, `POST /api/v1/bit-browser/profile-groups`,
-  `POST /api/v1/account-check`, `POST /api/v1/proxy-extract`,
-  `POST /api/v1/proxy-mutation`
-- `POST /api/v1/publication-logs` reads or clears the current owner’s task log files.
-- CHG-20261028-099 routes dynamic `proxy-extract` through Desktop on the operator's
-  workstation; Cloud no longer invokes the loopback route for preview or refresh.
-- CHG-20261028-099: `POST /api/v1/proxy-write` (ack only),
-  `POST /api/v1/proxy-verification` (read-only local comparison),
-  `POST /api/v1/proxy-assignment` (explicit BitBrowser success;
-  the existing `proxy-mutation` endpoint retains its read-back contract)
-- CHG-20260923-057: `GET /api/v1/health` (aggregate health; `/healthz` stays frozen)
-- CHG-20260924-061: `GET /api/v1/save-directory`, `POST /api/v1/save-directory`
-- CHG-20261023-101: `POST /api/v1/agent-token`, `POST /api/v1/bit-account/bind`,
-  and the Profile and cookie routes that had been served without a definition: `POST /api/v1/bit-browser/profile-create`,
-  `POST /api/v1/bit-browser/profile-open`, `POST /api/v1/bit-browser/profile-close`,
-  `POST /api/v1/bit-browser/profile-update`, `POST /api/v1/bit-browser/profile-delete`,
-  `POST /api/v1/cookie-read`
+## 接口清单
 
-Formal definition: `v1/local-agent.openapi.yaml`, revision `2026.11.28.2`. The
-revision is that file's own `info.version`, and the file is the only place the
-number is written down. The list above is checked against the file's `paths:` and
-their methods by `tests/test_contract_docs.py`, so an endpoint added to one and
-not the other -- or listed here with the wrong method -- fails the suite instead
-of drifting.
-
-The old bind route (`/api/v1/bind`) is gone: a machine is no longer bound to a
-device identity. The Desktop proves the machine by handing over the Agent Token
-its Desktop session exchanged, and BitBrowser's main account is read from
-BitBrowser by the Agent rather than sent in by a caller.
-
-- `POST /api/v1/account-cookie/prepare` — live scoped snapshot and identity.
-- `POST /api/v1/account-cookie/apply` — compare persisted fingerprint, write scoped cookies and read back.
-- `POST /api/v1/account-cookie/inspect` — read-only reconciliation; never repeats writes.
-
-- CHG106: `GET /api/v1/publication-draft/{draft_type}`, `PUT /api/v1/publication-draft/{draft_type}`, `DELETE /api/v1/publication-draft/{draft_type}` — native authenticated new-task input, revisioned and scoped by configured environment and Cloud-authenticated user.
-
-- CHG-20261120-106: `POST /api/v1/publication-run/{attempt_id}/scene` and `POST /api/v1/publication-run/{attempt_id}/resume`, only for the authenticated user’s still-live original human scene; Cloud strict session and original attempt/revision checks apply.
-
-CHG107 adds `batch` to the existing publication-draft type enum. Task and batch inputs have independent revisions per authenticated user/environment. Cloud batch save success clears only the matching unsubmitted batch input; existing Cloud batch editing never uses this local input. CHG109 adds `plan` in revision `2026.11.28.2`.
-
-CHG109 `plan` uses the same authenticated native identity, configured environment, bounded JSON input and monotonic compare-and-set revision as task/batch, with a separate row per type. It is only unsubmitted new-plan input (request key, name, period, note, goal matrix and ordered batch structure). It never creates Cloud plans, tasks, output occupation or execution authorization. Existing Cloud plan editing is saved directly to Cloud and must not write this local new-plan input. After confirmed Cloud creation, clear only the matching local plan revision; an uncertain creation response must first be recovered by the original Cloud request key, without discarding or regenerating the input. The extension is additive; task/batch paths and identity checks are unchanged.
+| 分组 | 接口列表 | 说明 |
+| :--- | :--- | :--- |
+| 健康与状态 | `GET /healthz`、`GET /api/v1/health`、`GET /api/v1/status`、`GET /api/v1/events` | 存活探针、聚合健康、运行状态与 SSE 事件流 |
+| 会话与主账号 | `POST /api/v1/agent-token`、`POST /api/v1/bit-account/bind` | Desktop 注入签名 Agent Token、读取并绑定本机 BitBrowser 主账号 |
+| BitBrowser Profile | `POST /api/v1/bit-browser/profile-scans`、`POST /api/v1/bit-browser/profile-groups`、`POST /api/v1/bit-browser/profile-create`、`POST /api/v1/bit-browser/profile-open`、`POST /api/v1/bit-browser/profile-close`、`POST /api/v1/bit-browser/profile-update`、`POST /api/v1/bit-browser/profile-delete` | Profile 扫描、分组查询及窗口生命周期管理 |
+| 账号核验与 Cookie | `POST /api/v1/account-check`、`POST /api/v1/cookie-read`、`POST /api/v1/account-cookie/prepare`、`POST /api/v1/account-cookie/apply`、`POST /api/v1/account-cookie/inspect` | 平台身份核验、Cookie 快照准备、指纹比对写回与只读对账 |
+| 代理操作 | `POST /api/v1/proxy-extract`、`POST /api/v1/proxy-mutation`、`POST /api/v1/proxy-write`、`POST /api/v1/proxy-verification`、`POST /api/v1/proxy-assignment` | 本机动态代理提取、写入、只读比对与 Profile 代理分配 |
+| 本地目录与日志 | `GET /api/v1/save-directory`、`POST /api/v1/save-directory`、`POST /api/v1/publication-logs` | 下载保存目录读写、当前归属人发布日志查询与清理 |
+| 发布草稿与人工现场 | `GET /api/v1/publication-draft/{draft_type}`、`PUT /api/v1/publication-draft/{draft_type}`、`DELETE /api/v1/publication-draft/{draft_type}`、`POST /api/v1/publication-run/{attempt_id}/scene`、`POST /api/v1/publication-run/{attempt_id}/resume` | 按环境与 Cloud 登录用户隔离的新建输入草稿（支持 `task / batch / plan`，仅限未提交新建输入，Cloud 创建成功后按匹配修订清理）；本人活跃待人工发布现场查询与恢复 |
