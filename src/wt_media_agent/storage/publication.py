@@ -108,7 +108,7 @@ def _validated_snapshot(value: dict) -> str:
     platform = value.get('platform')
     secondary = 'space_cover' if platform == 'bilibili' else 'portrait_cover'
     required = {'platform', 'platform_uid', 'video_sha256', 'video_size', 'cover_sha256', 'cover_size', secondary+'_sha256', secondary+'_size', 'content'}
-    if not isinstance(value, dict) or set(value) != required:
+    if not required <= set(value) or set(value) - required - {'scheduled_publish_at', 'auto_submit'}:
         raise ValueError('only immutable public execution inputs may be saved')
     if platform not in ('baidu', 'bilibili') or not isinstance(value['platform_uid'], str) or not value['platform_uid']:
         raise ValueError('platform identity is required')
@@ -119,6 +119,8 @@ def _validated_snapshot(value: dict) -> str:
     for name in ('video_size', 'cover_size', secondary+'_size'):
         if type(value[name]) is not int or value[name] <= 0:
             raise ValueError('positive file size is required')
+    if 'auto_submit' in value and type(value['auto_submit']) is not bool:
+        raise ValueError('invalid publication execution mode')
     content = value['content']
     if publication_content(platform, content) != content:
         raise ValueError('only confirmed text fields may be saved')
@@ -237,19 +239,24 @@ class PublicationJournal:
                     continue
                 if result is not None:
                     value = json.loads(result.result_json)['result']
-                    if value.get('evidence', {}).get('scene_closed') is True:
+                    state = json.loads(checkpoint.checkpoint_json)
+                    if (value.get('evidence', {}).get('scene_closed') is True
+                            or state.get('receipt_scene_closed') is True or state.get('manual_scene_closed') is True):
                         continue
                 count += 1
             return count
 
-    def register(self, identity: ExecutionIdentity, frozen_input: dict) -> bool:
+    def register(self, identity: ExecutionIdentity, frozen_input: dict, *, report_seq=0) -> bool:
         with self.profile_operations.registration(identity.bit_profile_id):
-            return self._register(identity, frozen_input)
+            return self._register(identity, frozen_input, report_seq=report_seq)
 
-    def _register(self, identity: ExecutionIdentity, frozen_input: dict) -> bool:
+    def _register(self, identity: ExecutionIdentity, frozen_input: dict, *, report_seq) -> bool:
         encoded=_validated_snapshot(frozen_input)
         digest=hashlib.sha256(encoded.encode()).hexdigest()
-        state={'identity':asdict(identity),'input':json.loads(encoded),'phase':PublicationPhase.CLAIMED,'report_seq':0}
+        state={'identity':asdict(identity),'input':json.loads(encoded),'phase':PublicationPhase.CLAIMED,'report_seq':report_seq}
+        if frozen_input.get('auto_submit') is False:
+            draft_input = {key: value for key, value in frozen_input.items() if key != 'auto_submit'}
+            state['draft_input_hash'] = hashlib.sha256(_json(draft_input).encode()).hexdigest()
         now=utc_now_iso()
         with self.database.session.begin() as session:
             _lock_profile_admission(session)
@@ -283,8 +290,10 @@ class PublicationJournal:
         if previous is None:
             return None
         row,result=previous
+        previous_hash = json.loads(row.checkpoint_json).get('draft_input_hash', row.input_hash)
+        current_hash = json.loads(current.checkpoint_json).get('draft_input_hash', current.input_hash)
         if (row.cloud_env!=identity.cloud_env or row.user_id!=identity.user_id or row.task_id!=identity.task_id
-                or row.input_hash!=current.input_hash or row.checkpoint_status!=PublicationCheckpointStatus.SETTLED
+                or previous_hash!=current_hash or row.checkpoint_status!=PublicationCheckpointStatus.SETTLED
                 or row.report_pending or result is None or not result.delivered):
             return None
         return row,result
@@ -371,7 +380,7 @@ class PublicationJournal:
         return self._attempts(cloud_env,user_id,pending=True)
 
     @retry_write
-    def save_result(self, identity: ExecutionIdentity, result: dict, *, report_seq: int, receipt_endpoint=None) -> dict:
+    def save_result(self, identity: ExecutionIdentity, result: dict, *, report_seq: int, receipt_endpoint=None, manual_scene_closed=False) -> dict:
         _safe_result(result)
         if type(report_seq) is not int or report_seq <= 0:
             raise JournalConflict('result sequence must advance')
@@ -389,6 +398,10 @@ class PublicationJournal:
             state.update(phase=PublicationPhase.RESULT_SAVED,report_seq=report_seq,result_hash=digest)
             if receipt_endpoint is not None:
                 state['receipt_endpoint'] = receipt_endpoint
+            if manual_scene_closed:
+                state['manual_scene_closed'] = True
+            if manual_scene_closed or result.get('evidence', {}).get('scene_closed') is True:
+                state.pop('manual_endpoint', None)
             self._write(session,row,state,checkpoint_status=PublicationCheckpointStatus.RESULT,final_status=result['status'],report_pending=1,finished_at=utc_now_iso())
             session.add(Result(checkpoint_id=row.id,status=result['status'],result_json=_json(packet),result_hash=digest,queued_at=utc_now_iso()))
         return packet
@@ -401,6 +414,32 @@ class PublicationJournal:
                 raise JournalConflict('no owned receipt scene to close')
             state.pop('receipt_endpoint', None)
             state['receipt_scene_closed'] = True
+            self._write(session, row, state)
+
+    @retry_write
+    def mark_manual_window(self, identity: ExecutionIdentity, *, endpoint=None):
+        with self.database.session.begin() as session:
+            row, state = self._state(session, identity)
+            if state['phase'] != PublicationPhase.CLAIMED or state['input'].get('auto_submit') is not False:
+                raise JournalConflict('manual window is outside fresh preparation')
+            if endpoint is None:
+                if state.get('manual_open_attempted'):
+                    raise JournalConflict('manual window cannot be reopened')
+                state['manual_open_attempted'] = True
+            else:
+                if not state.get('manual_open_attempted') or 'manual_endpoint' in state:
+                    raise JournalConflict('manual window is not awaiting an endpoint')
+                state['manual_endpoint'] = endpoint
+            self._write(session, row, state)
+
+    @retry_write
+    def manual_scene_closed(self, identity: ExecutionIdentity):
+        with self.database.session.begin() as session:
+            row, state = self._state(session, identity)
+            if state['input'].get('auto_submit') is not False or not state.get('manual_open_attempted'):
+                raise JournalConflict('no manual scene to confirm')
+            state.pop('manual_endpoint', None)
+            state['manual_scene_closed'] = True
             self._write(session, row, state)
 
     def pending(self, cloud_env: str, user_id: str) -> list[dict]:
@@ -448,14 +487,15 @@ class PublicationJournal:
         if resolved_status is None:
             return {'eligibility': 'confirm', 'status': status}
         packet = json.loads(result.result_json) if result is not None else {}
-        scene_closed = (resolution.get('scene_resolved') is True or
-            packet.get('result', {}).get('evidence', {}).get('scene_closed') is True)
+        scene_closed = (resolution.get('scene_resolved') is True or state.get('receipt_scene_closed') is True
+            or state.get('manual_scene_closed') is True
+            or packet.get('result', {}).get('evidence', {}).get('scene_closed') is True)
         # Recovery can settle an accepted result whose immutable packet still
         # says the scene was open. Re-read this exact attempt before deleting;
         # a resolved success alone never proves that the scene is closed.
-        if resolved_status in (PublicationStatus.REVIEWING, PublicationStatus.PUBLISHED) and not scene_closed:
+        if resolved_status in (PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED, PublicationStatus.PUBLISHED) and not scene_closed:
             return {'eligibility': 'confirm', 'status': status}
-        ready = resolved_status in (PublicationStatus.REVIEWING, PublicationStatus.PUBLISHED) and scene_closed
+        ready = resolved_status in (PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED, PublicationStatus.PUBLISHED) and scene_closed
         return {'eligibility': 'ready' if ready else 'blocked', 'status': status}
 
     def cache_cleanup_state(self, identity):
@@ -474,7 +514,7 @@ class PublicationJournal:
             return [ExecutionIdentity(**state['identity']) for row in rows
                     if (state := json.loads(row.checkpoint_json)).get('cache_cleanup', {}).get('status') != 'complete'
                     and (state.get('scene_resolution', {}).get('resolved_status') or state.get('resolved_status'))
-                    in (None, PublicationStatus.REVIEWING, PublicationStatus.PUBLISHED)]
+                    in (None, PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED, PublicationStatus.PUBLISHED)]
 
     @retry_write
     def record_cache_cleanup(self, identity, status):
@@ -492,7 +532,7 @@ class PublicationJournal:
     def settle_resolved(self, identity: ExecutionIdentity, original: dict):
         if (not isinstance(original,dict) or original.get('attempt_id')!=identity.attempt_id
                 or original.get('scene_resolved') is not True
-                or original.get('resolved_status') not in (PublicationStatus.FAILED, PublicationStatus.REVIEWING, PublicationStatus.PUBLISHED) or 'result_hash' not in original):
+                or original.get('resolved_status') not in (PublicationStatus.FAILED, PublicationStatus.REVIEWING, PublicationStatus.PUBLISHED, PublicationStatus.SCHEDULED) or 'result_hash' not in original):
             raise JournalConflict('Cloud has not explicitly resolved this original scene')
         with self.database.session.begin() as session:
             row,state=self._state(session,identity)
@@ -500,7 +540,7 @@ class PublicationJournal:
             if cloud_hash is not None and cloud_hash!=state.get('result_hash'):
                 raise JournalConflict('original result differs from the local record')
             saved=session.scalar(select(Result).where(Result.checkpoint_id==row.id))
-            if saved is not None and cloud_hash is None and json.loads(saved.result_json)['result']['status']==PublicationStatus.REVIEWING:
+            if saved is not None and cloud_hash is None and json.loads(saved.result_json)['result']['status'] in (PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED):
                 raise JournalConflict('manual failure conflicts with an unacknowledged receipt')
             self._retain_file_digests(state)
             state['phase']=PublicationPhase.SETTLED
@@ -538,12 +578,25 @@ class PublicationClaimStore:
             raise ValueError('canonical owner identity required')
         return f'publication.claim.{cloud_env}.{user_id}'
 
-    def pending(self, cloud_env: str, user_id: str) -> str:
-        key=self._key(cloud_env,user_id)
+    def pending(self, cloud_env: str, user_id: str, *, manual_scope=None) -> str:
+        key = self._request_key(cloud_env, user_id, manual_scope)
         with self.database.session.begin() as session:
             self.database.insert_if_absent(session, AgentMetadata, dict(key=key,value=str(uuid.uuid4()),updated_at=utc_now_iso()))
             return session.get(AgentMetadata,key).value
 
-    def acknowledge(self, cloud_env: str, user_id: str, request_key: str):
+    def _request_key(self, cloud_env, user_id, manual_scope):
+        key = self._key(cloud_env, user_id)
+        if manual_scope is None:
+            return key
+        task_id, revision = manual_scope
+        return f'{key}.manual.{task_id}.{revision}'
+
+    def pending_manual(self, cloud_env, user_id):
+        prefix = self._key(cloud_env, user_id) + '.manual.'
+        with self.database.session() as session:
+            rows = session.scalars(select(AgentMetadata).where(AgentMetadata.key.startswith(prefix)))
+            return [(tuple(row.key.removeprefix(prefix).split('.')), row.value) for row in rows]
+
+    def acknowledge(self, cloud_env: str, user_id: str, request_key: str, *, manual_scope=None):
         with self.database.session.begin() as session:
-            session.execute(delete(AgentMetadata).where(AgentMetadata.key==self._key(cloud_env,user_id),AgentMetadata.value==request_key))
+            session.execute(delete(AgentMetadata).where(AgentMetadata.key==self._request_key(cloud_env,user_id,manual_scope),AgentMetadata.value==request_key))

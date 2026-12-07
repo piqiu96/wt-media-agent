@@ -27,7 +27,7 @@ from wt_media_agent.local_api.reporting import (
     _duration_ms,
     _safe_groups,
 )
-from wt_media_agent.local_api.publication_run import publication_run_response
+from wt_media_agent.local_api.publication_run import publication_manual_response, publication_run_response
 from wt_media_agent.local_api.publication_draft import publication_draft_response, refusal
 from wt_media_agent.storage.publication_draft import PublicationDraftStore, MAX_DRAFT_BYTES
 from wt_media_agent.local_api.state import LocalAgentState
@@ -96,6 +96,7 @@ class LocalApiServer:
         save_directories: Optional[SaveDirectoryStore] = None,
         publication_draft: Optional[PublicationDraftStore] = None,
         publication_job=None,
+        publication_loop=None,
         session_cache=None,
         publication_logs=None,
         agent_token: Optional[AgentToken] = None,
@@ -119,6 +120,7 @@ class LocalApiServer:
         self.save_directories = save_directories
         self.publication_draft = publication_draft
         self.publication_job = publication_job
+        self.publication_loop = publication_loop
         self.session_cache = session_cache
         self.publication_logs = publication_logs
         # Desktop 通过本机路由写入 Token，任务循环读取同一个对象。没装配时
@@ -954,17 +956,21 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
             except (ValueError,UnicodeDecodeError,RecursionError):
                 self._write_json(*refusal(400,'publication_input_invalid','发布现场输入无效'))
                 return
-            self._write_json(*publication_run_response(api.publication_job,
-                api.agent_token.get() if api.agent_token else None,
-                self.headers.get('X-Publication-User-ID',''),parts[4],parts[5],body))
+            token = api.agent_token.get() if api.agent_token else None
+            user = self.headers.get('X-Publication-User-ID', '')
+            if parts[5] == 'manual':
+                self._write_json(*publication_manual_response(api.publication_loop, token, user, parts[4], body))
+            else:
+                self._write_json(*publication_run_response(api.publication_job, token, user, parts[4], parts[5], body))
 
         def do_POST(self) -> None:
             if not self._check_auth():
                 self._write_json(401, {"error": "unauthorized"})
                 return
             route = urlparse.urlsplit(self.path).path
-            if (_path_id(route,"/api/v1/publication-run/","/scene") is not None
-                    or _path_id(route,"/api/v1/publication-run/","/resume") is not None):
+            if (_path_id(route, '/api/v1/publication-run/', '/scene') is not None
+                    or _path_id(route, '/api/v1/publication-run/', '/resume') is not None
+                    or _path_id(route, '/api/v1/publication-run/', '/manual') is not None):
                 self._handle_publication_run()
             elif self.path == "/api/v1/bit-account/bind":
                 status, payload = api.bit_account_bind_response(self._read_body())
@@ -1166,6 +1172,7 @@ def serve(
     save_directory_store: Optional[SaveDirectoryStore] = None,
     publication_draft: Optional[PublicationDraftStore] = None,
     publication_job=None,
+    publication_loop=None,
     session_cache=None,
     publication_logs=None,
     agent_token: Optional[AgentToken] = None,
@@ -1182,6 +1189,7 @@ def serve(
         save_directories=save_directory_store,
         publication_draft=publication_draft,
         publication_job=publication_job,
+        publication_loop=publication_loop,
         session_cache=session_cache,
         publication_logs=publication_logs,
         agent_token=agent_token,

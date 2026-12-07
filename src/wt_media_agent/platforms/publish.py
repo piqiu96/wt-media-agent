@@ -1,5 +1,7 @@
 """Public publication boundary: fixed local inputs, execution control and receipt."""
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import re
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, TypedDict
 
@@ -37,6 +39,24 @@ class ExistingPublicationDraft(PublicationInputError):
     """A platform restored an unsent video that this attempt cannot own."""
 
 
+PLATFORM_TIMEZONE = timezone(timedelta(hours=8))
+
+
+def parse_scheduled_publish_at(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError('scheduled_publish_at must be an RFC3339 timestamp')
+    match = re.fullmatch(
+            r'[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]'
+            r'(?:\.(?P<fraction>[0-9]+))?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])', value)
+    if match is None:
+        raise ValueError('scheduled_publish_at must be an RFC3339 timestamp')
+    if value[17:19] != '00' or (match['fraction'] or '').strip('0'):
+        raise ValueError('scheduled_publish_at requires exact minute precision')
+    return datetime.fromisoformat(value).astimezone(PLATFORM_TIMEZONE)
+
+
 @dataclass(frozen=True)
 class PublishPayload:
     video: Path
@@ -45,6 +65,7 @@ class PublishPayload:
     platform_uid: str
     portrait_cover: Path | None = None
     space_cover: Path | None = None
+    scheduled_publish_at: datetime | None = None
 
 
 class PublishReceipt(TypedDict):
@@ -61,6 +82,7 @@ class PublishControl:
     wait_for_human: Callable[[Callable[[], None]], None] | None = None
     on_tag_skipped: Callable[[int], None] | None = None
     on_activity: Callable[[str], None] | None = None
+    auto_submit: bool = True
 
     def check_stopped(self) -> None:
         if self.stopped():
@@ -69,4 +91,4 @@ class PublishControl:
 
 class Publisher(Protocol):
     def publish(self, payload: PublishPayload, control: PublishControl, *,
-                method: PublishMethod = PublishMethod.BROWSER) -> PublishReceipt: ...
+                method: PublishMethod = PublishMethod.BROWSER) -> PublishReceipt | None: ...

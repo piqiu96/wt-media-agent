@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: WT Media Local Agent Loopback API
-  version: 2026.11.28.2
+  version: 2026.12.08.2
   description: >-
     Desktop 本机回环控制 API。配置 runtime token 时所有路由均要求 `Authorization: Bearer <runtime token>`；涉及当前登录用户的路由还需先通过 `POST /api/v1/agent-token` 注入内存态 Agent Token。错误码见 `contracts/local-error-codes/`。
 servers:
@@ -89,7 +89,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ProfileSnapshot'}
-        '409': {description: Profile main account is empty, missing, or mixed, or Profile userId is missing.}
+        '409': {description: 'Profile main account is empty, missing, or mixed, or Profile userId is missing.'}
         '502': {description: BitBrowser Local API failed or returned an invalid response.}
   /api/v1/bit-browser/profile-groups:
     post:
@@ -257,8 +257,8 @@ paths:
         '400': {description: 'No Agent Token has been provided (`agent_token_required`).'}
         '401': {description: Cloud refused the Agent Token.}
         '409': {description: 'Cloud refused the binding (BIT_MAIN_USER_MISMATCH, BIT_BROWSER_OFFLINE, ...).'}
-        '502': {description: Cloud unreachable, or BitBrowser is not running.}
-        '503': {description: No Cloud client, no token store, or the BitBrowser identity could not be read.}
+        '502': {description: 'Cloud unreachable, or BitBrowser is not running.'}
+        '503': {description: 'No Cloud client, no token store, or the BitBrowser identity could not be read.'}
   /api/v1/account-check:
     post:
       description: Read-only live browser check. Never writes Cookies or substitutes saved Cookies. A current platform response establishes identity; live-read or platform failure returns 502, not a login verdict.
@@ -396,9 +396,9 @@ paths:
                     type: object
                     required: [accepted]
                     properties: {accepted: {type: boolean, enum: [true]}}
-        '400': {description: Invalid input, no write.}
-        '409': {description: Explicit BitBrowser refusal, proxy_operation_rejected.}
-        '503': {description: Unknown outcome, proxy_operation_unconfirmed. Do not blindly retry.}
+        '400': {description: 'Invalid input, no write.'}
+        '409': {description: 'Explicit BitBrowser refusal, proxy_operation_rejected.'}
+        '503': {description: 'Unknown outcome, proxy_operation_unconfirmed. Do not blindly retry.'}
   /api/v1/proxy-verification:
     post:
       operationId: compareProfileProxyLocally
@@ -497,7 +497,7 @@ paths:
                 required: [data]
                 properties:
                   data: {$ref: '#/components/schemas/SaveDirectoryFacts'}
-        '400': {description: The path is not absolute, or is not a directory on this machine.}
+        '400': {description: 'The path is not absolute, or is not a directory on this machine.'}
   /api/v1/account-cookie/prepare:
     post:
       operationId: accountCookiePrepare
@@ -611,7 +611,7 @@ paths:
         '400': {description: Invalid input or unsupported type.}
         '401': {description: Runtime bearer required.}
         '403': {description: Missing trusted user identity.}
-        '409': {description: draft_revision_conflict; read and compare, never retry with a new revision automatically.}
+        '409': {description: 'draft_revision_conflict; read and compare, never retry with a new revision automatically.'}
         '413': {description: Input exceeds size limit.}
         '503': {description: Storage unavailable.}
     delete:
@@ -683,6 +683,44 @@ paths:
         '403': {description: Current native user required.}
         '409': {description: Original scene or authorization changed.}
         '503': {description: Local execution or Cloud unavailable; preserve scene and retry exact operation.}
+  /api/v1/publication-run/{publication_id}/manual:
+    post:
+      operationId: startManualPublication
+      summary: 领取指定任务的手动发布尝试，在有头窗口准备表单，交由运营手动提交。
+      parameters:
+        - {in: path, name: publication_id, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
+        - {in: header, name: X-Publication-User-ID, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision]
+              properties:
+                expected_revision: {type: string, pattern: '^[1-9][0-9]*$'}
+      responses:
+        '202':
+          description: 手动尝试已领取，后台准备表单。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [attempt_id, status]
+                    properties:
+                      attempt_id: {type: string, pattern: '^[1-9][0-9]*$'}
+                      status: {type: string, enum: [preparing]}
+        '400': {description: Invalid identity or input.}
+        '401': {description: Runtime bearer required.}
+        '403': {description: Current native user required.}
+        '409': {description: 'Task or revision changed, or execution capacity unavailable.'}
+        '503': {description: Local execution or Cloud unavailable.}
+
 components:
   schemas:
     PublicationDraftEnvelope:
@@ -739,7 +777,7 @@ components:
           enum: [ok, abnormal]
           description: 仅当三项依赖均为 `normal` 时返回 `ok`，其余（含 `unknown`）均为 `abnormal`。
         service: {type: string, enum: [wt-media-agent]}
-        agent_version: {type: string, description: The Agent version, normalized to its numeric form; `/api/v1/status` reports the same string.}
+        agent_version: {type: string, description: 'The Agent version, normalized to its numeric form; `/api/v1/status` reports the same string.'}
         agent_status: {type: string, description: The Agent's own status; the roll-up is the top-level status.}
         dependencies:
           type: object
@@ -1007,15 +1045,15 @@ components:
       type: object
       required: [save_dir]
       properties:
-        save_dir: {type: string, description: An absolute path to a directory on the machine the Agent runs on. Relative paths, and paths that are not an existing directory, are rejected with 400.}
+        save_dir: {type: string, description: 'An absolute path to a directory on the machine the Agent runs on. Relative paths, and paths that are not an existing directory, are rejected with 400.'}
       additionalProperties: false
     SaveDirectoryFacts:
       type: object
       required: [save_dir, writable, free_bytes]
       properties:
-        save_dir: {type: string, nullable: true, description: The stored choice, or null when none has been stored.}
+        save_dir: {type: string, nullable: true, description: 'The stored choice, or null when none has been stored.'}
         writable: {type: boolean, description: Whether the stored directory accepts writes now. False when save_dir is null.}
-        free_bytes: {type: integer, minimum: 0, description: Free bytes on the stored directory's volume, read at request time. 0 when save_dir is null.}
+        free_bytes: {type: integer, minimum: 0, description: 'Free bytes on the stored directory''s volume, read at request time. 0 when save_dir is null.'}
       additionalProperties: false
 
     AccountCookieRequest:

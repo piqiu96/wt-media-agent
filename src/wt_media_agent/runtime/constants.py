@@ -22,6 +22,7 @@ class PublicationStatus(StrEnum):
     AWAITING_HUMAN = "awaiting_human"
     UNCERTAIN = "uncertain"
     REVIEWING = "reviewing"
+    SCHEDULED = "scheduled"
     FAILED = "failed"
     PUBLISHED = "published"
     CANCELLED = "cancelled"
@@ -62,11 +63,11 @@ class PublicationReport(StrEnum):
 
 PUBLICATION_REPORT_OPERATIONS = tuple(PublicationReport)
 PUBLICATION_RESULT_STATUSES = (
-    PublicationStatus.REVIEWING, PublicationStatus.FAILED, PublicationStatus.UNCERTAIN,
+    PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED, PublicationStatus.FAILED, PublicationStatus.UNCERTAIN,
 )
-PUBLICATION_RESOLVED_STATUSES = (PublicationStatus.REVIEWING, PublicationStatus.PUBLISHED, PublicationStatus.FAILED, PublicationStatus.CANCELLED)
+PUBLICATION_RESOLVED_STATUSES = (PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED, PublicationStatus.PUBLISHED, PublicationStatus.FAILED, PublicationStatus.CANCELLED)
 PUBLICATION_SETTLED_STATUSES = (
-    PublicationStatus.PUBLISHED, PublicationStatus.REVIEWING, PublicationStatus.FAILED,
+    PublicationStatus.PUBLISHED, PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED, PublicationStatus.FAILED,
     PublicationStatus.CANCELLED, PublicationStatus.ABANDONED,
 )
 PUBLICATION_RESULT_UNCERTAIN = "PUBLICATION_RESULT_UNCERTAIN"

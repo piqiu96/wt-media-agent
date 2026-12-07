@@ -333,3 +333,31 @@ class ReadOnlyProfileAdmissionTests(unittest.TestCase):
         client=BitBrowserClient('http://127.0.0.1:54345',transport=racing)
         with self.assertRaises(BitBrowserResponseError):client.open_profile_for_check('original')
         self.assertEqual(len(racing.calls),2)
+
+
+class ManualPublicationClosureTests(unittest.TestCase):
+    def test_unknown_endpoint_requires_profile_ports_and_live_process_to_be_absent(self):
+        for ports, pids, closed in (({'profile': 9222}, {}, False), ({}, {'profile': 80}, False),
+                                     ({}, None, False), ({}, {}, True)):
+            with self.subTest(ports=ports, pids=pids):
+                transport = FakeTransport([{'success': True, 'data': ports}, {'success': True, 'data': pids}])
+                client = BitBrowserClient('http://127.0.0.1:54345', transport=transport)
+                self.assertIs(client.publication_scene_is_closed('profile', None), closed)
+                paths = [url.removeprefix('http://127.0.0.1:54345') for url, _, _ in transport.calls]
+                self.assertEqual(paths, ['/browser/ports'] if ports else ['/browser/ports', '/browser/pids/alive'])
+                self.assertTrue(all(payload == {'ids': ['profile']} for _, payload, _ in transport.calls))
+
+    def test_known_endpoint_needs_original_port_unbound_even_with_reopened_profile(self):
+        import errno
+        from unittest.mock import patch
+        for port, socket_error, closed in ((9222, errno.ECONNREFUSED, False),
+                                           (9223, errno.ECONNREFUSED, True),
+                                           (9223, errno.ETIMEDOUT, False)):
+            with self.subTest(port=port, socket_error=socket_error):
+                transport = FakeTransport([{'success': True, 'data': {'profile': port}}])
+                client = BitBrowserClient('http://127.0.0.1:54345', transport=transport)
+                with patch('wt_media_agent.clients.bitbrowser.client.socket.create_connection',
+                           side_effect=OSError(socket_error, 'fixture')) as connect:
+                    self.assertIs(client.publication_scene_is_closed('profile', '127.0.0.1:9222'), closed)
+                    self.assertEqual(connect.call_count, int(port != 9222))
+                self.assertEqual(len(transport.calls), 1)

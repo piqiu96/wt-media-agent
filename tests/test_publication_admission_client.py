@@ -10,9 +10,10 @@ class PublicationAdmissionClientTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.response = None
+        self.compatibility = None
         def transport(method, path, body, headers):
             self.calls.append((method, path, body, headers))
-            return {'errcode': 0, 'data': self.response}
+            return {'errcode': 0, 'data': self.compatibility if path.endswith('/compatibility') else self.response}
         self.client = CloudAgentClient('https://cloud.example', transport=transport)
         self.capacity = {'automatic_slots': 5, 'window_slots': 10}
 
@@ -24,6 +25,44 @@ class PublicationAdmissionClientTests(unittest.TestCase):
         self.response = {'attempt_id': '2', 'task_status': 'running', 'stage': 'preparing', 'stop_requested': False, 'allow_submit': False, 'scene_parked': False}
         self.client.publication_human('token', '1', '2', '3', resume=True, capacity=self.capacity)
         self.assertEqual(self.calls[-1][2], {'attempt_id': '2', 'expected_revision': '3', 'capacity': self.capacity})
+
+    def test_scheduled_opt_in_requires_compatible_provider_revision(self):
+        for revision, supported in (('2026.12.08.1', False), ('2026.12.08.2', True)):
+            with self.subTest(revision=revision):
+                self.compatibility = {'api': 'cloud-agent', 'major_version': 'v1', 'status': 'compatible',
+                    'compatible_agent_major_versions': ['v1'], 'contract_revision': revision}
+                self.client.claim_publication('token', 'key', capacity=self.capacity)
+                self.assertIs(self.calls[-1][2].get('supports_scheduled_publish', False), supported)
+                self.assertEqual(self.calls[-1][2].get('scheduled_publish_platforms'), ['bilibili'] if supported else None)
+
+    def test_new_public_check_advertises_scheduled_but_recovery_never_does(self):
+        for revision, supported in (('2026.12.08.1', False), ('2026.12.08.2', True)):
+            with self.subTest(revision=revision):
+                self.compatibility = {'api': 'cloud-agent', 'major_version': 'v1', 'status': 'compatible',
+                    'compatible_agent_major_versions': ['v1'], 'contract_revision': revision}
+                self.response = None
+                self.client.claim_publication_check('token', 'key', capacity=self.capacity)
+                self.assertIs(self.calls[-1][2].get('supports_scheduled_publish', False), supported)
+                call_count = len(self.calls)
+                self.client.claim_publication_check('token', 'key', capacity=self.capacity, recovery_only=True)
+                self.assertNotIn('supports_scheduled_publish', self.calls[-1][2])
+                self.assertEqual(len(self.calls), call_count + 1)
+                self.response = {'request_key': 'key', 'reservation_state': 'cancelled'}
+                self.client.settle_unreceived_publication_check('token', 'key')
+                self.assertEqual(self.calls[-1][2], {'request_key': 'key', 'settle_unreceived': True})
+
+    def test_manual_claim_uses_existing_capacity_envelope(self):
+        self.response = {'task': {'id': '9'}, 'attempt': {'id': '3'}}
+        self.assertEqual(self.client.claim_manual_publication('token', '9', '7', 'key', capacity=self.capacity), self.response)
+        self.assertEqual(self.calls[-1], ('POST', '/api/v1/cloud-agent/publication-task/9/manual-claim',
+            {'expected_revision': '7', 'request_key': 'key', 'capacity': self.capacity},
+            {'authorization': 'Bearer token'}))
+
+    def test_recovery_only_manual_claim_never_requests_new_work(self):
+        self.assertIsNone(self.client.claim_manual_publication(
+            'token', '9', '7', 'key', capacity=self.capacity, recovery_only=True))
+        self.assertEqual(self.calls[-1][2], {'expected_revision': '7', 'request_key': 'key',
+                                            'capacity': self.capacity, 'recovery_only': True})
 
     def test_unreceived_settlement_keeps_original_key_and_never_requests_capacity(self):
         self.response = {'request_key': 'check-original', 'reservation_state': 'cancelled'}

@@ -50,7 +50,7 @@ def _remaining_tags(options, rejected_tags):
     return [tag for tag in options['tags'] if tag not in rejected_tags]
 
 
-def validate_submit_body(body, content, *, cid, filename, statement_id, cover_urls=None, rejected_tags=()):
+def validate_submit_body(body, content, *, cid, filename, statement_id, cover_urls=None, rejected_tags=(), scheduled_publish_at=None):
     """Compare the actual one-video POST, never patch the platform's request."""
     options = content['bilibili']
     tags = _remaining_tags(options, rejected_tags)
@@ -66,9 +66,12 @@ def validate_submit_body(body, content, *, cid, filename, statement_id, cover_ur
     if mismatches:
         logger.warning('Bilibili actual submit mismatch: fields=%s', ','.join(mismatches))
         raise PlatformFormError('平台实际提交内容与已确认配置不一致，已阻止投稿，请重新核对')
-    if (body.get('creation_statement') != {'id': statement_id}
+    dtime = body.get('dtime', 0)
+    expected_dtime = int(scheduled_publish_at.timestamp()) if scheduled_publish_at else 0
+    if (type(dtime) is not int or dtime != expected_dtime
+            or body.get('creation_statement') != {'id': statement_id}
             or body.get('source', '') != options.get('source', '')
-            or body.get('recreate') not in (-1, 0) or body.get('dtime', 0) != 0
+            or body.get('recreate') not in (-1, 0)
             or body.get('aid') or body.get('mission_id') or body.get('topic_id')
             or body.get('porder') or body.get('adorder_id') or body.get('charging_pay')
             or body.get('staffs') or body.get('pay_season_id')):
@@ -188,7 +191,8 @@ class BrowserPublisher:
                     body = json.loads(request.post_data or '')
                     validate_submit_body(body, self._payload.content, cid=self._cid,
                                          filename=self._filename, statement_id=self._statement_id,
-                                         cover_urls=self._cover_urls, rejected_tags=self._rejected_tags)
+                                         cover_urls=self._cover_urls, rejected_tags=self._rejected_tags,
+                                         scheduled_publish_at=self._payload.scheduled_publish_at)
                 except (ValueError, KeyError, TypeError, AttributeError, PlatformFormError):
                     route.abort()
                     return
@@ -566,8 +570,44 @@ class BrowserPublisher:
             if self._recreate_enabled():
                 raise PlatformFormError('无法关闭二创授权，已阻止投稿，请核对原窗口')
         self._fill_covers(payload)
+        self._fill_schedule(payload.scheduled_publish_at)
         self._ready = True
         self._assert_form()
+
+    def _fill_schedule(self, scheduled):
+        if scheduled is None:
+            return
+        page = self.page
+        switch = page.locator('.time-switch-wrp .switch-container:visible')
+        if 'active' not in (switch.get_attribute('class', timeout=5000) or '').split():
+            switch.click(timeout=5000)
+        date = page.locator('.date-picker-date .date-show:visible')
+        if date.inner_text(timeout=5000).strip() != scheduled.strftime('%Y-%m-%d'):
+            date.click(timeout=5000)
+            picker = page.locator('.date-picker-container:visible')
+            title = picker.locator('.date-picker-nav-title')
+            target = f'{scheduled.year}年{scheduled.month}月'
+            if title.inner_text(timeout=5000).strip() != target:
+                picker.locator('.bcc-icon-ic_next').click(timeout=5000)
+                self._wait(lambda: title.inner_text(timeout=1000).strip() == target, timeout=5)
+            picker.locator('.date-wrp .date-picker-body-item:not([class*=disabled])').get_by_text(
+                str(scheduled.day), exact=True).click(timeout=5000)
+        page.locator('.date-picker-timer .date-show:visible').click(timeout=5000)
+        columns = page.locator('.time-picker-container:visible .time-picker-panel-select-wrp')
+        for index, value in enumerate((f'{scheduled.hour:02d}', f'{scheduled.minute:02d}')):
+            items = columns.nth(index).locator('.time-picker-panel-select-item:not([class*=disabled])')
+            items.get_by_text(value, exact=True).click(timeout=5000)
+        page.get_by_placeholder('请输入稿件标题', exact=True).click(timeout=5000)
+
+    def _assert_schedule(self, scheduled):
+        page = self.page
+        active = page.locator('.time-switch-wrp .switch-container.active:visible').count()
+        if scheduled is None and active == 0:
+            return
+        if (scheduled is None or active != 1
+                or page.locator('.date-picker-date .date-show:visible').inner_text(timeout=5000).strip() != scheduled.strftime('%Y-%m-%d')
+                or page.locator('.date-picker-timer .date-show:visible').inner_text(timeout=5000).strip() != scheduled.strftime('%H:%M')):
+            raise PlatformFormError('B站定时发布时间与任务不一致')
 
     def _recreate_enabled(self):
         root = self.page.locator('.video-recreate:visible')
@@ -744,6 +784,7 @@ class BrowserPublisher:
             raise PlatformFormError('当前视频已变化，请回到原任务核对后再提交')
         page, content = self.page, self._payload.content
         options = content['bilibili']
+        self._assert_schedule(self._payload.scheduled_publish_at)
         selected_visibility = page.locator('.vu-only-self .check-radio-v2-container').filter(
             has=page.locator('.check-radio-v2-box-checked'))
         visible = selected_visibility.get_by_text(re.compile(r'^(公开可见|仅自己可见)$')).inner_text().strip()
@@ -788,7 +829,8 @@ class BrowserPublisher:
             raise PlatformFormError('本次投稿已尝试提交，不能重复点击，请核验原稿件')
         self._assert_form()
         self._submitted = True
-        self.page.get_by_text('立即投稿', exact=True).click(timeout=10000)
+        button = '定时投稿' if self._payload.scheduled_publish_at and self.page.get_by_text('定时投稿', exact=True).is_visible() else '立即投稿'
+        self.page.get_by_text(button, exact=True).click(timeout=10000)
 
     def read_receipt(self):
         if not self._submitted:
@@ -866,5 +908,9 @@ class BilibiliPublisher:
             self._verify(payload.platform_uid, session.page)
             control.before_submit()
             control.check_stopped()
+            if not control.auto_submit:
+                session.page.bring_to_front()
+                session.retain_page()
+                return None
             implementation.submit()
             return implementation.read_receipt()

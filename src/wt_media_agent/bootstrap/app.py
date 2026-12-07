@@ -54,6 +54,7 @@ from wt_media_agent.runner.publication_job import PublicationJob
 from wt_media_agent.runner.publication_check import PublicationCheckJob
 from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChecker
 from wt_media_agent.runner.publication_loop import PublicationLoop
+from wt_media_agent.platforms.baidu.metrics import BaiduMetricsCollector
 from wt_media_agent.runner.work_metrics import WorkMetricsLoop
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
 from wt_media_agent.platforms.bilibili.publisher import BilibiliPublisher
@@ -297,6 +298,8 @@ def build_components(config: AgentConfig | None = None) -> Components:
         session_cache=session_cache,
         publication_logs=publication_logs,
         publications=publications,
-        work_metrics=WorkMetricsLoop(cloud, agent_token),
+        work_metrics=WorkMetricsLoop(
+            cloud, agent_token, baidu_collect=BaiduMetricsCollector(bitbrowser, publication_journal.profile_operations),
+        ),
         publication_preparation=publication_preparation,
     )

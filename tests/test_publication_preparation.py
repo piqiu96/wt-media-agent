@@ -86,6 +86,28 @@ class PublicationPreparationTests(unittest.TestCase):
   with self.assertRaises(JournalConflict):self.new_preparer().claim('memory-token','3')
   self.assertEqual(self.cloud.keys[0],self.cloud.keys[1]);self.assertEqual(self.bit.scans,0)
   self.assertEqual(self.j.get(ExecutionIdentity('dev','3','9','1','actual-bit-profile'))['phase'],'claimed')
+ def test_lost_manual_claim_reconciles_original_key_without_opening_window(self):
+  value=self.cloud.value
+  value['attempt']['input_snapshot']['auto_submit']=False
+  value['attempt']['report_seq']=2
+  with patch.object(self.cloud, 'claim_manual_publication', create=True) as claim:
+   claim.side_effect=ConnectionError('lost response')
+   with self.assertRaises(ConnectionError):self.p.claim_manual('memory-token','3','9','7')
+   key=claim.call_args.args[-1]
+   claim.side_effect=None
+   claim.return_value=None
+   prep=self.new_preparer()
+   prep.recover_manual_claims('memory-token','3',current=lambda:True)
+   self.assertEqual(self.keys.pending_manual('dev','3'),[(('9','7'),key)])
+   value['replayed']=True
+   claim.return_value=value
+   prep.recover_manual_claims('memory-token','3',current=lambda:True)
+   claim.assert_called_with('memory-token','9','7',key,capacity=prep.capacity,recovery_only=True)
+  identity=ExecutionIdentity('dev','3','9','1','actual-bit-profile')
+  self.assertEqual(self.j.get(identity)['report_seq'],2)
+  self.assertEqual(self.keys.pending_manual('dev','3'),[])
+  self.assertEqual(self.bit.scans,0)
+  with self.assertRaises(JournalConflict):prep.prepare('memory-token',value,identity)
  def test_foreign_owner_and_malformed_claim_do_not_rotate_unknown_key(self):
   before=self.keys.pending('dev','3');self.cloud.value=cloud_claim(owner='4')
   with self.assertRaises(PublicationInputError):self.p.claim('memory-token','3')

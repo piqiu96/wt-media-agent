@@ -29,6 +29,7 @@ def run() -> int:
             save_directory_store=components.save_directories,
             publication_draft=components.publication_draft,
             publication_job=components.publications.job,
+            publication_loop=components.publications,
             session_cache=components.session_cache,
             publication_logs=components.publication_logs,
             agent_token=components.agent_token,

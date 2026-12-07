@@ -15,6 +15,7 @@ import json
 import re
 import threading
 import unittest
+from unittest.mock import Mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import sys
@@ -190,6 +191,41 @@ class AgentTokenRouteTests(unittest.TestCase):
 
         self.assertEqual(status, 503)
         self.assertEqual(payload["error"]["code"], "agent_token_unavailable")
+
+
+class PublicationManualRouteTest(unittest.TestCase):
+    def test_manual_route_requires_native_auth_and_returns_admitted_attempt(self):
+        token = AgentToken()
+        token.set('native-agent-token')
+        loop = Mock()
+        loop.start_manual.return_value = {'attempt_id': '5', 'status': 'preparing'}
+        api = LocalApiServer(LocalAgentState(), bitbrowser=UnusedBitBrowser(), publication_loop=loop,
+                             agent_token=token, auth_token='runtime-token')
+        with ThreadingHTTPServer(('127.0.0.1', 0), make_handler(api)) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for authorization, body, status in ((None, {'expected_revision': '7'}, 401),
+                        ('Bearer runtime-token', {'expected_revision': 7}, 400),
+                        ('Bearer runtime-token', {'expected_revision': '7'}, 202)):
+                    with self.subTest(status=status):
+                        headers = {'Content-Type': 'application/json', 'X-Publication-User-ID': '3'}
+                        if authorization:
+                            headers['Authorization'] = authorization
+                        connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=3)
+                        try:
+                            connection.request('POST', '/api/v1/publication-run/9/manual', json.dumps(body), headers)
+                            response = connection.getresponse()
+                            self.assertEqual(response.status, status)
+                            payload = json.loads(response.read())
+                            if status == 202:
+                                self.assertEqual(payload, {'data': loop.start_manual.return_value})
+                        finally:
+                            connection.close()
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=5)
+        loop.start_manual.assert_called_once_with('native-agent-token', '3', '9', '7')
 
 
 class StatusScanParameterTests(unittest.TestCase):

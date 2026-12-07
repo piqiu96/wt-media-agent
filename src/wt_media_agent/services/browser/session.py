@@ -40,6 +40,11 @@ class BrowserSession:
                 pass  # Cleanup must not hide the failed connection.
             raise
 
+    def retain_page(self):
+        if self.page is None or self.page.is_closed():
+            raise RuntimeError('publication editor is unavailable')
+        self._close_page_on_exit = False
+
     def close(self):
         runtime, self._runtime = self._runtime, None
         if runtime is not None:
