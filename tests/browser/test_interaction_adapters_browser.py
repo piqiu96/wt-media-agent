@@ -77,8 +77,8 @@ class InteractionBrowserTests(unittest.TestCase):
         script = (FIXTURES / 'interaction-fixture.js').read_text()
         return html + f'<script>{script}</script>'
 
-    def open_work(self, platform, *, url=None):
-        adapter = ADAPTERS[platform](timeout_ms=700)
+    def open_work(self, platform, *, url=None, timeout_ms=700):
+        adapter = ADAPTERS[platform](timeout_ms=timeout_ms)
         adapter.open_work(self.page, work_url=url or WORK_URLS[platform], platform_work_id='123',
                           platform_account_uid=UID)
         return adapter
@@ -100,6 +100,68 @@ class InteractionBrowserTests(unittest.TestCase):
                 }]})
                 self.page.locator(TOP_FEED).evaluate("el => el.setAttribute('aria-setsize', '2')")
                 self.assertFalse(adapter.read_comments(self.page)['complete'])
+
+    def test_reads_later_comments_and_replies_using_only_linked_read_controls(self):
+        for platform in ADAPTERS:
+            with self.subTest(platform=platform):
+                adapter = self.open_work(platform)
+                self.page.evaluate("""() => {
+                    fixturePaginate(topFeed, [[['9010', '789']], [['9020', '789']]]);
+                    fixturePaginate(topFeed.firstElementChild.querySelector('[role=feed]'),
+                        [[['9011', '789']], [['9012', '456']]]);
+                }""")
+                snapshot = adapter.read_comments(self.page)
+                self.assertTrue(snapshot['complete'])
+                rows = {row['platform_comment_id']: row for row in snapshot['comments']}
+                self.assertEqual(set(rows), {'9001', '9010', '9020', '9011', '9012'})
+                self.assertEqual(rows['9001']['reply_status'], 'replied')
+                self.assertEqual(rows['9012']['extra_json'], {'parent_comment_id': '9001'})
+                self.page.evaluate("""() => {
+                    const reply = document.querySelector(`[${commentKey}="9012"]`);
+                    const feed = reply.parentElement;
+                    reply.remove();
+                    updateCount(feed);
+                }""")
+                snapshot = adapter.read_comments(self.page)
+                self.assertTrue(snapshot['complete'])
+                rows = {row['platform_comment_id']: row for row in snapshot['comments']}
+                self.assertNotIn('9012', rows)
+                self.assertEqual(rows['9001']['reply_status'], 'unreplied')
+                self.assertEqual(self.page.evaluate('fixtureWrites'), [])
+
+    def test_read_traversal_is_bounded_and_does_not_click_unlinked_or_stalled_controls(self):
+        adapter = self.open_work('bilibili')
+        self.page.evaluate("""() => {
+            const stalled = fixturePaginate(topFeed, [[['9010', '789']]]);
+            window.readClicks = 0;
+            stalled.onclick = () => { ++window.readClicks; };
+            const unrelated = stalled.cloneNode(true);
+            unrelated.removeAttribute('aria-controls');
+            unrelated.onclick = () => { throw new Error('unlinked control clicked'); };
+            stalled.after(unrelated);
+        }""")
+        snapshot = adapter.read_comments(self.page)
+        self.assertFalse(snapshot['complete'])
+        self.assertEqual([row['platform_comment_id'] for row in snapshot['comments']], ['9001'])
+        self.assertEqual(self.page.evaluate('readClicks'), 1)
+        adapter = self.open_work('bilibili', timeout_ms=5000)
+        self.page.evaluate("""() => {
+            fixturePaginate(topFeed, Array.from({length: 30}, (_, i) => [[String(9100 + i), '789']]));
+        }""")
+        snapshot = adapter.read_comments(self.page)
+        self.assertFalse(snapshot['complete'])
+        self.assertEqual(len(snapshot['comments']), 13)
+        self.assertEqual(self.page.evaluate('fixtureWrites'), [])
+
+    def test_visible_linked_continuation_prevents_a_complete_snapshot_when_totals_disagree(self):
+        adapter = self.open_work('bilibili')
+        self.page.evaluate("""() => {
+            fixturePaginate(topFeed, [[['9010', '789']]]);
+            topFeed.setAttribute('aria-setsize', '1');
+        }""")
+        snapshot = adapter.read_comments(self.page)
+        self.assertFalse(snapshot['complete'])
+        self.assertEqual([row['platform_comment_id'] for row in snapshot['comments']], ['9001'])
 
     def test_replied_requires_an_original_author_reply_and_unknown_state_is_partial(self):
         adapter = self.open_work('bilibili')

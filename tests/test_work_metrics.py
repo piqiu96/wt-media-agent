@@ -230,6 +230,14 @@ class BaiduMetricsTest(unittest.TestCase):
         self.row.update(id='123', nid='457')
         self.assert_failure('identity_mismatch')
 
+    def test_only_an_explicit_deleted_state_for_the_same_work_is_terminal(self):
+        self.row.update(status='deleted', is_published=0)
+        self.assert_failure('work_deleted')
+        self.row.update(nid='457')
+        self.assert_failure('identity_mismatch')
+        self.row.update(nid='456', status='audit')
+        self.assert_failure('invalid_response')
+
     def test_missing_or_malformed_counts_do_not_become_zero(self):
         for value in (None, True, -1, 9007199254740992, '0'):
             with self.subTest(value=value):

@@ -102,3 +102,31 @@ if (like) like.onclick = () => {
   }
 };
 renderComment('9001', '观众', '789', '请问是什么游戏？', topFeed);
+
+
+// A read-only fixture control linked to a single feed. The total is known before loading.
+function fixturePaginate(feed, pages) {
+  const parent = feed.parentElement;
+  feed.id = `fixture-feed-${parent.getAttribute(commentKey) || 'top'}`;
+  const total = feed.children.length + pages.flat().length;
+  const updateTotal = () => {
+    feed.setAttribute('aria-setsize', total);
+    if (parent.hasAttribute(commentKey)) parent.dataset.replyCount = total;
+  };
+  updateTotal();
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = '加载更多';
+  button.setAttribute('aria-controls', feed.id);
+  feed.after(button);
+  button.onclick = () => {
+    feed.setAttribute('aria-busy', 'true');
+    setTimeout(() => {
+      for (const [id, uid] of pages.shift()) renderComment(id, `用户 ${uid}`, uid, '评论正文', feed);
+      updateTotal();
+      feed.setAttribute('aria-busy', 'false');
+      if (!pages.length) button.remove();
+    }, 25);
+  };
+  return button;
+}

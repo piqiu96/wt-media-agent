@@ -116,7 +116,10 @@ def _read_counts(page, claim, require_current, deadline):
         raise MetricsError('invalid_response')
     if row['nid'] != claim['platform_work_id']:
         raise MetricsError('identity_mismatch')
-    if row.get('status') != 'publish' or type(row.get('is_published')) is not int or row['is_published'] != 1:
+    published = row.get('is_published')
+    if type(published) is int and published == 0 and row.get('status') == 'deleted':
+        raise MetricsError('work_deleted')
+    if row.get('status') != 'publish' or type(published) is not int or published != 1:
         raise MetricsError('invalid_response')
     title = row.get('title')
     if not isinstance(title, str) or not title.strip() or len(title) > 255:

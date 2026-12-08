@@ -21,6 +21,8 @@ _MODERATION = {'pin', 'unpin', 'delete'}
 _COMMENT_ACTIONS = _POSTS | _MODERATION
 _DECIMAL_ID = re.compile(r'[1-9][0-9]{0,39}\Z')
 _HTML_ID = re.compile(r'[a-zA-Z][a-zA-Z0-9_-]{0,79}\Z')
+_MAX_COMMENT_PAGE_LOADS = 12
+_LOAD_MORE_COMMENTS = '加载更多'
 
 
 def _is_id(value):
@@ -128,44 +130,119 @@ class _BrowserInteractionAdapter:
     def _feed(self, surface):
         return _one(surface.locator(':scope > [role=feed][aria-busy="false"]'), 'page_not_ready')
 
+    def _comment_dom(self, feed):
+        return feed.evaluate('''(feed, {key, loadMoreLabel}) => {
+            const rows = [...feed.querySelectorAll('[role=article]')];
+            const direct = (element, selector) => [...element.querySelectorAll(`:scope > ${selector}`)];
+            const articles = element => direct(element, '[role=article]');
+            const visible = element => element.getClientRects().length > 0 &&
+                getComputedStyle(element).visibility === 'visible' &&
+                !element.closest('[hidden], [aria-hidden="true"]');
+            const hasLoadMore = list => Boolean(list.id &&
+                direct(list.parentElement, 'button[type="button"][aria-controls]').some(button =>
+                    button.getAttribute('aria-controls') === list.id && visible(button) &&
+                    (button.getAttribute('aria-label') ?? button.innerText).trim() === loadMoreLabel));
+            const comments = rows.map(row => {
+                const parent = row.parentElement.closest('[role=article]');
+                const authors = direct(row, '.comment-author');
+                const contents = direct(row, '.comment-content');
+                const dates = direct(row, 'time[datetime]');
+                const replyFeeds = direct(row, '[role=feed]');
+                const replies = replyFeeds.length === 1 ? articles(replyFeeds[0]) : [];
+                const replyCount = String(replies.length);
+                const repliesComplete = replyFeeds.length <= 1 &&
+                    row.getAttribute('data-reply-count') === replyCount &&
+                    (!replyFeeds.length || (replyFeeds[0].getAttribute('aria-setsize') === replyCount &&
+                        !hasLoadMore(replyFeeds[0])));
+                return {id: row.getAttribute(key), parent: parent ? parent.getAttribute(key) : '',
+                    direct: row.parentElement === feed ||
+                        (parent && row.parentElement.parentElement === parent
+                            && row.parentElement.getAttribute('role') === 'feed'),
+                    author: authors.length === 1 ? authors[0].innerText : null,
+                    content: contents.length === 1 ? contents[0].innerText : null,
+                    date: dates.length === 1 ? dates[0].getAttribute('datetime') : null,
+                    pinned: row.getAttribute('data-pinned'), visible: visible(row),
+                    repliesComplete, replyAuthors: replies.map(reply => reply.getAttribute('data-author-uid'))};
+            });
+            const busy = feed.getAttribute('aria-busy') !== 'false' ||
+                Boolean(feed.querySelector('[role=feed]:not([aria-busy="false"])'));
+            const incompleteFeeds = [feed, ...feed.querySelectorAll('[role=article] > [role=feed]')]
+                .flatMap(list => {
+                    const total = list.getAttribute('aria-setsize');
+                    const ids = articles(list).map(row => row.getAttribute(key));
+                    if (!visible(list) || !hasLoadMore(list) || !/^[1-9][0-9]*$/.test(total) || Number(total) <= ids.length ||
+                        (list !== feed && list.parentElement.getAttribute('data-reply-count') !== total)) return [];
+                    return [{id: list.id, total, ids}];
+                });
+            return {comments, complete: feed.getAttribute('aria-setsize') === String(articles(feed).length) &&
+                !hasLoadMore(feed), busy, incompleteFeeds};
+        }''', {'key': self._comment_id, 'loadMoreLabel': _LOAD_MORE_COMMENTS}, timeout=self.timeout_ms)
+
+    def _read_comment_pages(self, page, surface, feed):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+        snapshot = self._comment_dom(feed)
+        deadline = monotonic() + self.timeout_ms / 1000
+        unavailable = set()
+        for _ in range(_MAX_COMMENT_PAGE_LOADS):
+            if snapshot['busy']:
+                break
+            for evidence in snapshot['incompleteFeeds']:
+                feed_id = evidence['id']
+                if feed_id in unavailable or not _HTML_ID.fullmatch(feed_id):
+                    continue
+                target = surface.locator(f'[id="{feed_id}"]')
+                if target.count() != 1 or page.locator(f'[id="{feed_id}"]').count() != 1:
+                    unavailable.add(feed_id)
+                    continue
+                parent = target.locator('xpath=..')
+                control = parent.get_by_role('button', name=_LOAD_MORE_COMMENTS, exact=True).and_(
+                    parent.locator(f':scope > button[type="button"][aria-controls="{feed_id}"]'))
+                if control.count() == 1 and control.is_visible() and control.is_enabled():
+                    break
+                unavailable.add(feed_id)
+            else:
+                break
+            self._check_scene(page)
+            remaining = int((deadline - monotonic()) * 1000)
+            if remaining <= 0:
+                break
+            try:
+                handle = target.element_handle(timeout=remaining)
+                try:
+                    remaining = int((deadline - monotonic()) * 1000)
+                    if remaining <= 0:
+                        break
+                    control.click(timeout=remaining)
+                    remaining = int((deadline - monotonic()) * 1000)
+                    if remaining <= 0:
+                        break
+                    # 仅接收同一列表追加的数据，切换页面或重置总数无法证明快照完整。
+                    progress = page.wait_for_function('''({list, key, ids, total}) => {
+                        if (!list.isConnected || list.getAttribute('aria-busy') !== 'false' ||
+                            list.getAttribute('aria-setsize') !== total) return false;
+                        const current = [...list.querySelectorAll(':scope > [role=article]')];
+                        return current.length > ids.length && current.length <= Number(total) &&
+                            ids.every((id, i) => id === current[i].getAttribute(key));
+                    }''', arg={'list': handle, 'key': self._comment_id, **evidence}, timeout=remaining)
+                    progress.dispose()
+                finally:
+                    handle.dispose()
+            except PlaywrightTimeout:
+                break
+            updated = self._comment_dom(feed)
+            if updated['busy']:
+                break
+            snapshot = updated
+        return snapshot
+
     def read_comments(self, page):
         with self._scene_errors(page):
             self._check_scene(page)
             self._verify_identity(page, self._uid)
             self._check_scene(page)
-            feed = self._feed(self._comments(page))
-            snapshot = feed.evaluate('''(feed, key) => {
-                const rows = [...feed.querySelectorAll('[role=article]')];
-                const direct = (element, selector) => [...element.querySelectorAll(`:scope > ${selector}`)];
-                const articles = element => direct(element, '[role=article]');
-                const visible = element => element.getClientRects().length > 0 &&
-                    getComputedStyle(element).visibility === 'visible' &&
-                    !element.closest('[hidden], [aria-hidden="true"]');
-                const comments = rows.map(row => {
-                    const parent = row.parentElement.closest('[role=article]');
-                    const authors = direct(row, '.comment-author');
-                    const contents = direct(row, '.comment-content');
-                    const dates = direct(row, 'time[datetime]');
-                    const replyFeeds = direct(row, '[role=feed]');
-                    const replies = replyFeeds.length === 1 ? articles(replyFeeds[0]) : [];
-                    const replyCount = String(replies.length);
-                    const repliesComplete = replyFeeds.length <= 1 &&
-                        row.getAttribute('data-reply-count') === replyCount &&
-                        (!replyFeeds.length || replyFeeds[0].getAttribute('aria-setsize') === replyCount);
-                    return {id: row.getAttribute(key), parent: parent ? parent.getAttribute(key) : '',
-                        direct: row.parentElement === feed ||
-                            (parent && row.parentElement.parentElement === parent
-                                && row.parentElement.getAttribute('role') === 'feed'),
-                        author: authors.length === 1 ? authors[0].innerText : null,
-                        content: contents.length === 1 ? contents[0].innerText : null,
-                        date: dates.length === 1 ? dates[0].getAttribute('datetime') : null,
-                        pinned: row.getAttribute('data-pinned'), visible: visible(row),
-                        repliesComplete, replyAuthors: replies.map(reply => reply.getAttribute('data-author-uid'))};
-                });
-                const busy = feed.getAttribute('aria-busy') !== 'false' ||
-                    Boolean(feed.querySelector('[role=feed]:not([aria-busy="false"])'));
-                return {comments, complete: feed.getAttribute('aria-setsize') === String(articles(feed).length), busy};
-            }''', self._comment_id)
+            surface = self._comments(page)
+            snapshot = self._read_comment_pages(page, surface, self._feed(surface))
             self._check_scene(page)
         if snapshot['busy']:
             raise InteractionBrowserError('page_not_ready', '评论列表尚未加载完成')
