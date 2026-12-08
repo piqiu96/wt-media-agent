@@ -28,8 +28,8 @@ from wt_media_agent.services.browser.session import BrowserSession
 from wt_media_agent.services.files.verified_download import ResourceVerificationError
 from wt_media_agent.storage.publication import JournalConflict, publication_file_evidence
 from wt_media_agent.platforms.publish import (
-    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationTagRejected, PublishControl, PublishPayload,
-    parse_scheduled_publish_at,
+    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable,
+    PublicationTagRejected, PublishControl, PublishPayload, parse_scheduled_publish_at,
 )
 
 logger = logging.getLogger(__name__)
@@ -344,6 +344,8 @@ class PublicationJob:
             if isinstance(error, ExistingPublicationDraft):
                 preparation_message = '平台恢复了未提交的视频，本次任务未投稿。请核对原账号窗口中的未提交视频后再重试；系统不会自动覆盖或丢弃。'
             elif isinstance(error, PublicationAccountActionRequired):
+                preparation_message = str(error)
+            elif isinstance(error, PublicationCoverPreviewUnavailable):
                 preparation_message = str(error)
             elif open_unconfirmed:
                 preparation_message = '无法确认比特窗口是否已启动，请核对原发布任务和窗口。'

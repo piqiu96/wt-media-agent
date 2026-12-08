@@ -152,7 +152,7 @@ class BrowserPublisherTests(unittest.TestCase):
                 adapter._wait(lambda:False,stage='cover_preview_replaced',cover_index=0)
         self.assertEqual(len(captured.output),2)
         self.assertIn('stage=cover_preview_replaced cover_index=0 outcome=started',captured.output[0])
-        self.assertIn('outcome=failed error_type=PlatformFormError',captured.output[1])
+        self.assertIn('outcome=failed error_type=_EditorWaitTimeout',captured.output[1])
         def private_failure():
             raise ValueError('private url token and publication text')
         with self.assertLogs('wt_media_agent.platforms.baidu.publisher',level='INFO') as captured:

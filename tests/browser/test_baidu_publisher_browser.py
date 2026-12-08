@@ -12,7 +12,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher, BrowserPublisher, PlatformFormError
-from wt_media_agent.platforms.publish import PublicationAccountActionRequired, PublishControl, PublishPayload, parse_scheduled_publish_at
+from wt_media_agent.platforms.publish import (
+    PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublishControl, PublishPayload,
+    parse_scheduled_publish_at,
+)
 from wt_media_agent.services.browser.session import BrowserSession
 
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
@@ -150,6 +153,32 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             self.publisher.read_receipt()
         self.assertEqual(self.page.evaluate('window.finalClicks'), 1)
         self.assertEqual(self.publish_posts, [])
+        self.assertEqual(self.external, [])
+
+    def test_schedule_survives_topic_confirmation_after_the_picker_closes(self):
+        self.fill_scheduled()
+        self.page.evaluate('window.fixtureConfirmTopics = true')
+        self.publisher.submit()
+        self.assertEqual(self.publisher.read_receipt()['platform_work_id'], '1862233438702758904')
+        self.assertEqual(len(self.publish_posts), 1)
+
+    def test_cover_without_a_preview_has_a_separate_decode_deadline(self):
+        from unittest.mock import patch
+
+        self.page.evaluate('window.fixtureSkipLocalCoverPreview = true')
+        self.publisher.timeout = 900
+        wait = self.publisher._wait
+
+        def inspect_wait(condition, *, timeout=None, stage=None, cover_index=None):
+            if stage == 'cover_upload_decode':
+                self.assertEqual(timeout, 15)
+                timeout = .05
+            return wait(condition, timeout=timeout, stage=stage, cover_index=cover_index)
+
+        with patch.object(self.publisher, '_wait', side_effect=inspect_wait):
+            with self.assertRaisesRegex(PublicationCoverPreviewUnavailable, '封面.*预览'):
+                self.fill()
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
         self.assertEqual(self.external, [])
 
     def test_title_only_scheduled_post_is_blocked(self):
@@ -551,7 +580,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.page.evaluate("document.querySelector('#dialogs').addEventListener('change',e=>e.stopPropagation(),true)")
         # An invalid image never decodes, so form completion must time out.
         self.cover.write_bytes(b'\xff\xd8\xffinvalid fixture image')
-        with self.assertRaises(PlatformFormError):self.fill()
+        with self.assertRaises(PublicationCoverPreviewUnavailable):self.fill()
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
         self.page.evaluate("document.body.insertAdjacentHTML('beforeend','<div class=passMod_dialog-wrapper>security verification</div>')")
         with self.assertRaisesRegex(PublicationAccountActionRequired, '安全验证'):
@@ -584,7 +613,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             e.target.closest('[role=dialog]').append(thumbnail);
         })''')
         self.cover.write_bytes(b'\xff\xd8\xffinvalid cover image')
-        with self.assertRaises(PlatformFormError):self.fill()
+        with self.assertRaises(PublicationCoverPreviewUnavailable):self.fill()
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
 
     def test_upload_restart_after_form_fill_blocks_final_click(self):

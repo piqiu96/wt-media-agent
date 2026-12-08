@@ -12,6 +12,11 @@ class PublicationInputError(RuntimeError):
     """Publication input or execution control does not permit the next action."""
 
 
+class PublicationCoverPreviewUnavailable(PublicationInputError):
+    def __init__(self):
+        super().__init__('平台未确认所选封面的预览。请核对封面后重新执行。')
+
+
 class PublicationAccountActionRequired(PublicationInputError):
     """An explicitly detected login or verification requirement."""
 

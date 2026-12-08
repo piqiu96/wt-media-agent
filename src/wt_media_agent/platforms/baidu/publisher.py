@@ -13,7 +13,8 @@ from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.publish import (
-    PublicationAccountActionRequired, PublicationInputError, PublishControl, PublishPayload, PublishReceipt,
+    PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublicationInputError,
+    PublishControl, PublishPayload, PublishReceipt,
 )
 from wt_media_agent.runtime.constants import PublishMethod
 from wt_media_agent.services.browser.session import BrowserSession
@@ -23,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 
 class PlatformFormError(PublicationInputError):
+    pass
+
+
+class _EditorWaitTimeout(PlatformFormError):
     pass
 
 
@@ -206,7 +211,7 @@ class BrowserPublisher:
                         logger.info('baidu_publication_wait stage=%s cover_index=%s outcome=completed', stage, cover_index)
                     return value
                 if time.monotonic() >= deadline:
-                    raise PlatformFormError('platform editor did not become ready')
+                    raise _EditorWaitTimeout('platform editor did not become ready')
                 self.page.wait_for_timeout(100)  # dispatch response events while polling
         except Exception as error:
             self._record_failure()
@@ -359,7 +364,7 @@ class BrowserPublisher:
             return False
         return (self.page.locator('[contenteditable=true]').count() == 1
                 and self.page.locator('[data-testid=cover-preview], [data-testid=select-cover]').count() == 2
-                and self._submit_button().is_enabled(timeout=1000))
+                and self.page.get_by_role('button', name='发布', exact=True).is_enabled(timeout=1000))
 
     def fill_fields(self, page, payload, *, stopped):
         if payload.portrait_cover is None:
@@ -404,9 +409,12 @@ class BrowserPublisher:
             previous = upload_control.locator('img').evaluate_all('(es) => es.map(e => e.src)')
             self._check()
             file_input.set_input_files(str(upload.resolve()))
-            self._wait(lambda: upload_control.locator('img').evaluate_all(
-                '(es, previous) => es.some(e => e.src.startsWith("blob:") && !previous.includes(e.src) && e.complete && e.naturalWidth > 0)', previous),
-                stage='cover_upload_decode', cover_index=index)
+            try:
+                self._wait(lambda: upload_control.locator('img').evaluate_all(
+                    '(es, previous) => es.some(e => e.src.startsWith("blob:") && !previous.includes(e.src) && e.complete && e.naturalWidth > 0)', previous),
+                    timeout=min(self.timeout, 15), stage='cover_upload_decode', cover_index=index)
+            except _EditorWaitTimeout:
+                raise PublicationCoverPreviewUnavailable() from None
             self._record_failure(filename=f'cover-selection-{index}.png')
             self._check()
             def selected_cover_processed(response):
