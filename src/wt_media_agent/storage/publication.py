@@ -450,6 +450,24 @@ class PublicationJournal:
             state['manual_scene_closed'] = True
             self._write(session, row, state)
 
+    @retry_write
+    def observe_manual_receipt(self, identity: ExecutionIdentity, receipt: dict | None):
+        with self.database.session.begin() as session:
+            row, state = self._state(session, identity)
+            if (state['phase'] != PublicationPhase.RESULT_SAVED or state['input'].get('auto_submit') is not False
+                    or state.get('manual_receipt_conflict')):
+                return False
+            previous = state.get('manual_receipt')
+            if receipt is not None and (previous is None or previous == receipt):
+                if previous is None:
+                    state['manual_receipt'] = receipt
+                    self._write(session, row, state)
+                return previous is None
+            state.pop('manual_receipt', None)
+            state['manual_receipt_conflict'] = True
+            self._write(session, row, state)
+            return False
+
     def pending(self, cloud_env: str, user_id: str) -> list[dict]:
         with self.database.session() as session:
             rows=session.scalars(select(Result).join(Checkpoint,Checkpoint.id==Result.checkpoint_id).where(

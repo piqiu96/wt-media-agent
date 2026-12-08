@@ -13,7 +13,10 @@ from urllib import error as urlerror
 from urllib import request
 
 from wt_media_agent.runtime.constants import PUBLICATION_REPORT_OPERATIONS
-from wt_media_agent.clients.cloud.contract import supports_independent_profile_read, supports_interaction, supports_scheduled_publication, supports_window_free_checks
+from wt_media_agent.clients.cloud.contract import (
+    supports_independent_profile_read, supports_interaction, supports_manual_publication_receipt,
+    supports_scheduled_publication, supports_window_free_checks,
+)
 from wt_media_agent.clients.cloud.errors import (
     AgentAuthError,
     CloudError,
@@ -260,6 +263,15 @@ class CloudAgentClient:
         except (CloudError, CloudUnavailableError, OSError, TimeoutError):
             return False
         return supports_scheduled_publication(metadata)
+
+    def supports_manual_publication_receipt(self) -> bool:
+        if not getattr(self, '_manual_publication_receipt', False):
+            try:
+                metadata = _expect_data(self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {}))
+            except (CloudError, CloudUnavailableError, OSError, TimeoutError):
+                return False
+            self._manual_publication_receipt = supports_manual_publication_receipt(metadata)
+        return self._manual_publication_receipt
 
     def supports_window_free_checks(self) -> bool:
         if not getattr(self, '_window_free_checks', False):

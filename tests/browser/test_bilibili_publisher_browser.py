@@ -517,6 +517,21 @@ self.addEventListener('message',e=>e.waitUntil(fetch('/preupload?name=video.mp4&
         self.assertEqual(self.page.evaluate('window.fixture.submitted'), 1)
         self.assertEqual(self.sent, 0)
 
+    def test_manual_observer_matches_uploaded_video_and_records_aid(self):
+        from wt_media_agent.platforms.publish import ManualPublishReceipt
+
+        def publisher(factory):
+            return BilibiliPublisher(self.endpoint, browser_session_factory=factory, browser_factory=FastPublisher,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': '456'})
+
+        def operator(editor):
+            self.assertEqual(editor.evaluate('window.fixture.submitted'), 0)
+            editor.get_by_role('button', name='立即投稿', exact=True).click()
+
+        self.assertEqual(browser_harness.BrowserPublisherBrowserTests.assert_manual_receipt_observed(
+            self, publisher, operator), [ManualPublishReceipt('123', 0)])
+        self.assertEqual(self.sent, 1)
+
     def test_manual_handoff_retains_editor_after_disconnect(self):
         def publisher(factory):
             return BilibiliPublisher(self.endpoint, browser_session_factory=factory, browser_factory=FastPublisher,

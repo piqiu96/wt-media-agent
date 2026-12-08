@@ -102,6 +102,12 @@ class PublishReceipt(TypedDict):
 
 
 @dataclass(frozen=True)
+class ManualPublishReceipt:
+    id: str
+    scheduled_unix: int
+
+
+@dataclass(frozen=True)
 class PublishControl:
     stopped: Callable[[], bool]
     on_prepared: Callable[[], None]
@@ -113,6 +119,8 @@ class PublishControl:
     on_activity: Callable[[str], None] | None = None
     auto_submit: bool = True
     on_field_incomplete: Callable[[str], None] | None = None
+    on_manual_receipt: Callable[[ManualPublishReceipt | None], None] | None = None
+    on_manual_ready: Callable[[], None] | None = None
 
     def check_stopped(self) -> None:
         if self.stopped():

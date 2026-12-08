@@ -19,6 +19,7 @@ from wt_media_agent.storage.publication import ExecutionIdentity, PublicationJou
 from test_publication_execution import identity, snapshot
 from wt_media_agent.runner.publication_job import PublicationJob
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
+from wt_media_agent.platforms.publish import ManualPublishReceipt
 
 
 class Cloud:
@@ -40,6 +41,9 @@ class Cloud:
     def original_publication_attempt(self,token,task,attempt):
         state=self.journal.get(self.ident)
         return {'attempt_id':attempt,'result_hash':self.stored_hash,'scene_resolved':self.resolved,'resolved_status':'failed' if self.resolved else ''}
+
+    def supports_manual_publication_receipt(self):
+        return True
 
 
 class Preparation:
@@ -75,6 +79,8 @@ class Platform:
         self.clicks+=1
         if self.fail_click:raise ConnectionError('lost click acknowledgement')
     def read_receipt(self):return {'platform_work_id':'1834567890123456789'}
+    def observe_manual_receipt(self, page, control, start):
+        start()
 
 
 class Session:
@@ -164,6 +170,64 @@ class PublicationJobTests(unittest.TestCase):
         self.cloud.resolved = True
         self.job.recover('token', self.i.user_id)
         self.assertFalse(self.j.profile_in_use(self.i.bit_profile_id))
+
+    def test_manual_receipt_survives_a_lost_report_and_preserves_the_original_packet(self):
+        self.prepare_manual_attempt()
+        self.session.page.bring_to_front = Mock()
+        self.session.retain_page = Mock()
+        self.bit.publication_scene_is_closed = Mock(return_value=False)
+        report = self.cloud.report_publication
+        delivered = []
+
+        def manual_report(token, task, operation, packet):
+            if operation == 'report' and packet.get('stage') == 'submitting':
+                return {'stop_requested': False, 'allow_submit': False, 'allow_manual_handoff': True}
+            feedback = report(token, task, operation, packet)
+            if 'manual_receipt' in packet:
+                delivered.append(copy.deepcopy(packet))
+                if len(delivered) == 1:
+                    raise ConnectionError('lost receipt acknowledgement')
+                return dict(feedback, task_status='reviewing', manual_receipt_id='123456')
+            return feedback
+
+        def observe(page, control, start):
+            start()
+            control.on_manual_receipt(ManualPublishReceipt('123456', 0))
+
+        self.cloud.report_publication = manual_report
+        self.platform.observe_manual_receipt = observe
+        result = self.run_job()
+        self.assertEqual(result['status'], 'uncertain')
+        self.assertEqual(self.j.get(self.i)['manual_receipt'], {'id': '123456', 'scheduled_unix': 0})
+        self.job.recover('token', self.i.user_id)
+        self.assertEqual(delivered, [])
+        self.bit.publication_scene_is_closed.return_value = True
+        self.job.recover('token', self.i.user_id, attempt_active=lambda _: True)
+        self.assertEqual(delivered, [])
+        restarted = PublicationJob(self.prep, self.bit, self.job.platform_factory)
+        with patch.object(self.cloud, 'supports_manual_publication_receipt', return_value=False):
+            restarted.recover('token', self.i.user_id)
+        self.assertEqual(delivered, [])
+        self.assertTrue(self.cloud.reports[-1][1]['scene_closed'])
+        restarted.recover('token', self.i.user_id)
+        self.assertEqual(self.j.get(self.i)['phase'], 'result_saved')
+        restarted.recover('token', self.i.user_id)
+        self.assertEqual(delivered[0], delivered[1])
+        self.assertEqual(delivered[1]['result'], result)
+        self.assertTrue(delivered[1]['scene_closed'])
+        self.assertEqual(self.j.get(self.i)['phase'], 'settled')
+        self.assertEqual(self.platform.clicks, 0)
+
+    def test_distinct_manual_receipts_clear_the_candidate(self):
+        self.prepare_manual_attempt()
+        self.j.save_result(self.i, {'status': 'uncertain', 'evidence': {}}, report_seq=1)
+        first = {'id': '123', 'scheduled_unix': 0}
+        self.assertTrue(self.j.observe_manual_receipt(self.i, first))
+        self.assertFalse(self.j.observe_manual_receipt(self.i, first))
+        self.assertFalse(self.j.observe_manual_receipt(self.i, {'id': '124', 'scheduled_unix': 0}))
+        self.assertTrue(self.j.get(self.i)['manual_receipt_conflict'])
+        self.assertNotIn('manual_receipt', self.j.get(self.i))
+        self.assertFalse(self.j.observe_manual_receipt(self.i, first))
 
     def test_manual_baidu_attempt_parks_before_upload_then_hands_off(self):
         self.prepare_manual_attempt()

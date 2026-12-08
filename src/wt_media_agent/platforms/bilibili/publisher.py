@@ -15,8 +15,10 @@ from wt_media_agent.clients.bilibili.publication import (
     accepted_receipt, matching_partition, response_data, submission_id,
 )
 from wt_media_agent.platforms.bilibili.identity import read_bilibili_identity
+from wt_media_agent.platforms.manual_receipt import manual_schedule, watch_manual_receipt
 from wt_media_agent.platforms.publish import (
-    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationInputError, PublicationTagRejected, publication_field,
+    ExistingPublicationDraft, ManualPublishReceipt, PublicationAccountActionRequired, PublicationInputError,
+    PublicationTagRejected, publication_field,
 )
 from wt_media_agent.runtime.constants import PublishMethod
 from wt_media_agent.services.browser.session import BrowserSession
@@ -99,6 +101,7 @@ class BrowserPublisher:
         self._human = None
         self._human_seconds = 0.0
         self._submitted = False
+        self._manual_handed_off = False
         self._ready = False
         self._capture = {'count': 0, 'forwarded': 0}
         self._request = None
@@ -168,7 +171,7 @@ class BrowserPublisher:
         def guard(route):
             request = route.request
             url = urlsplit(request.url)
-            if request.method != 'POST' or url.netloc != 'member.bilibili.com':
+            if self._manual_handed_off or request.method != 'POST' or url.netloc != 'member.bilibili.com':
                 return route.fallback()
             if url.path == '/x/vu/web/cover/up':
                 try:
@@ -211,7 +214,10 @@ class BrowserPublisher:
         # Service Worker requests have no Page owner. Observe and protect the
         # same platform worker at context level, without disabling the worker
         # or accepting receipts for a different frozen input.
-        page.context.route('**/*', lambda route: guard(route) if self._owned_worker(route.request) else route.fallback())
+        def worker_guard(route):
+            return guard(route) if self._owned_worker(route.request) else route.fallback()
+        page.context.route('**/*', worker_guard)
+        self._publication_routes = ((page, guard), (page.context, worker_guard))
         page.context.on('response', self._context_upload_response)
         page.context.on('request', lambda request: self._upload_request(request) if self._owned_worker(request) else None)
         page.context.on('requestfailed', lambda request: self._upload_failed(request) if self._owned_worker(request) else None)
@@ -886,6 +892,48 @@ class BrowserPublisher:
             self.page.wait_for_timeout(100)
         raise PlatformFormError('投稿结果待核实，请在原任务核验，勿再次投稿')
 
+    def observe_manual_receipt(self, page, control, start):
+        def is_publish(request):
+            url = urlsplit(request.url)
+            return (request.method == 'POST' and url.scheme == 'https'
+                    and url.netloc == 'member.bilibili.com' and url.path == ADD_PATH)
+
+        def match(request):
+            body = json.loads(request.post_data or '')
+            videos = body.get('videos') if isinstance(body, dict) else None
+            if (not isinstance(videos, list) or len(videos) != 1 or not isinstance(videos[0], dict)
+                    or (videos[0].get('cid'), videos[0].get('filename')) != (self._cid, self._filename)
+                    or body.get('aid') or self._current_upload_identity() != (self._cid, self._filename)):
+                return None
+            expected_private = self._payload.content['bilibili']['visibility'] == 'private'
+            visibility = body.get('is_only_self', 0)
+            if type(visibility) is not int or visibility != int(expected_private):
+                return None
+            return manual_schedule(body.get('dtime', 0))
+
+        def receipt(response, scheduled):
+            try:
+                data = response_data({'status': response.status, 'json': response.json()})
+            except BilibiliPublicationError:
+                return None
+            try:
+                aid = submission_id(data.get('aid'))
+            except BilibiliPublicationError:
+                return False
+            if scheduled is None or data.get('dtime', scheduled) != scheduled:
+                return False
+            return ManualPublishReceipt(aid, scheduled)
+
+        def handoff():
+            self._manual_handed_off = True
+            for owner, guard in self._publication_routes:
+                owner.unroute('**/*', guard)
+            start()
+
+        watch_manual_receipt(page, control, origin=CREATOR_ORIGIN, account_cookies={'DedeUserID', 'SESSDATA'},
+                             is_publish=is_publish, match_request=match,
+                             read_receipt=receipt, start=handoff)
+
 
 class BilibiliPublisher:
     def __init__(self, endpoint, *, browser_session_factory=BrowserSession.for_publication,
@@ -955,8 +1003,15 @@ class BilibiliPublisher:
             control.before_submit()
             control.check_stopped()
             if not control.auto_submit:
-                session.page.bring_to_front()
                 session.retain_page()
+                def show():
+                    if control.on_manual_ready is not None:
+                        control.on_manual_ready()
+                    session.page.bring_to_front()
+                if control.on_manual_receipt is not None:
+                    implementation.observe_manual_receipt(session.page, control, show)
+                else:
+                    show()
                 return None
             implementation.submit()
             return implementation.read_receipt()

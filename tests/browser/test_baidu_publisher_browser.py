@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -14,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher, BrowserPublisher, PlatformFormError
 from wt_media_agent.platforms.publish import (
-    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublishControl, PublishPayload,
+    ExistingPublicationDraft, ManualPublishReceipt, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublishControl, PublishPayload,
     PublicationScheduleUnavailable, parse_scheduled_publish_at,
 )
 from wt_media_agent.services.browser.session import BrowserSession
@@ -68,6 +69,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.cover_processes=[]
         self.schedule_response_lost = False
         self.schedule_response_offset = 0
+        self.echo_manual_schedule = False
         self.home='<meta charset="utf-8"><a href="/builder/rc/edit">发布视频</a>'
         def isolated(route):
             request=route.request
@@ -94,6 +96,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
                 body = parse_qs(request.post_data)
                 self.publish_posts.append(body)
                 receipt = {'article_id': '1862233438702758904'}
+                if self.echo_manual_schedule:
+                    receipt['timer_time'] = int(body['timer_time'][0])
                 if self.payload.scheduled_publish_at is not None:
                     expected = int(self.payload.scheduled_publish_at.timestamp())
                     if body.get('timer_time') != [str(expected)]:
@@ -278,6 +282,105 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             target = retained.get_by_role('dialog').filter(has_text='定时发文') if self.payload.scheduled_publish_at else retained
             target.get_by_role('button', name=button, exact=True).click(timeout=5000)
         self.assertEqual(retained.evaluate(counter), 1)
+
+    def assert_manual_receipt_observed(self, publisher, operator, *, expect_observation=True):
+        handed_off = Event()
+        observed = Event()
+        stopped = Event()
+        receipts = []
+
+        @contextmanager
+        def session_factory(endpoint):
+            with BrowserSession.for_publication(endpoint) as session:
+                session.page.route('**/*', self.isolated_route)
+                yield session
+
+        def record(receipt):
+            receipts.append(receipt)
+            observed.set()
+
+        control = PublishControl(stopped.is_set, lambda: None, lambda: None,
+                                 auto_submit=False, on_manual_receipt=record, on_manual_ready=handed_off.set)
+        before = set(self.page.context.pages)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(lambda: publisher(session_factory).publish(self.payload, control))
+            editor = None
+            try:
+                self.assertTrue(handed_off.wait(12), pending.exception() if pending.done() else None)
+                deadline = time.monotonic() + 5
+                while not (set(self.page.context.pages) - before) and time.monotonic() < deadline:
+                    self.page.wait_for_timeout(50)
+                editor, = set(self.page.context.pages) - before
+                operator(editor)
+                if expect_observation:
+                    deadline = time.monotonic() + 8
+                    while not observed.is_set() and not pending.done() and time.monotonic() < deadline:
+                        self.page.wait_for_timeout(50)
+                    self.assertTrue(observed.is_set(), pending.exception() if pending.done() else None)
+                    self.assertFalse(editor.is_closed())
+            finally:
+                if editor is not None and not editor.is_closed():
+                    editor.close()
+                stopped.set()
+            self.assertIsNone(pending.result(timeout=10))
+        return receipts
+
+    def test_manual_observer_keeps_edited_description_and_records_only_the_owned_page(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        def operator(editor):
+            self.assertEqual(editor.evaluate('window.finalClicks'), 0)
+            self.page.get_by_role('button', name='发布', exact=True).click()
+            editor.locator('[contenteditable]').fill('运营修改后的描述')
+            editor.get_by_role('button', name='发布', exact=True).click()
+
+        receipts = self.assert_manual_receipt_observed(publisher, operator)
+        self.assertEqual(receipts, [ManualPublishReceipt('1862233438702758904', 0)])
+        self.assertEqual(len(self.publish_posts), 2)
+
+    def test_manual_observer_rejects_changed_video_even_if_platform_returns_success(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        def operator(editor):
+            editor.locator('video').evaluate("video => video.src = 'data:video/mp4;base64,b2xk'")
+            editor.get_by_role('button', name='发布', exact=True).click()
+
+        self.assertEqual(self.assert_manual_receipt_observed(publisher, operator), [None])
+        self.assertEqual(len(self.publish_posts), 1)
+
+    def test_manual_observer_reads_the_operator_appointment(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        def operator(editor):
+            editor.get_by_role('button', name='定时发布', exact=True).click()
+            for index, value in enumerate(('12月10日', '13点', '30分')):
+                editor.locator('.select-wrap').nth(index).click()
+                editor.get_by_text(value, exact=True).click()
+            editor.get_by_role('dialog').get_by_role('button', name='定时发布', exact=True).click()
+
+        self.echo_manual_schedule = True
+        expected = int(parse_scheduled_publish_at('2026-12-10T05:30:00Z').timestamp())
+        self.assertEqual(self.assert_manual_receipt_observed(publisher, operator),
+                         [ManualPublishReceipt('1862233438702758904', expected)])
+
+    def test_manual_observer_closing_before_receipt_does_not_invent_one(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        def operator(editor):
+            editor.route('**/pcui/article/publish?type=video', lambda route: route.abort())
+            editor.get_by_role('button', name='发布', exact=True).click()
+            editor.close()
+
+        receipts = self.assert_manual_receipt_observed(publisher, operator, expect_observation=False)
+        self.assertTrue(all(receipt is None for receipt in receipts))
 
     def test_manual_handoff_retains_editor_after_disconnect(self):
         def publisher(factory):

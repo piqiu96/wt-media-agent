@@ -27,7 +27,7 @@ class PublicationLoopTests(unittest.TestCase):
             if self.failure:raise self.failure
             value, self.claim = self.claim, None
             return value
-        def recover(t,u):self.calls.append(('recover',t,u))
+        def recover(t,u,**kwargs):self.calls.append(('recover',t,u))
         def run(t,c,i,*,current):self.calls.append(('run',t,c,i,current))
         self.prep=SimpleNamespace(claim=claim, recover_manual_claims=lambda *args, **kwargs: None)
         self.job=SimpleNamespace(recover=recover, run=run, save_interrupted_manual_results=lambda *args: None)
@@ -72,7 +72,7 @@ class PublicationLoopTests(unittest.TestCase):
         self.holder.set(token(user=8));self.assertFalse(run[4]())
     def test_token_replaced_during_recovery_never_claims(self):
         t=token();self.holder.set(t)
-        self.job.recover=lambda t,u:self.holder.set(token(user=8))
+        self.job.recover=lambda t,u,**kwargs:self.holder.set(token(user=8))
         self.loop.tick();self.assertEqual(self.calls,[])
     def test_stop_disables_current_execution_and_new_polls(self):
         self.holder.set(token());self.claim=({},'i');self.loop.tick();current=next(call for call in self.calls if call[0]=='run')[4]

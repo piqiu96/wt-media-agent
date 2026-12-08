@@ -129,6 +129,8 @@ class PublicationJob:
         source = claim['attempt']['input_snapshot']
         manual = source.get('auto_submit') is False
         manual_packet = None
+        manual_monitor = Event()
+        manual_authorized = False
         incomplete_fields = []
         evidence = publication_file_evidence(source)
         evidence['bit_profile_id'] = identity.bit_profile_id
@@ -140,6 +142,15 @@ class PublicationJob:
 
         def tag_skipped(position):
             task_log(f'B站未接受第{position}个标签，已跳过。', 'WARN')
+
+        def observe_manual_receipt(receipt):
+            observation = {'id': receipt.id, 'scheduled_unix': receipt.scheduled_unix} if receipt else None
+            if self.journal.observe_manual_receipt(identity, observation):
+                task_log(f'已收到平台投稿回执 {receipt.id}，请核对后关闭原窗口。')
+
+        def manual_ready():
+            task_log(manual_packet['result']['error_message'], 'WARN' if incomplete_fields else 'INFO')
+            manual_monitor.set()
 
         task_log('开始执行发布任务')
 
@@ -231,7 +242,7 @@ class PublicationJob:
                             del self._human[identity_key]
 
         def before_submit():
-            nonlocal submission_denied, manual_packet
+            nonlocal submission_denied, manual_packet, manual_authorized
             with self.preparation.reporting(identity):
                 seq = self.journal.advance(identity, PublicationPhase.SUBMITTING)
                 feedback = progress(PublicationStage.SUBMITTING, seq)
@@ -242,10 +253,10 @@ class PublicationJob:
                     submission_denied = not allowed and feedback.get('stop_requested') is True
                     if not allowed or should_stop():
                         raise JournalConflict('no fresh manual handoff permission')
-                    message = '视频已上传，请在原窗口核对并手动投稿，关闭窗口后补录结果。'
+                    message = '视频已上传，请在原窗口核对并手动投稿，完成后关闭窗口。未自动取得回执时请补录。'
                     if incomplete_fields:
                         fields = '、'.join(incomplete_fields)
-                        message = f'视频已上传。请在原窗口处理{fields}，核对后手动投稿，关闭窗口后补录结果。'
+                        message = f'视频已上传。请在原窗口处理{fields}，核对后手动投稿并关闭窗口。未自动取得回执时请补录。'
                     result = {
                         'status': PublicationStatus.UNCERTAIN,
                         'error_code': 'MANUAL_SUBMISSION_PENDING',
@@ -259,6 +270,7 @@ class PublicationJob:
                     acknowledgement = self._send_result(token, identity, manual_packet)
                     if not acknowledgement or acknowledgement.get('task_status') != PublicationStatus.UNCERTAIN:
                         raise JournalConflict('Cloud did not confirm the manual handoff result')
+                    manual_authorized = True
                     return
                 submission_denied = feedback.get('allow_submit') is False and feedback.get('stop_requested') is True
                 if feedback.get('allow_submit') is not True or feedback.get('stop_requested') is not False:
@@ -324,12 +336,15 @@ class PublicationJob:
                     replace_matching_draft=replace_draft,
                     wait_for_human=None if prepared.headless or (manual and claim['task']['platform'] != 'baidu') else wait_for_human,
                     on_tag_skipped=tag_skipped, on_activity=report_activity, auto_submit=not manual,
-                    on_field_incomplete=incomplete_fields.append),
+                    on_field_incomplete=incomplete_fields.append,
+                    on_manual_receipt=observe_manual_receipt if manual else None,
+                    on_manual_ready=manual_ready if manual else None),
                 method=PublishMethod.BROWSER)
             if manual:
                 if manual_packet is None or receipt is not None:
                     raise JournalConflict('manual publisher did not complete the handoff')
-                task_log(manual_packet['result']['error_message'], 'WARN' if incomplete_fields else 'INFO')
+                if not manual_monitor.is_set():
+                    manual_ready()
                 return manual_packet['result']
             work_id = receipt.get('platform_work_id', '')
             if not isinstance(work_id, str) or not work_id.isascii() or not work_id.isdecimal() or len(work_id) > 255 or int(work_id) <= 0 or str(int(work_id)) != work_id:
@@ -376,6 +391,9 @@ class PublicationJob:
             if pulse is not None:
                 pulse.join(timeout=1.0)
 
+        if manual_packet is not None and manual_authorized:
+            # 交给操作者后，异常或断线只能结束监听，关窗继续走原窗口验真。
+            return manual_packet['result']
         if manual_packet is not None:
             # 结果包已冻结。交接失败时仅关闭本次拥有的窗口，稍后用相同包补报证明。
             try:
@@ -474,14 +492,18 @@ class PublicationJob:
             pass
         return False
 
-    def _send_result(self, token, identity, packet, *, scene_closed=False):
+    def _send_result(self, token, identity, packet, *, scene_closed=False, manual_receipt=None):
         wire = {key: value for key, value in packet.items() if key != 'task_id'}
         if scene_closed:
             wire['scene_closed'] = True
+        if manual_receipt is not None:
+            wire['manual_receipt'] = manual_receipt
         try:
             with self.preparation.reporting(identity):
                 feedback = self.cloud.report_publication(token, identity.task_id, PublicationReport.COMPLETE, wire)
             if (feedback.get('attempt_id'), feedback.get('result_hash')) == (identity.attempt_id, packet['result_hash']):
+                if manual_receipt is not None and feedback.get('manual_receipt_id') != manual_receipt['id']:
+                    return None
                 self.journal.record_delivery(identity.cloud_env, identity.user_id, packet, accepted=True)
                 return feedback
         except Exception:
@@ -509,7 +531,7 @@ class PublicationJob:
                               'evidence': dict(evidence, scene_closed=False)}
                 self.journal.save_result(identity, result, report_seq=state['report_seq'] + 1)
 
-    def recover(self, token, user_id):
+    def recover(self, token, user_id, *, attempt_active=lambda key: False):
         confirmed = 0
         pending=self.journal.pending_attempts(self.preparation.cloud_env,user_id)
         attempts={row['identity'].key:row for row in self.journal.unresolved_attempts(self.preparation.cloud_env,user_id)}
@@ -523,13 +545,23 @@ class PublicationJob:
             scene_resolution = None
             try:
                 if packet is not None:
+                    monitor_finished = not attempt_active(identity.key)
                     state = self.journal.get(identity)
                     sent_close = state.get('receipt_scene_closed') is True or state.get('manual_scene_closed') is True
-                    feedback = self._send_result(token, identity, packet, scene_closed=sent_close)
+                    manual_receipt = state.get('manual_receipt') if sent_close and monitor_finished else None
+                    if manual_receipt is not None and not self.cloud.supports_manual_publication_receipt():
+                        manual_receipt = None
+                    feedback = self._send_result(token, identity, packet, scene_closed=sent_close, manual_receipt=manual_receipt)
+                    if feedback is None and manual_receipt is not None:
+                        # 旧 Cloud 或回执冲突仍可独立确认关窗。回执留在本地以便重报。
+                        self._send_result(token, identity, packet, scene_closed=True)
                     if feedback is not None:
                         acknowledgement = feedback
                         if (sent_close or packet['result'].get('evidence', {}).get('scene_closed') is True) and feedback.get('task_status') in PUBLICATION_RESOLVED_STATUSES:
                             resolved_status = feedback['task_status']
+                        # A replay may already have advanced through public verification.
+                        if manual_receipt is not None:
+                            resolved_status = PublicationStatus.SCHEDULED if manual_receipt['scheduled_unix'] else PublicationStatus.REVIEWING
                     if (not sent_close and state.get('manual_open_attempted')
                             and packet['result']['status'] == PublicationStatus.UNCERTAIN):
                         with self.journal.profile_operations.registration(identity.bit_profile_id):

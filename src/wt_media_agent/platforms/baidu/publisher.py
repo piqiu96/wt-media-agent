@@ -14,9 +14,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
+from wt_media_agent.platforms.manual_receipt import manual_receipt_id, manual_schedule, watch_manual_receipt
 from wt_media_agent.platforms.publish import (
     ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublicationInputError,
-    PublicationScheduleUnavailable, PublishControl, PublishPayload, PublishReceipt, publication_field,
+    ManualPublishReceipt, PublicationScheduleUnavailable, PublishControl, PublishPayload, PublishReceipt, publication_field,
 )
 from wt_media_agent.runtime.constants import PublishMethod
 from wt_media_agent.services.browser.session import BrowserSession
@@ -105,6 +106,7 @@ class BrowserPublisher:
         self._human_seconds = 0.0
         self._ready = False
         self._submitted = False
+        self._manual_handed_off = False
         self._scheduled_publish_at = None
         self._scheduled_post_rejected = False
         self._description = None
@@ -729,6 +731,62 @@ class BrowserPublisher:
         if self._scheduled_post_rejected:
             raise PlatformFormError('百家号定时发布请求的模式或时间无法核实，已阻止发送')
 
+    def observe_manual_receipt(self, page, control, start):
+        # 投稿协议没有可依赖的成片摘要。把交接时的唯一视频源和
+        # 文件选择变更一起绑定到原文档，允许用户修改文案和预约时间。
+        video = page.evaluate_handle("""() => {
+            const sources = () => [...new Set([...document.querySelectorAll('video')]
+                .map(video => video.currentSrc || video.src).filter(Boolean))];
+            const initial = sources();
+            let replaced = false;
+            document.addEventListener('change', event => {
+                const input = event.target;
+                if (input instanceof HTMLInputElement && input.type === 'file'
+                    && input.closest('#cover-tabs-container')) replaced = true;
+            }, {capture: true});
+            return () => initial.length === 1 && !replaced && sources().length === 1
+                && sources()[0] === initial[0];
+        }""")
+
+        def match(request):
+            if not video.evaluate('same => same()'):
+                return None
+            raw = request.post_data or ''
+            if raw.lstrip().startswith('{'):
+                pairs = json.loads(raw, object_pairs_hook=list)
+            else:
+                pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True)
+            times = [value for key, value in pairs if key == 'timer_time']
+            if not times or times == [''] or times == ['0'] or times == [0]:
+                return 0
+            if len(times) != 1 or not re.fullmatch(r'[1-9][0-9]{0,11}', str(times[0])):
+                return None
+            return manual_schedule(int(times[0]))
+
+        def receipt(response, scheduled):
+            if response.status != 200:
+                return None
+            body = response.json()
+            if not isinstance(body, dict) or str(body.get('errno')) != '0':
+                return None
+            ret = body.get('ret')
+            article_id = manual_receipt_id(ret.get('article_id')) if isinstance(ret, dict) else None
+            if article_id is None:
+                return False
+            timer = manual_schedule(ret.get('timer_time', 0))
+            if scheduled is None or timer != scheduled:
+                return False
+            return ManualPublishReceipt(article_id, scheduled)
+
+        def handoff():
+            self._manual_handed_off = True
+            page.unroute(*self._publish_route)
+            start()
+
+        watch_manual_receipt(page, control, origin='https://baijiahao.baidu.com', account_cookies={'BDUSS', 'STOKEN'},
+                             is_publish=self._is_publish, match_request=match,
+                             read_receipt=receipt, start=handoff)
+
     def protect_scene(self,page):
         if self._protected_page is page:
             return
@@ -762,7 +820,7 @@ class BrowserPublisher:
             nonlocal forwarded, stopped
             request = route.request
             scheduled_post = self._scheduled_publish_at is not None and request.method == 'POST'
-            if not (scheduled_post or self._is_publish(request)):
+            if self._manual_handed_off or not (scheduled_post or self._is_publish(request)):
                 route.fallback()
             elif not self._submitted or forwarded or stopped or self._scheduled_post_rejected:
                 route.abort()
@@ -776,7 +834,8 @@ class BrowserPublisher:
                 forwarded += 1
                 route.fallback()
 
-        page.route(re.compile(r'^https://baijiahao\.baidu\.com/pcui/article/publish(?:\?.*)?$'), guard)
+        self._publish_route = (re.compile(r'^https://baijiahao\.baidu\.com/pcui/article/publish(?:\?.*)?$'), guard)
+        page.route(*self._publish_route)
         page.on('request', requested)
         page.on('response', responded)
 
@@ -902,8 +961,15 @@ class BaiduPublisher:
             control.before_submit()
             control.check_stopped()
             if not control.auto_submit:
-                session.page.bring_to_front()
                 session.retain_page()
+                def show():
+                    if control.on_manual_ready is not None:
+                        control.on_manual_ready()
+                    session.page.bring_to_front()
+                if control.on_manual_receipt is not None:
+                    implementation.observe_manual_receipt(session.page, control, show)
+                else:
+                    show()
                 return None
             implementation.submit()
             return implementation.read_receipt()

@@ -200,6 +200,9 @@ class PublicationLoop:
                                and self.agent_token.get() == token and routing_user_id(token) == user)
             # Recovery never waits for a human scene or consumes a browser slot.
             def recover():
+                def attempt_active(key):
+                    with self._state_lock:
+                        return key in self._active_keys
                 if current():
                     with self._claim_lock:
                         try:
@@ -211,7 +214,7 @@ class PublicationLoop:
                         with self._state_lock:
                             active = frozenset(self._active_keys)
                         self.job.save_interrupted_manual_results(user, active)
-                self.job.recover(token, user)
+                self.job.recover(token, user, attempt_active=attempt_active)
                 self.check_job.tick(token, user, current=current, recovery_only=True)
             self._spawn('recovery', recover, token)
             if self._maintenance and current() and (user != self._maintained_user or time.monotonic() >= self._next_maintenance):
