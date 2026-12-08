@@ -64,6 +64,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.page=self.session.page
         self.external=[]
         self.publish_posts=[]
+        self.cover_processes=[]
         self.schedule_response_lost = False
         self.schedule_response_offset = 0
         self.home='<meta charset="utf-8"><a href="/builder/rc/edit">发布视频</a>'
@@ -81,6 +82,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
                 route.fulfill(content_type='application/json',body='{"errno":0,"data":{"status":"PUBLISHED","img_frame":["fixture-frame"]}}')
             elif request.url == 'https://baijiahao.baidu.com/pcui/picture/processproxy':
                 index = parse_qs(request.post_data)['index'][0]
+                self.cover_processes.append(index)
                 route.fulfill(content_type='application/json', body=json.dumps({
                     'errno': 0, 'ret': {'url': 'https://baijiahao.baidu.com/fixture-cover/' + index}}))
             elif request.url == 'https://baijiahao.baidu.com/fixture-recommendation':
@@ -126,6 +128,13 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
     def fill_scheduled(self):
         self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
         self.fill()
+
+    def test_scheduled_form_selects_padded_month_and_offscreen_time(self):
+        self.page.evaluate('window.fixtureVirtualSchedule=true')
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-01-05T15:55:00Z'))
+        self.fill()
+        self.assertEqual(self.page.locator('.select-wrap').all_text_contents(), ['01月05日', '23点', '55分'])
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
 
     def test_scheduled_form_confirms_only_the_dialog_and_sends_the_frozen_timer(self):
         self.fill_scheduled()
@@ -340,6 +349,18 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertTrue(all('/fixture-cover/' in source for source in self.publisher._covers))
         self.publisher.submit()
         self.assertEqual(self.page.evaluate('window.finalClicks'), 1)
+
+    def test_portrait_waits_for_a_new_decoded_crop_before_confirming(self):
+        self.page.evaluate('window.fixtureDelayedPortraitCrop=true')
+        self.publisher.timeout = 3
+        self.fill()
+        self.assertEqual(self.cover_processes, ['0', '1'])
+        self.assertEqual(self.publisher._covers, [
+            'https://baijiahao.baidu.com/fixture-cover/0',
+            'https://baijiahao.baidu.com/fixture-cover/1',
+        ])
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        self.assertEqual(self.publish_posts, [])
 
     def test_temporary_cover_preview_is_not_frozen_before_platform_upload_finishes(self):
         self.fill()

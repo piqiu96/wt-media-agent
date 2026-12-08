@@ -33,6 +33,30 @@ window.fixtureEditor=()=>{
    const control=document.createElement('div');control.className='select-wrap';control.textContent=value;
    control.onclick=()=>{
     const list=document.createElement('div');list.className='rc-virtual-list';
+    if (window.fixtureVirtualSchedule) {
+     const labels=[
+      ['01月05日'],
+      Array.from({length:24}, (_,hour)=>`${hour}点`),
+      Array.from({length:60}, (_,minute)=>`${minute}分`),
+     ][index];
+     const rowHeight=32;
+     const holder=document.createElement('div');holder.className='rc-virtual-list-holder';
+     holder.style.cssText=`height:${rowHeight * 5}px;overflow:auto`;
+     const content=document.createElement('div');content.style.cssText=`height:${rowHeight * labels.length}px;position:relative`;
+     const render=()=>{
+      const first=Math.floor(holder.scrollTop / rowHeight);
+      content.replaceChildren(...labels.slice(first, first+5).map((label, offset)=>{
+       const option=document.createElement('button');option.className='cheetah-select-item-option';
+       option.textContent=label;option.style.cssText=`position:absolute;top:${(first+offset)*rowHeight}px;height:${rowHeight}px;margin:0;padding:0`;
+       option.onclick=()=>{control.textContent=label;list.remove()};
+       return option;
+      }));
+     };
+     holder.append(content);list.append(holder);schedule.append(list);
+     holder.onscroll=render;
+     render();
+     return;
+    }
     const item=document.createElement('button');item.className='cheetah-select-item-option';
     item.textContent=['12月10日','13点','30分'][index];
     item.onclick=()=>{control.textContent=item.textContent;list.remove()};
@@ -44,7 +68,50 @@ window.fixtureEditor=()=>{
  const blank='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60"><rect width="80" height="60" fill="gray"/></svg>');document.querySelectorAll('.covers img').forEach(e=>e.src=blank);
  function dialog(){const d=document.createElement('div');d.setAttribute('role','dialog');document.querySelector('#dialogs').append(d);return d}
  document.querySelector('input[placeholder]').onclick=()=>{let d=dialog();d.innerHTML='<div><label><input type="radio"></label><span>无需声明</span></div><button>确定</button>';d.querySelector('span').onclick=()=>d.querySelector('input').checked=true;d.querySelector('button').onclick=()=>{if(d.querySelector('input').checked)document.querySelector('input[placeholder]').value='无需声明';d.style.display='none'}};
- document.querySelectorAll('[data-testid=cover-preview]').forEach((cover,i)=>cover.onclick=()=>{let d=dialog();d.innerHTML='<p>封面截取</p><span class="cheetah-upload"><input type="file" accept="image/*"></span><span>本地上传</span><button>确定</button>';let image;d.querySelector('input').onchange=e=>{(window.coverUploadNames ||= [])[i]=e.target.files[0].name;if(window.fixtureSkipLocalCoverPreview)return;image=document.createElement('img');image.src=URL.createObjectURL(e.target.files[0]);d.querySelector('.cheetah-upload').append(image)};d.querySelector('button').onclick=()=>{if(image && image.complete && image.naturalWidth>0){fetch('/pcui/picture/processproxy',{method:'POST',body:new URLSearchParams({index:String(i)})});const preview=image.cloneNode();const replace=()=>{cover.textContent='';cover.setAttribute('data-testid','cover-preview');cover.append(preview);window.fixturePreviewWaiting=false;if(window.fixtureIntermediateRecommendation)preview.src='https://baijiahao.baidu.com/fixture-recommendation';if(!window.fixtureTemporaryCoversOnly)setTimeout(()=>preview.src='https://baijiahao.baidu.com/fixture-cover/'+i,150)};if(window.fixtureNeverPreview && i===0){}else if(window.fixtureStalePreview && i===0){window.fixturePreviewWaiting=true;setTimeout(replace,1500)}else if(window.fixtureDelayedPortrait && i===1){cover.textContent='';window.fixturePreviewWaiting=true;setTimeout(replace,500)}else replace()}d.style.display='none'}});
+ document.querySelectorAll('[data-testid=cover-preview]').forEach((cover,i)=>cover.onclick=()=>{
+  const d=dialog();
+  d.innerHTML='<p>封面截取</p><span class="cheetah-upload"><input type="file" accept="image/*"></span><span>本地上传</span><div id="drawCoverTab-preview"></div><button>确定</button>';
+  const crop=d.querySelector('#drawCoverTab-preview');
+  const delayed=window.fixtureDelayedPortraitCrop && i===1;
+  if(delayed) crop.innerHTML=`<img src="${blank}">`;
+  d.querySelector('input').onchange=e=>{
+   (window.coverUploadNames ||= [])[i]=e.target.files[0].name;
+   if(window.fixtureSkipLocalCoverPreview)return;
+   const file=e.target.files[0];
+   const image=document.createElement('img');
+   image.src=URL.createObjectURL(file);
+   d.querySelector('.cheetah-upload').append(image);
+   const renderCrop=()=>{
+    const cropped=document.createElement('img');
+    cropped.src=URL.createObjectURL(file);
+    crop.replaceChildren(cropped);
+   };
+   if(delayed) setTimeout(renderCrop, 850);
+   else renderCrop();
+  };
+  d.querySelector('button').onclick=()=>{
+   const cropped=crop.querySelector('img');
+   const decoded=cropped?.src.startsWith('blob:') && cropped.complete && cropped.naturalWidth>0;
+   if(decoded || delayed){
+    const uploadIndex=decoded?String(i):'empty-crop';
+    fetch('/pcui/picture/processproxy',{method:'POST',body:new URLSearchParams({index:uploadIndex})});
+    if(!decoded){cover.textContent='选择封面';cover.setAttribute('data-testid','select-cover')}
+    else {
+     const preview=cropped.cloneNode();
+     const replace=()=>{
+      cover.textContent='';cover.setAttribute('data-testid','cover-preview');cover.append(preview);window.fixturePreviewWaiting=false;
+      if(window.fixtureIntermediateRecommendation)preview.src='https://baijiahao.baidu.com/fixture-recommendation';
+      if(!window.fixtureTemporaryCoversOnly)setTimeout(()=>preview.src='https://baijiahao.baidu.com/fixture-cover/'+i,150);
+     };
+     if(window.fixtureNeverPreview && i===0){}
+     else if(window.fixtureStalePreview && i===0){window.fixturePreviewWaiting=true;setTimeout(replace,1500)}
+     else if(window.fixtureDelayedPortrait && i===1){cover.textContent='';window.fixturePreviewWaiting=true;setTimeout(replace,500)}
+     else replace();
+    }
+   }
+   d.style.display='none';
+  };
+ });
  if(window.fixtureBlankCovers)document.querySelectorAll('[data-testid=cover-preview]').forEach(cover=>{cover.setAttribute('data-testid','select-cover');cover.textContent='选择封面'});
 };
 if(window.fixtureRestoreEditor){

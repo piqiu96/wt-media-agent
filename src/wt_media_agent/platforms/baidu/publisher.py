@@ -417,6 +417,8 @@ class BrowserPublisher:
             # that the selected local cover was read successfully.
             upload_control = file_input.locator('..')
             previous = upload_control.locator('img').evaluate_all('(es) => es.map(e => e.src)')
+            crop_preview = dialog.locator('#drawCoverTab-preview img')
+            previous_crop = crop_preview.evaluate_all('(es) => es.map(e => e.src)')
             self._check()
             file_input.set_input_files(str(upload.resolve()))
             try:
@@ -425,6 +427,11 @@ class BrowserPublisher:
                     timeout=min(self.timeout, 15), stage='cover_upload_decode', cover_index=index)
             except _EditorWaitTimeout:
                 raise PublicationCoverPreviewUnavailable() from None
+            # 「确定」在上传缩略图解码后就可点，但实际提交的是异步生成的裁剪图。
+            # 等右侧预览换成本次上传的裁剪结果，避免提交空裁剪或旧视频帧。
+            self._wait(lambda: crop_preview.evaluate_all(
+                '(es, previous) => es.length === 1 && es[0].src.startsWith("blob:") && !previous.includes(es[0].src) && es[0].complete && es[0].naturalWidth > 0',
+                previous_crop), timeout=min(self.timeout, 15), stage='cover_crop_ready', cover_index=index)
             self._record_failure(filename=f'cover-selection-{index}.png')
             self._check()
             def selected_cover_processed(response):
@@ -470,7 +477,7 @@ class BrowserPublisher:
 
     def _schedule_options(self):
         scheduled = self._scheduled_publish_at
-        return (re.compile(rf'^{scheduled.month}月0?{scheduled.day}日$'),
+        return (re.compile(rf'^0?{scheduled.month}月0?{scheduled.day}日$'),
                 re.compile(rf'^0?{scheduled.hour}点$'),
                 re.compile(rf'^0?{scheduled.minute}分$'))
 
@@ -484,11 +491,39 @@ class BrowserPublisher:
             toggle.click(timeout=5000)
         self._wait(lambda: controls.count() == 3, timeout=5)
         for index, value in enumerate(self._schedule_options()):
+            self._check()
             control = controls.nth(index)
             if not value.fullmatch(control.inner_text(timeout=5000).strip()):
                 control.click(timeout=5000)
-                self.page.locator('.rc-virtual-list:visible .cheetah-select-item-option').get_by_text(
-                    value, exact=True).click(timeout=5000)
+                self._select_schedule_option(value)
+
+    def _select_schedule_option(self, value):
+        options = self.page.locator('.rc-virtual-list:visible')
+        option = options.locator('.cheetah-select-item-option').get_by_text(value, exact=True)
+        holder = options.locator('.rc-virtual-list-holder:visible')
+        scanning = False
+
+        def find_option():
+            nonlocal scanning
+            if option.count():
+                return True
+            if holder.count() != 1:
+                return False
+            # 虚拟列表可能从当前值附近展开。从顶部开始，每步保留重叠行。
+            moved = holder.evaluate('''(node, scanning) => {
+                const start = node.scrollTop;
+                node.scrollTop = !scanning && start > 0 ? 0
+                    : start + Math.max(1, Math.floor(node.clientHeight * 0.8));
+                return node.scrollTop !== start;
+            }''', scanning, timeout=1000)
+            if scanning and not moved:
+                raise PlatformFormError('百家号定时列表中没有任务指定的时间')
+            scanning = True
+            return False
+
+        self._wait(find_option, timeout=5, stage='schedule_option')
+        self._check()
+        option.click(timeout=5000)
 
     def _assert_schedule(self, *, allow_closed=False):
         controls = self._schedule_controls()
