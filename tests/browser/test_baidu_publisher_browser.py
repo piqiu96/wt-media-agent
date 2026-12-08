@@ -61,6 +61,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.page=self.session.page
         self.external=[]
         self.publish_posts=[]
+        self.schedule_response_lost = False
+        self.schedule_response_offset = 0
         self.home='<meta charset="utf-8"><a href="/builder/rc/edit">发布视频</a>'
         def isolated(route):
             request=route.request
@@ -83,13 +85,17 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             elif request.url=='https://baijiahao.baidu.com/pcui/article/publish?type=video' and request.method=='POST':
                 body = parse_qs(request.post_data)
                 self.publish_posts.append(body)
-                if self.payload.scheduled_publish_at is not None and (
-                    body.get('fixture_mode') != ['scheduled']
-                    or body.get('fixture_time') != [self.payload.scheduled_publish_at.isoformat()]
-                ):
-                    route.fulfill(status=400, content_type='application/json', body='{"errno":1}')
-                    return
-                route.fulfill(content_type='application/json',body='{"errno":0,"ret":{"article_id":1862233438702758904}}')
+                receipt = {'article_id': '1862233438702758904'}
+                if self.payload.scheduled_publish_at is not None:
+                    expected = int(self.payload.scheduled_publish_at.timestamp())
+                    if body.get('timer_time') != [str(expected)]:
+                        route.fulfill(status=400, content_type='application/json', body='{"errno":1}')
+                        return
+                    if self.schedule_response_lost:
+                        route.abort()
+                        return
+                    receipt['timer_time'] = expected + self.schedule_response_offset
+                route.fulfill(content_type='application/json', body=json.dumps({'errno': 0, 'ret': receipt}))
             else:
                 self.external.append(request.url)
                 route.abort()
@@ -112,18 +118,15 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('window.finalClicks'),1)
         self.assertEqual(self.external,[])
 
-    def fill_scheduled(self, *, fixture_protocol=True):
+    def fill_scheduled(self):
         self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
-        if fixture_protocol:
-            self.publisher._expected_scheduled_post = lambda scheduled: {
-                'fixture_mode': 'scheduled', 'fixture_time': scheduled.isoformat(),
-            }
         self.fill()
 
-    def test_scheduled_form_and_exact_fixture_post(self):
+    def test_scheduled_form_confirms_only_the_dialog_and_sends_the_frozen_timer(self):
         self.fill_scheduled()
         controls = self.page.locator('.select-wrap')
         self.assertEqual(controls.all_text_contents(), ['12月10日', '13点', '30分'])
+        self.assertEqual(self.page.get_by_test_id('publish-btn').inner_text(), '发布')
         controls.nth(2).evaluate("node => node.textContent = '35分'")
         with self.assertRaises(PlatformFormError):
             self.publisher.submit()
@@ -133,37 +136,50 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.publisher.read_receipt()['platform_work_id'], '1862233438702758904')
         self.assertEqual(self.page.evaluate('window.finalClicks'), 1)
         self.assertEqual(self.publish_posts, [{
-            'title': ['确认描述 #测试话题'], 'fixture_mode': ['scheduled'],
-            'fixture_time': ['2026-12-10T13:30:00+08:00'],
+            'title': ['确认描述 #测试话题'],
+            'timer_time': [str(int(self.payload.scheduled_publish_at.timestamp()))],
         }])
         self.assertEqual(self.external, [])
 
-    def assert_scheduled_post_blocked(self, *, fixture_protocol=True, alter=None):
-        self.fill_scheduled(fixture_protocol=fixture_protocol)
-        if alter:
-            self.page.evaluate(f'() => {{ window.fixtureAlterSchedulePost = body => {{{alter}}}; }}')
+    def assert_scheduled_post_blocked(self, alter):
+        self.fill_scheduled()
+        self.page.evaluate(f'() => {{ window.fixtureAlterSchedulePost = body => {{{alter}}}; }}')
         with self.assertRaisesRegex(PlatformFormError, '定时发布请求'):
             self.publisher.submit()
+        with self.assertRaisesRegex(PlatformFormError, '定时发布请求'):
             self.publisher.read_receipt()
         self.assertEqual(self.page.evaluate('window.finalClicks'), 1)
         self.assertEqual(self.publish_posts, [])
         self.assertEqual(self.external, [])
 
-    def test_scheduled_post_without_verified_protocol_is_blocked_before_click(self):
-        self.fill_scheduled(fixture_protocol=False)
-        with self.assertRaisesRegex(PlatformFormError, '定时发布请求'):
-            self.publisher.submit()
-        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
-        self.assertEqual(self.publish_posts, [])
-
     def test_title_only_scheduled_post_is_blocked(self):
-        self.assert_scheduled_post_blocked(alter="body.delete('fixture_mode'); body.delete('fixture_time')")
+        self.assert_scheduled_post_blocked("body.delete('timer_time')")
 
-    def test_immediate_mode_with_exact_timestamp_is_blocked(self):
-        self.assert_scheduled_post_blocked(alter="body.set('fixture_mode','immediate')")
+    def test_immediate_mode_is_blocked(self):
+        self.assert_scheduled_post_blocked("body.set('timer_time','0')")
 
     def test_wrong_frozen_time_is_blocked_despite_matching_picker(self):
-        self.assert_scheduled_post_blocked(alter="body.set('fixture_time','2026-12-10T13:35:00+08:00')")
+        self.assert_scheduled_post_blocked("body.set('timer_time','1796880900')")
+
+    def test_wrong_receipt_time_cannot_confirm_scheduled_submission(self):
+        self.fill_scheduled()
+        self.schedule_response_offset = 60
+        self.publisher.submit()
+        with self.assertRaisesRegex(PlatformFormError, 'no credible accepted video receipt'):
+            self.publisher.read_receipt()
+        self.assertEqual(len(self.publish_posts), 1)
+
+    def test_lost_schedule_response_cannot_be_retried_by_the_editor(self):
+        self.fill_scheduled()
+        self.schedule_response_lost = True
+        self.publisher.submit()
+        from unittest.mock import patch
+        with patch('wt_media_agent.platforms.baidu.publisher.time.monotonic', side_effect=[0, 46]):
+            with self.assertRaisesRegex(PlatformFormError, 'platform receipt is unknown'):
+                self.publisher.read_receipt()
+        with self.assertRaisesRegex(PlatformFormError, 'cannot be repeated'):
+            self.publisher.submit()
+        self.assertEqual(len(self.publish_posts), 1)
 
     def assert_manual_editor_retained(self, publisher, button, counter, expected_text, text_locator):
         permissions = []
@@ -195,7 +211,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         # owning Playwright connection and its submission guards disconnect.
         retained.route('**/*', self.isolated_route)
         with retained.expect_response(lambda response: '/publish?' in response.url or '/add/v3' in response.url):
-            retained.get_by_text(button, exact=True).click(timeout=5000)
+            target = retained.get_by_role('dialog').filter(has_text='定时发文') if self.payload.scheduled_publish_at else retained
+            target.get_by_role('button', name=button, exact=True).click(timeout=5000)
         self.assertEqual(retained.evaluate(counter), 1)
 
     def test_manual_handoff_retains_editor_after_disconnect(self):
@@ -203,6 +220,17 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             return BaiduPublisher(self.endpoint, browser_session_factory=factory,
                 identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
         self.assert_manual_editor_retained(publisher, '发布', 'window.finalClicks',
+                                           '确认描述 #测试话题', '[contenteditable]')
+        self.assertEqual(self.external, [])
+
+    def test_manual_scheduled_handoff_leaves_the_real_confirmation_for_the_operator(self):
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
+
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        self.assert_manual_editor_retained(publisher, '定时发布', 'window.finalClicks',
                                            '确认描述 #测试话题', '[contenteditable]')
         self.assertEqual(self.external, [])
 

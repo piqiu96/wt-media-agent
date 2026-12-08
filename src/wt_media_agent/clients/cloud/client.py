@@ -186,7 +186,7 @@ class CloudAgentClient:
             body['supported_platforms'] = ['baidu', 'bilibili']
             if self.supports_scheduled_publication():
                 body['supports_scheduled_publish'] = True
-                body['scheduled_publish_platforms'] = ['bilibili']
+                body['scheduled_publish_platforms'] = ['baidu', 'bilibili']
         response = self._transport('POST', '/api/v1/cloud-agent/publication-task/claim', body, _bearer(token))
         _raise_on_failure(response)
         if 'data' not in response:

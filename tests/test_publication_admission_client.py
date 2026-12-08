@@ -33,7 +33,8 @@ class PublicationAdmissionClientTests(unittest.TestCase):
                     'compatible_agent_major_versions': ['v1'], 'contract_revision': revision}
                 self.client.claim_publication('token', 'key', capacity=self.capacity)
                 self.assertIs(self.calls[-1][2].get('supports_scheduled_publish', False), supported)
-                self.assertEqual(self.calls[-1][2].get('scheduled_publish_platforms'), ['bilibili'] if supported else None)
+                self.assertEqual(self.calls[-1][2].get('scheduled_publish_platforms'),
+                                 ['baidu', 'bilibili'] if supported else None)
 
     def test_new_public_check_advertises_scheduled_but_recovery_never_does(self):
         for revision, supported in (('2026.12.08.1', False), ('2026.12.08.2', True)):

@@ -4,29 +4,31 @@
 <script>
 window.finalClicks=0;
 window.fixtureEditor=()=>{
- document.querySelector('#mount').innerHTML=`<button style="opacity:0;pointer-events:none">我知道了</button><div contenteditable="true" role="textbox">${window.fixtureMatchingDraft ? "确认描述 #测试话题" : "default filename"}</div><video src="data:video/mp4;base64,${window.selectedVideoSize && !window.fixtureKeepOldVideo ? "bmV3" : "b2xk"}"></video><input placeholder="请选择创作声明" readonly><div class="covers"><div data-testid="cover-preview"><img></div><div data-testid="cover-preview"><img></div></div><button id="final">发布</button><button>存草稿</button>
- <div class="op-btn-outter-content"><span>定时发布</span><button aria-label="打开定时选项">◷</button></div>
+ document.querySelector('#mount').innerHTML=`<button style="opacity:0;pointer-events:none">我知道了</button><div contenteditable="true" role="textbox">${window.fixtureMatchingDraft ? "确认描述 #测试话题" : "default filename"}</div><video src="data:video/mp4;base64,${window.selectedVideoSize && !window.fixtureKeepOldVideo ? "bmV3" : "b2xk"}"></video><input placeholder="请选择创作声明" readonly><div class="covers"><div data-testid="cover-preview"><img></div><div data-testid="cover-preview"><img></div></div><button id="final" data-testid="publish-btn">发布</button><button>存草稿</button>
+ <div class="op-btn-outter-content"><button type="button">定时发布</button></div>
  <div id="baidu-schedule" hidden></div><div id="dialogs"></div>`;
  const schedule=document.querySelector('#baidu-schedule');
- document.querySelector('#final').onclick=()=>{
+ const submit=(scheduled)=>{
   window.finalClicks++;
   const publish=()=>{
    const body=new URLSearchParams({title:document.querySelector('[contenteditable]').innerText});
-   if (!schedule.hidden) {
-    // Synthetic fixture fields only. The real Baidu scheduling wire format is unverified.
+   if (scheduled) {
     const [date,hour,minute]=[...schedule.querySelectorAll('.select-wrap')].map(e=>e.textContent.match(/\d+/g));
     const pad=value=>value.padStart(2,'0');
-    body.set('fixture_mode','scheduled');
-    body.set('fixture_time',`2026-${pad(date[0])}-${pad(date[1])}T${pad(hour[0])}:${pad(minute[0])}:00+08:00`);
+    const instant=Date.parse(`2026-${pad(date[0])}-${pad(date[1])}T${pad(hour[0])}:${pad(minute[0])}:00+08:00`);
+    body.set('timer_time', String(instant / 1000));
     if (window.fixtureAlterSchedulePost) window.fixtureAlterSchedulePost(body);
    }
    return fetch('/pcui/article/publish?type=video',{method:'POST',body}).catch(()=>{});
   };
   if(window.fixtureConfirmTopics){let d=dialog();d.innerHTML='<div>作品描述中存在未匹配的话题/@内容</div><button>不处理</button><button>自动匹配</button>';if(window.fixtureChangeTopicsText)document.querySelector('[contenteditable]').innerText='unexpected edit';d.querySelector('button').onclick=()=>{d.remove();publish()}}else publish();
  };
+ document.querySelector('#final').onclick=()=>submit(false);
  document.querySelector('.op-btn-outter-content button').onclick=()=>{
   schedule.hidden=false;
-  document.querySelector('#final').textContent='定时发布';
+  schedule.setAttribute('role','dialog');
+  schedule.innerHTML='<h2>定时发文</h2><button type="button">取消</button><button type="button" id="schedule-submit">定时发布</button>';
+  schedule.querySelector('#schedule-submit').onclick=()=>submit(true);
   ['12月08日','8点','0分'].forEach((value,index)=>{
    const control=document.createElement('div');control.className='select-wrap';control.textContent=value;
    control.onclick=()=>{

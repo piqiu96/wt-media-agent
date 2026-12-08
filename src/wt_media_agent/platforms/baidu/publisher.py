@@ -56,7 +56,7 @@ def image_upload_file(source: Path) -> Path:
     return target
 
 
-def accepted_receipt(capture, expected_description):
+def accepted_receipt(capture, expected_description, scheduled_publish_at=None):
     """Read only this editor's one video publish response, never save/upload."""
     if not isinstance(capture, dict) or capture.get('count') != 1:
         raise PlatformFormError('no unique publish request')
@@ -67,6 +67,10 @@ def accepted_receipt(capture, expected_description):
         if type(body.get('errno')) not in (int, str) or str(body['errno']) != '0':
             raise ValueError('platform refused')
         ret = body['ret']
+        if scheduled_publish_at is not None:
+            timer = ret.get('timer_time')
+            if type(timer) is not int or timer != int(scheduled_publish_at.timestamp()):
+                raise ValueError('platform did not confirm the scheduled time')
         value = ret.get('article_id') or ret.get('nid')
         if type(value) is int:
             value = str(value)
@@ -439,8 +443,12 @@ class BrowserPublisher:
         self._ready = True
         self._assert_form()
 
+    def _schedule_dialog(self):
+        return self.page.locator('[role=dialog]:visible').filter(
+            has=self.page.get_by_text('定时发文', exact=True))
+
     def _schedule_controls(self):
-        return self.page.locator('div.select-wrap:visible')
+        return self._schedule_dialog().locator('div.select-wrap:visible')
 
     def _schedule_options(self):
         scheduled = self._scheduled_publish_at
@@ -464,12 +472,12 @@ class BrowserPublisher:
                 self.page.locator('.rc-virtual-list:visible .cheetah-select-item-option').get_by_text(
                     value, exact=True).click(timeout=5000)
 
-    def _assert_schedule(self):
+    def _assert_schedule(self, *, allow_closed=False):
         controls = self._schedule_controls()
-        if self._scheduled_publish_at is None:
-            if controls.count() == 0:
-                return
-        elif controls.count() == 3 and all(
+        count = controls.count()
+        if count == 0 and (self._scheduled_publish_at is None or allow_closed):
+            return
+        if self._scheduled_publish_at is not None and count == 3 and all(
                 expected.fullmatch(controls.nth(index).inner_text(timeout=5000).strip())
                 for index, expected in enumerate(self._schedule_options())):
             return
@@ -544,11 +552,15 @@ class BrowserPublisher:
             raise PlatformFormError('form was not fully verified')
         if not self._upload_ready():
             raise PlatformFormError('platform video upload is not complete')
-        self._assert_schedule()
+        self._assert_schedule(allow_closed=expected_dialog is not None)
         page = self.page
         dialogs = page.locator('[role=dialog]:visible')
-        dialog_changed = (dialogs.count() != 0 if expected_dialog is None
-                          else dialogs.count() != 1 or expected_dialog.count() != 1)
+        expected = self._schedule_dialog() if self._scheduled_publish_at else None
+        expected_count = expected.count() if expected is not None else 0
+        if expected_dialog is not None:
+            dialog_changed = expected_dialog.count() != 1 or dialogs.count() != expected_count + 1
+        else:
+            dialog_changed = expected_count > 1 or dialogs.count() != expected_count
         text_changed = page.locator('[contenteditable=true]').inner_text() != self._description
         declaration_changed = page.get_by_placeholder('请选择创作声明', exact=True).input_value() != self._declaration
         images = page.locator('[data-testid=cover-preview] img')
@@ -566,42 +578,22 @@ class BrowserPublisher:
         return (request.method == 'POST' and url.scheme == 'https' and url.netloc == 'baijiahao.baidu.com'
                 and url.path == '/pcui/article/publish' and parse_qs(url.query).get('type') == ['video'])
 
-    @staticmethod
-    def _expected_scheduled_post(scheduled_publish_at):
-        # 只有可信的预约 POST 样本能确认模式字段和值，以及时间字段、精度、时区和编码。
-        return None
-
-    def require_scheduled_post_protocol(self, scheduled_publish_at):
-        if scheduled_publish_at is not None and not self._expected_scheduled_post(scheduled_publish_at):
-            raise PlatformFormError('百家号定时发布请求协议尚未核实，本次未提交，可在协议确认后重试')
-
     def _matches_scheduled_post(self, request):
-        expected = self._expected_scheduled_post(self._scheduled_publish_at)
-        if not expected or not self._is_publish(request):
+        if self._scheduled_publish_at is None or not self._is_publish(request):
             return False
         raw = request.post_data
         if not raw:
             return False
         media_type = request.headers.get('content-type', '').partition(';')[0].strip().lower()
-
-        def unique_fields(pairs):
-            result = dict(pairs)
-            if len(result) != len(pairs):
-                raise ValueError('duplicate publish field')
-            return result
-
+        if media_type != 'application/x-www-form-urlencoded':
+            return False
         try:
-            if media_type == 'application/json':
-                data = json.loads(raw, object_pairs_hook=unique_fields)
-            elif media_type == 'application/x-www-form-urlencoded':
-                data = unique_fields(parse_qsl(raw, keep_blank_values=True, strict_parsing=True, errors='strict'))
-            else:
-                return False
+            pairs = parse_qsl(raw, keep_blank_values=True, strict_parsing=True, errors='strict')
         except ValueError:
             return False
-        return (isinstance(data, dict) and data.get('title') == self._description
-                and all(key in data and type(data[key]) is type(value) and data[key] == value
-                        for key, value in expected.items()))
+        titles = [value for key, value in pairs if key == 'title']
+        times = [value for key, value in pairs if key == 'timer_time']
+        return titles == [self._description] and times == [str(int(self._scheduled_publish_at.timestamp()))]
 
     def _assert_scheduled_post_not_rejected(self):
         if self._scheduled_post_rejected:
@@ -655,13 +647,13 @@ class BrowserPublisher:
         page.on('response', responded)
 
     def _submit_button(self):
-        name = '定时发布' if self._scheduled_publish_at else '发布'
-        return self.page.get_by_role('button', name=name, exact=True)
+        if self._scheduled_publish_at:
+            return self._schedule_dialog().get_by_role('button', name='定时发布', exact=True)
+        return self.page.get_by_role('button', name='发布', exact=True)
 
     def submit(self):
         if self._submitted:
             raise PlatformFormError('final submission cannot be repeated')
-        self.require_scheduled_post_protocol(self._scheduled_publish_at)
         self._assert_form()
         self._submitted = True
         self._submit_button().click(timeout=5000)
@@ -683,7 +675,7 @@ class BrowserPublisher:
         while time.monotonic() < deadline:
             self._assert_scheduled_post_not_rejected()
             if self._capture.get('text') is not None:
-                return accepted_receipt(self._capture, self._description)
+                return accepted_receipt(self._capture, self._description, self._scheduled_publish_at)
             if self.page.is_closed():
                 break
             self.page.wait_for_timeout(100)
@@ -732,8 +724,6 @@ class BaiduPublisher:
         self._started = True
         control.check_stopped()
         implementation = self.browser_factory()
-        if control.auto_submit and payload.scheduled_publish_at is not None:
-            implementation.require_scheduled_post_protocol(payload.scheduled_publish_at)
         observed = self._read_identity()
         initially_ready = observed.get('login_status') == 'normal'
         if initially_ready:

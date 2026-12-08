@@ -60,9 +60,6 @@ class Preparation:
 class Platform:
     def __init__(self,journal,ident): self.journal=journal;self.ident=ident;self.fills=0;self.clicks=0;self.fail_click=False
     def protect_scene(self,page): pass
-    def require_scheduled_post_protocol(self, scheduled):
-        # 这里验证回执结算，预约请求字段由平台隔离浏览器测试覆盖。
-        assert scheduled is not None
     def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
         self.fills+=1
         self.replace_matching_draft=replace_matching_draft
