@@ -12,6 +12,7 @@ from threading import Event, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from wt_media_agent.clients.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
+from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
 from wt_media_agent.storage.migration import apply_migrations
 from wt_media_agent.storage.database import Database
 from wt_media_agent.storage.publication import ExecutionIdentity, PublicationJournal, JournalConflict
@@ -149,11 +150,17 @@ class PublicationJobTests(unittest.TestCase):
 
         self.job.recover('token', self.i.user_id)
         self.assertFalse(any(packet.get('scene_closed') for op, packet in self.cloud.reports if op == 'complete'))
+        with self.assertRaises(ProfileOperationBusy):
+            with self.j.profile_operations.acquire(self.i.bit_profile_id):
+                pass
+
         self.bit.publication_scene_is_closed.return_value = True
         self.job.recover('token', self.i.user_id)
         original = next(packet for op, packet in self.cloud.reports if op == 'complete')
         self.assertEqual(self.cloud.reports[-1], ('complete', dict(original, scene_closed=True)))
-        self.assertTrue(self.j.profile_in_use(self.i.bit_profile_id))
+        with self.j.profile_operations.acquire(self.i.bit_profile_id):
+            self.assertEqual(self.j.get(self.i)['phase'], 'result_saved')
+            self.assertEqual(self.j.get(self.i)['result_hash'], original['result_hash'])
         self.cloud.resolved = True
         self.job.recover('token', self.i.user_id)
         self.assertFalse(self.j.profile_in_use(self.i.bit_profile_id))

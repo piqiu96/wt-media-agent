@@ -158,13 +158,18 @@ def _lock_profile_admission(session):
 
 
 def _publication_profile_occupied(session, profile_id, exclude=None):
-    query = select(Checkpoint.id).where(Checkpoint.bit_profile_id == profile_id,
+    query = select(Checkpoint.checkpoint_status, Checkpoint.checkpoint_json).where(Checkpoint.bit_profile_id == profile_id,
         Checkpoint.task_type == TASK_TYPE_PUBLICATION,
         Checkpoint.checkpoint_status != PublicationCheckpointStatus.SETTLED)
     if exclude is not None:
         query = query.where(~((Checkpoint.cloud_env == exclude.cloud_env) & (Checkpoint.user_id == exclude.user_id) &
             (Checkpoint.task_id == exclude.task_id) & (Checkpoint.attempt_id == exclude.attempt_id)))
-    return session.scalar(query.limit(1)) is not None
+    for status, encoded in session.execute(query):
+        # A closed manual scene still needs a result, but no longer owns a
+        # physical window. Cloud continues to fence the unresolved task.
+        if status != PublicationCheckpointStatus.RESULT or json.loads(encoded).get('manual_scene_closed') is not True:
+            return True
+    return False
 
 
 def _check_profile_occupied(session, profile_id, exclude=None, *, closing=False):
