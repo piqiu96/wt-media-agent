@@ -27,6 +27,7 @@ from wt_media_agent.local_api.reporting import (
     _duration_ms,
     _safe_groups,
 )
+from wt_media_agent.local_api.interaction_run import interaction_run_response
 from wt_media_agent.local_api.publication_run import publication_manual_response, publication_run_response
 from wt_media_agent.local_api.publication_draft import publication_draft_response, refusal
 from wt_media_agent.storage.publication_draft import PublicationDraftStore, MAX_DRAFT_BYTES
@@ -97,6 +98,7 @@ class LocalApiServer:
         publication_draft: Optional[PublicationDraftStore] = None,
         publication_job=None,
         publication_loop=None,
+        interaction_loop=None,
         session_cache=None,
         publication_logs=None,
         agent_token: Optional[AgentToken] = None,
@@ -121,6 +123,7 @@ class LocalApiServer:
         self.publication_draft = publication_draft
         self.publication_job = publication_job
         self.publication_loop = publication_loop
+        self.interaction_loop = interaction_loop
         self.session_cache = session_cache
         self.publication_logs = publication_logs
         # Desktop 通过本机路由写入 Token，任务循环读取同一个对象。没装配时
@@ -792,6 +795,16 @@ def _path_id(path: str, prefix: str, suffix: str) -> Optional[str]:
     return middle or None
 
 
+def _path_pair(path: str, prefix: str, separator: str, suffix: str) -> tuple[str, str] | None:
+    middle = _path_id(path, prefix, suffix)
+    if middle is None:
+        return None
+    parent, found, child = middle.partition(separator)
+    if not found or not parent or not child or '/' in parent or '/' in child:
+        return None
+    return parent, child
+
+
 def _cloud_failure(exc: Exception) -> tuple[int, dict[str, object]]:
     """把 Cloud 的拒绝转成本机应答，码、可否重试和下一步都以 Cloud 为准。"""
     if isinstance(exc, CloudUnavailableError):
@@ -938,6 +951,13 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
                 route.path[len(prefix):], self.headers.get('X-Publication-User-ID', ''), body)
             self._write_json(status, payload)
 
+        def _read_scene_body(self):
+            length = int(self.headers.get('content-length', '0'))
+            if not 0 < length <= 1024:
+                self.close_connection = True
+                raise ValueError('invalid body length')
+            return json.loads(self.rfile.read(length))
+
         def _handle_publication_run(self) -> None:
             if not api.auth_token:
                 self._write_json(401,{"error":"unauthorized"})
@@ -948,11 +968,7 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
                 self._write_json(404,{"error":"not_found"})
                 return
             try:
-                length=int(self.headers.get('content-length','0'))
-                if not 0 < length <= 1024:
-                    self.close_connection=True
-                    raise ValueError('invalid body length')
-                body=json.loads(self.rfile.read(length))
+                body = self._read_scene_body()
             except (ValueError,UnicodeDecodeError,RecursionError):
                 self._write_json(*refusal(400,'publication_input_invalid','发布现场输入无效'))
                 return
@@ -963,6 +979,24 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
             else:
                 self._write_json(*publication_run_response(api.publication_job, token, user, parts[4], parts[5], body))
 
+        def _handle_interaction_run(self, ids, operation) -> None:
+            if not api.auth_token:
+                self._write_json(401, {"error": "unauthorized"})
+                return
+            if urlparse.urlsplit(self.path).query:
+                self._write_json(404, {"error": "not_found"})
+                return
+            try:
+                body = self._read_scene_body()
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                self._write_json(*refusal(400, 'interaction_input_invalid', '互动现场输入无效'))
+                return
+            token = api.agent_token.get() if api.agent_token else None
+            user = self.headers.get('X-Interaction-User-ID', '')
+            self._write_json(*interaction_run_response(
+                api.interaction_loop, token, user, *ids, operation, body,
+            ))
+
         def do_POST(self) -> None:
             if not self._check_auth():
                 self._write_json(401, {"error": "unauthorized"})
@@ -972,6 +1006,10 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
                     or _path_id(route, '/api/v1/publication-run/', '/resume') is not None
                     or _path_id(route, '/api/v1/publication-run/', '/manual') is not None):
                 self._handle_publication_run()
+            elif (ids := _path_pair(route, '/api/v1/interaction-run/', '/items/', '/scene')) is not None:
+                self._handle_interaction_run(ids, 'scene')
+            elif (ids := _path_pair(route, '/api/v1/interaction-run/', '/items/', '/resume')) is not None:
+                self._handle_interaction_run(ids, 'resume')
             elif self.path == "/api/v1/bit-account/bind":
                 status, payload = api.bit_account_bind_response(self._read_body())
                 self._write_json(status, payload)
@@ -1173,6 +1211,7 @@ def serve(
     publication_draft: Optional[PublicationDraftStore] = None,
     publication_job=None,
     publication_loop=None,
+    interaction_loop=None,
     session_cache=None,
     publication_logs=None,
     agent_token: Optional[AgentToken] = None,
@@ -1190,6 +1229,7 @@ def serve(
         publication_draft=publication_draft,
         publication_job=publication_job,
         publication_loop=publication_loop,
+        interaction_loop=interaction_loop,
         session_cache=session_cache,
         publication_logs=publication_logs,
         agent_token=agent_token,

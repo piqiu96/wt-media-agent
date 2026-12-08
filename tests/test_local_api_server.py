@@ -401,10 +401,9 @@ def _served_operations() -> set[tuple[str, str]]:
     stream that never returns, and a check that cannot include it would report a
     contract route as missing for the wrong reason.
 
-    Two shapes count as a branch: an exact `self.path == "/literal"` comparison,
-    and a `_path_id(route, "/prefix/", "/suffix")` lookup, which is how routes
-    with an id in the middle are matched. The latter is recorded with a
-    `{param}` placeholder so it can be compared against the contract template.
+    Exact path comparisons and `_path_id` / `_path_pair` lookups count as routes.
+    The matchers' literal segments form the contract template with `{param}`
+    placeholders for their IDs.
     """
     tree = ast.parse(
         (
@@ -423,16 +422,11 @@ def _served_operations() -> set[tuple[str, str]]:
                 if (
                     isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Name)
-                    and node.func.id == "_path_id"
-                    and len(node.args) == 3
-                    and isinstance(node.args[1], ast.Constant)
-                    and isinstance(node.args[2], ast.Constant)
-                    and isinstance(node.args[1].value, str)
-                    and isinstance(node.args[2].value, str)
+                    and node.func.id in {"_path_id", "_path_pair"}
+                    and len(node.args) == (3 if node.func.id == "_path_id" else 4)
+                    and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args[1:])
                 ):
-                    served.add(
-                        (http_method, f"{node.args[1].value}{{param}}{node.args[2].value}")
-                    )
+                    served.add((http_method, "{param}".join(arg.value for arg in node.args[1:])))
                 if not isinstance(node, ast.Compare) or len(node.ops) != 1:
                     continue
                 if not isinstance(node.ops[0], ast.Eq) or len(node.comparators) != 1:

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: WT Media Local Agent Loopback API
-  version: 2026.12.08.2
+  version: 2026.12.08.3
   description: >-
     Desktop 本机回环控制 API。配置 runtime token 时所有路由均要求 `Authorization: Bearer <runtime token>`；涉及当前登录用户的路由还需先通过 `POST /api/v1/agent-token` 注入内存态 Agent Token。错误码见 `contracts/local-error-codes/`。
 servers:
@@ -720,9 +720,103 @@ paths:
         '403': {description: Current native user required.}
         '409': {description: 'Task or revision changed, or execution capacity unavailable.'}
         '503': {description: Local execution or Cloud unavailable.}
+  /api/v1/interaction-run/{task_id}/items/{item_id}/scene:
+    post:
+      operationId: showInteractionScene
+      summary: 由原 worker 唤起本人尚存活的有头互动窗口，并返回本次暂停的现场 ID。
+      security:
+        - RuntimeBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/InteractionTaskID'}
+        - {$ref: '#/components/parameters/InteractionItemID'}
+        - {$ref: '#/components/parameters/InteractionUserID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        '200':
+          description: 原窗口唤起请求已入队，互动任务仍等待人工。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InteractionSceneEnvelope'}
+              example: {data: {task_id: '1', item_id: '2', scene_id: '0123456789abcdef0123456789abcdef', status: awaiting_human}}
+        '400': {description: Invalid IDs or input.}
+        '401': {description: Runtime bearer required.}
+        '403': {description: Current owner identity required.}
+        '409': {description: "Original scene is unavailable, changed, or resuming."}
+        '503': {description: Local interaction execution unavailable.}
+  /api/v1/interaction-run/{task_id}/items/{item_id}/resume:
+    post:
+      operationId: resumeInteractionScene
+      summary: 请求原 worker 以同一租约继续未完成步骤，执行前由 Cloud 重新授权。
+      description: 必须提交唤起窗口时返回的 scene_id。响应确认本机收到请求，Cloud 任务状态随后更新。原现场最长等待 10 分钟。
+      security:
+        - RuntimeBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/InteractionTaskID'}
+        - {$ref: '#/components/parameters/InteractionItemID'}
+        - {$ref: '#/components/parameters/InteractionUserID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [scene_id]
+              properties:
+                scene_id: {$ref: '#/components/schemas/InteractionSceneID'}
+      responses:
+        '200':
+          description: 继续请求已交给原 worker，待 Cloud 授权。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InteractionSceneEnvelope'}
+              example: {data: {task_id: '1', item_id: '2', scene_id: '0123456789abcdef0123456789abcdef', status: resume_requested}}
+        '400': {description: Invalid IDs or input.}
+        '401': {description: Runtime bearer required.}
+        '403': {description: Current owner identity required.}
+        '409': {description: Original scene is unavailable or changed.}
+        '503': {description: Local interaction execution unavailable.}
+
 
 components:
+  securitySchemes:
+    RuntimeBearer: {type: http, scheme: bearer}
+  parameters:
+    InteractionTaskID:
+      in: path
+      name: task_id
+      required: true
+      schema: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+    InteractionItemID:
+      in: path
+      name: item_id
+      required: true
+      schema: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+    InteractionUserID:
+      in: header
+      name: X-Interaction-User-ID
+      required: true
+      schema: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
   schemas:
+    InteractionSceneID:
+      type: string
+      pattern: '^[0-9a-f]{32}$'
+    InteractionSceneEnvelope:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [task_id, item_id, scene_id, status]
+          properties:
+            task_id: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+            item_id: {type: string, pattern: '^[1-9][0-9]{0,19}$'}
+            scene_id: {$ref: '#/components/schemas/InteractionSceneID'}
+            status: {type: string, enum: [awaiting_human, resume_requested]}
     PublicationDraftEnvelope:
       type: object
       required: [data]

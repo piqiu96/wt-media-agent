@@ -1,0 +1,6 @@
+schema_version: 1
+revision: "2026.12.08.3"
+errors:
+  interaction_input_invalid: {http_status: 400}
+  interaction_identity_required: {http_status: 403}
+  interaction_scene_unavailable: {http_status: [409, 503]}

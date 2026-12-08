@@ -4,6 +4,7 @@ import uuid
 from sqlalchemy import select, update
 from wt_media_agent.storage.database import retry_write
 from wt_media_agent.storage.models import AgentMetadata
+from wt_media_agent.storage.profile_admission import interaction_profile_occupied
 from wt_media_agent.storage.publication import (PublicationClaimStore, _lock_profile_admission,
     _publication_profile_occupied, _check_profile_occupied)
 from wt_media_agent.utils.time import utc_now_iso
@@ -51,7 +52,8 @@ class PublicationCheckStore:
                 _lock_profile_admission(session)
                 profile_id = changes.get('claim', {}).get('attempt', {}).get('input_snapshot', {}).get('bit_profile_id')
                 if profile_id and (_publication_profile_occupied(session, profile_id) or
-                                   _check_profile_occupied(session, profile_id, (key, request_key))):
+                                   _check_profile_occupied(session, profile_id, (key, request_key)) or
+                                   interaction_profile_occupied(session, profile_id)):
                     return False
             row = session.get(AgentMetadata, key)
             if row is None:

@@ -13,13 +13,15 @@ from urllib import error as urlerror
 from urllib import request
 
 from wt_media_agent.runtime.constants import PUBLICATION_REPORT_OPERATIONS
-from wt_media_agent.clients.cloud.contract import supports_independent_profile_read, supports_scheduled_publication, supports_window_free_checks
+from wt_media_agent.clients.cloud.contract import supports_independent_profile_read, supports_interaction, supports_scheduled_publication, supports_window_free_checks
 from wt_media_agent.clients.cloud.errors import (
     AgentAuthError,
     CloudError,
     CloudUnavailableError,
     failure_from,
 )
+from wt_media_agent.clients.bilibili.metrics import decimal_id
+from wt_media_agent.clients.cloud.interaction import COMMENT_SYNC_PATH, INTERACTION_PATH, parse_claim
 from wt_media_agent.clients.cloud.transfer import (
     TransferIntegrityRejectedError,
     TransferLease,
@@ -60,7 +62,6 @@ class CloudAgentClient:
 
     def claim_work_metrics(self, token, *, supported_platforms=('bilibili',)):
         from wt_media_agent.clients.baidu.publication import is_submission_id
-        from wt_media_agent.clients.bilibili.metrics import decimal_id
 
         platforms = list(supported_platforms)
         response = self._transport('POST', '/api/v1/cloud-agent/work-metrics/claim',
@@ -91,10 +92,72 @@ class CloudAgentClient:
         return data
 
     def report_work_metrics(self, token, work_id, body):
-        from wt_media_agent.clients.bilibili.metrics import decimal_id
         if not decimal_id(work_id):
             raise ValueError('invalid work identity')
         return _expect_data(self._transport('POST', f'/api/v1/cloud-agent/work-metrics/{work_id}/report', body, _bearer(token)))
+
+    def _claim_interaction_work(self, token, path, supported_platforms, request_key):
+        body = {} if supported_platforms is None else {'supported_platforms': list(supported_platforms)}
+        if request_key is not None:
+            body['request_key'] = request_key
+        response = self._transport('POST', f'{path}/claim', body, _bearer(token))
+        _raise_on_failure(response)
+        if type(response.get('errcode')) is not int or 'data' not in response:
+            raise CloudUnavailableError('interaction claim missing Cloud envelope')
+        return parse_claim(response['data'], interaction=path == INTERACTION_PATH)
+
+    def claim_interaction(self, token, *, supported_platforms=None, request_key=None):
+        return self._claim_interaction_work(token, INTERACTION_PATH, supported_platforms, request_key)
+
+    def claim_comment_sync(self, token, *, supported_platforms=None, request_key=None):
+        return self._claim_interaction_work(token, COMMENT_SYNC_PATH, supported_platforms, request_key)
+
+    def supports_interaction(self):
+        response = self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {})
+        return supports_interaction(_expect_data(response))
+
+    def settle_unreceived_interaction(self, token, request_key, *, interaction):
+        path = INTERACTION_PATH if interaction else COMMENT_SYNC_PATH
+        data = _expect_data(self._transport('POST', f'{path}/claim',
+            {'request_key': request_key, 'settle_unreceived': True}, _bearer(token)))
+        if data.get('settled') is not True:
+            raise CloudUnavailableError('interaction claim settlement not confirmed')
+
+    def authorize_interaction_scene(self, token, claim, *, interaction):
+        if interaction:
+            task_id, item_id = claim['task_id'], claim['item_id']
+            if not decimal_id(task_id) or not decimal_id(item_id):
+                raise ValueError('invalid interaction item identity')
+            path = f'{INTERACTION_PATH}/{task_id}/items/{item_id}/open'
+        else:
+            work_id = claim['work_id']
+            if not decimal_id(work_id):
+                raise ValueError('invalid comment sync work identity')
+            path = f'{COMMENT_SYNC_PATH}/{work_id}/open'
+        data = _expect_data(self._transport('POST', path, {'lease_token': claim['lease_token']}, _bearer(token)))
+        return data.get('can_open') is True
+
+    def _report_interaction_work(self, token, path, body):
+        response = self._transport('POST', path, body, _bearer(token))
+        data = _expect_data(response)
+        if type(response.get('errcode')) is not int or data.get('accepted') is not True:
+            raise CloudUnavailableError('interaction report acknowledgement missing')
+        return data
+
+    def report_interaction(self, token, task_id, item_id, body):
+        if not decimal_id(task_id) or not decimal_id(item_id):
+            raise ValueError('invalid interaction item identity')
+        data = self._report_interaction_work(token, f'{INTERACTION_PATH}/{task_id}/items/{item_id}/report', body)
+        if 'can_execute' in data and type(data['can_execute']) is not bool:
+            raise CloudUnavailableError('interaction execution decision malformed')
+        if data.get('next') is not None:
+            return dict(data, next=parse_claim(data['next'], interaction=True))
+        return data
+
+    def report_comment_sync(self, token, work_id, body):
+        if not decimal_id(work_id):
+            raise ValueError('invalid comment sync work identity')
+        return self._report_interaction_work(token, f'{COMMENT_SYNC_PATH}/{work_id}/report', body)
 
     # ---- 准入与绑定 ----
 

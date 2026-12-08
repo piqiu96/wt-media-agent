@@ -14,6 +14,7 @@ REQUIRED_CONTRACT_REVISION = "2026.11.26.2"
 INDEPENDENT_PROFILE_READ_REVISION = "2026.11.28.1"
 WINDOW_FREE_CHECK_REVISION = "2026.11.30.2"
 SCHEDULED_PUBLICATION_REVISION = "2026.12.08.2"
+INTERACTION_REVISION = "2026.12.08.3"
 
 
 def is_cloud_agent_compatible(metadata: Mapping[str, object]) -> bool:
@@ -65,6 +66,12 @@ def supports_scheduled_publication(metadata: Mapping[str, object]) -> bool:
         and isinstance(revision, str)
         and _compare_revision(revision, SCHEDULED_PUBLICATION_REVISION) >= 0
     )
+
+
+def supports_interaction(metadata: Mapping[str, object]) -> bool:
+    revision = metadata.get("contract_revision")
+    return (is_cloud_agent_compatible(metadata) and isinstance(revision, str)
+            and _compare_revision(revision, INTERACTION_REVISION) >= 0)
 
 
 def _string_list(value: object) -> list[str]:

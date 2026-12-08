@@ -56,6 +56,10 @@ from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChe
 from wt_media_agent.runner.publication_loop import PublicationLoop
 from wt_media_agent.platforms.baidu.metrics import BaiduMetricsCollector
 from wt_media_agent.runner.work_metrics import WorkMetricsLoop
+from wt_media_agent.runner.interaction import InteractionLoop
+from wt_media_agent.storage.interaction import InteractionStore
+from wt_media_agent.platforms.baidu.interaction import BaiduInteractionAdapter
+from wt_media_agent.platforms.bilibili.interaction import BilibiliInteractionAdapter
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
 from wt_media_agent.platforms.bilibili.publisher import BilibiliPublisher
 from wt_media_agent.platforms.bilibili.publication_check import BilibiliPublicationChecker
@@ -82,12 +86,14 @@ class Components:
     session_cache: AccountSessionStore
     publication_logs: PublicationLogs
     work_metrics: WorkMetricsLoop
+    interactions: InteractionLoop
     threads: list[threading.Thread] = field(default_factory=list, compare=False, repr=False)
 
     def close(self):
         self.transfers.stop()
         self.publications.stop()
         self.work_metrics.stop()
+        self.interactions.stop()
         for thread in self.threads:
             thread.join()
         self.database.close()
@@ -119,7 +125,11 @@ def start_publication_loop(components: Components) -> list[threading.Thread]:
                                name='agent-work-metrics', daemon=True)
     components.threads.append(metrics)
     metrics.start()
-    return [loop, metrics]
+    interactions = threading.Thread(target=components.interactions.start,
+                                    name='agent-interactions', daemon=True)
+    components.threads.append(interactions)
+    interactions.start()
+    return [loop, metrics, interactions]
 
 
 def build_components(config: AgentConfig | None = None) -> Components:
@@ -259,15 +269,24 @@ def build_components(config: AgentConfig | None = None) -> Components:
         cloud_env=config.cloud_env, capacity=publication_capacity,
         session_cache=session_cache, task_logs=publication_logs,
     )
+    interaction_store = InteractionStore(database, cloud_env=config.cloud_env, agent_id=config.agent_id)
+    interaction_adapters = {'baidu': BaiduInteractionAdapter, 'bilibili': BilibiliInteractionAdapter}
+    interactions = InteractionLoop(
+        cloud, agent_token, bitbrowser, publication_journal.profile_operations, interaction_store,
+        lambda platform: interaction_adapters[platform](),
+    )
+
     # The checker already captured publication-only occupancy. Other Profile
     # callers must also respect the checker's retained reservation.
     publication_journal.profile_operations.occupied = (
         lambda profile_id: publication_journal.profile_in_use(profile_id)
         or check_job.records.profile_occupied(profile_id)
+        or interaction_store.profile_occupied(profile_id)
     )
     publication_journal.profile_operations.close_occupied = (
         lambda profile_id: publication_journal.profile_in_use(profile_id)
         or check_job.records.profile_occupied(profile_id, closing=True)
+        or interaction_store.profile_occupied(profile_id)
     )
     publications = PublicationLoop(
         agent_token, publication_preparation, publication_job, check_job,
@@ -301,5 +320,6 @@ def build_components(config: AgentConfig | None = None) -> Components:
         work_metrics=WorkMetricsLoop(
             cloud, agent_token, baidu_collect=BaiduMetricsCollector(bitbrowser, publication_journal.profile_operations),
         ),
+        interactions=interactions,
         publication_preparation=publication_preparation,
     )

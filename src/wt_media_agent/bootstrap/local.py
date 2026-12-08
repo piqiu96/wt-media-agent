@@ -30,6 +30,7 @@ def run() -> int:
             publication_draft=components.publication_draft,
             publication_job=components.publications.job,
             publication_loop=components.publications,
+            interaction_loop=components.interactions,
             session_cache=components.session_cache,
             publication_logs=components.publication_logs,
             agent_token=components.agent_token,

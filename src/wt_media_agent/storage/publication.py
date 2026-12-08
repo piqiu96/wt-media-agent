@@ -12,6 +12,7 @@ import json
 from sqlalchemy import select, update, delete
 from wt_media_agent.runtime.constants import CLOUD_ENVS, TASK_TYPE_PUBLICATION, PublicationCheckpointStatus, PublicationPhase, PublicationStatus, PUBLICATION_RESULT_STATUSES, PUBLICATION_SETTLED_STATUSES
 from wt_media_agent.storage.database import Database, retry_write
+from wt_media_agent.storage.profile_admission import interaction_profile_occupied
 from wt_media_agent.storage.models import TaskCheckpointModel as Checkpoint, TaskResultModel as Result, AgentMetadata
 from dataclasses import asdict, dataclass
 from urllib.parse import urlsplit, parse_qs
@@ -218,7 +219,8 @@ class PublicationJournal:
     def profile_available(self, identity):
         with self.database.session() as session:
             return not (_publication_profile_occupied(session, identity.bit_profile_id, identity)
-                        or _check_profile_occupied(session, identity.bit_profile_id))
+                        or _check_profile_occupied(session, identity.bit_profile_id)
+                        or interaction_profile_occupied(session, identity.bit_profile_id))
 
     def retained_window_count(self, *, excluded_identities=()) -> int:
         """Count physical scenes in every local owner/environment scope.
@@ -261,7 +263,8 @@ class PublicationJournal:
         with self.database.session.begin() as session:
             _lock_profile_admission(session)
             if (_publication_profile_occupied(session, identity.bit_profile_id, identity)
-                    or _check_profile_occupied(session, identity.bit_profile_id)):
+                    or _check_profile_occupied(session, identity.bit_profile_id)
+                    or interaction_profile_occupied(session, identity.bit_profile_id)):
                 raise JournalConflict('Profile has an unresolved local holder')
             inserted=self.database.insert_if_absent(session, Checkpoint, dict(cloud_env=identity.cloud_env,user_id=identity.user_id,
                 task_id=identity.task_id,task_type=TASK_TYPE_PUBLICATION,agent_id=self.agent_id,attempt_id=identity.attempt_id,
