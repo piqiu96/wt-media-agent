@@ -5,6 +5,7 @@ import logging
 import re
 import shutil
 import time
+from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from wt_media_agent.clients.bilibili.cover import cover_upload_kind, cover_upload_url, is_cover_url
@@ -15,7 +16,7 @@ from wt_media_agent.clients.bilibili.publication import (
 )
 from wt_media_agent.platforms.bilibili.identity import read_bilibili_identity
 from wt_media_agent.platforms.publish import (
-    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationInputError, PublicationTagRejected,
+    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationInputError, PublicationTagRejected, publication_field,
 )
 from wt_media_agent.runtime.constants import PublishMethod
 from wt_media_agent.services.browser.session import BrowserSession
@@ -443,8 +444,8 @@ class BrowserPublisher:
                 and tag_input.input_value() == '' and self._tag_loading(tag_input) is not True)
 
     def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None,
-                  on_tag_skipped=None, on_activity=None):
-        if self.page is not None or payload.space_cover is None:
+                  on_tag_skipped=None, on_activity=None, manual=False):
+        if self.page is not None or (not manual and payload.space_cover is None):
             raise PlatformFormError('one editor and both confirmed covers are required')
         self.page, self._payload, self._stopped, self._human = page, payload, stopped, wait_for_human
         self.protect_scene(page)
@@ -474,25 +475,67 @@ class BrowserPublisher:
             on_activity('upload_video')
         file_input.set_input_files(str(payload.video.resolve()))
         self._wait(self._upload_ready)
-        self._wait(lambda: self._pre is not None and self._types is not None)
+        if not manual:
+            self._wait(lambda: self._pre is not None and self._types is not None)
         if on_activity is not None:
             on_activity('fill_form')
         options = payload.content['bilibili']
-        matching_partition(self._types, options['partition_id'], options['partition_name'])
-        statements = (self._pre.get('neutral_mark') or {}).get('mark_list') or []
-        if options['statement'] == '内容无需标注':
-            self._statement_id = -1
-        elif options['statement'] == '内容为转载':
-            self._statement_id = -2
-        else:
-            matches = [r for r in statements if r.get('content') == options['statement'] and type(r.get('id')) is int]
-            if len(matches) != 1:
-                raise PlatformFormError('当前账号已无法选择原创作声明，请重新配置后核对')
-            self._statement_id = matches[0]['id']
-        page.get_by_placeholder('请输入稿件标题', exact=True).fill(payload.content['title'])
-        page.locator('.desc-container .ql-editor').fill(payload.content.get('description', ''))
-        page.locator('.video-human-type .select-controller').click(timeout=5000)
-        page.locator('.human-type-list').get_by_text(options['partition_name'], exact=True).click(timeout=5000)
+        incomplete = [] if manual else None
+        field = partial(publication_field, check=self._check, incomplete=incomplete, errors=(PlatformFormError,))
+        with field('稿件标题'):
+            page.get_by_placeholder('请输入稿件标题', exact=True).fill(payload.content['title'])
+        with field('稿件简介'):
+            page.locator('.desc-container .ql-editor').fill(payload.content.get('description', ''))
+        with field('分区', errors=(PlatformFormError, BilibiliPublicationError)):
+            self._wait(lambda: self._types is not None, timeout=5)
+            matching_partition(self._types, options['partition_id'], options['partition_name'])
+            page.locator('.video-human-type .select-controller').click(timeout=5000)
+            page.locator('.human-type-list').get_by_text(options['partition_name'], exact=True).click(timeout=5000)
+        with field('标签', errors=(PlatformFormError, PublicationTagRejected)):
+            self._fill_tags(options['tags'], on_tag_skipped)
+            if manual and self._rejected_tags:
+                incomplete.append('标签')
+        with field('创作声明与转载权限'):
+            self._wait(lambda: self._pre is not None, timeout=5)
+            self._fill_statement(options)
+        if options['statement'] == '内容为转载':
+            with field('转载来源'):
+                page.get_by_placeholder('转载视频请注明来源、时间、地点', exact=False).fill(options['source'])
+        with field('可见范围'):
+            more = page.get_by_text('更多设置', exact=False).filter(visible=True)
+            visibility = page.locator('.vu-only-self')
+            if not visibility.is_visible():
+                more.click(timeout=5000)
+            visibility.get_by_text('公开可见' if options['visibility'] == 'public' else '仅自己可见', exact=True).click(timeout=5000)
+        with field('二创授权'):
+            # Do not grant the separate video recreation agreement by default.
+            recreate = page.get_by_text('允许二创', exact=True)
+            if recreate.is_visible():
+                if self._recreate_enabled():
+                    page.locator('.video-recreate .bcc-checkbox').filter(has_text='允许二创').click(timeout=5000)
+                if self._recreate_enabled():
+                    raise PlatformFormError('无法关闭二创授权，已阻止投稿，请核对原窗口')
+        with field('推荐封面与空间封面', errors=(PlatformFormError, OSError)):
+            if payload.space_cover is None:
+                raise PlatformFormError('confirmed space cover is missing')
+            self._fill_covers(payload)
+        with field('预约时间'):
+            self._fill_schedule(payload.scheduled_publish_at)
+            if manual:
+                self._assert_schedule(payload.scheduled_publish_at)
+        if not incomplete:
+            self._ready = True
+            with field('发布信息核对'):
+                self._assert_form()
+        if manual:
+            self._check()
+            if self._capture['count']:
+                raise PlatformFormError('submission already attempted before handoff')
+            self._assert_uploaded_video()
+        return incomplete
+
+    def _fill_tags(self, tags_to_fill, on_tag_skipped):
+        page = self.page
         tags = page.locator('#tag-container .tag-pre-wrp .label-item-v2-container .close')
         for _ in range(10):
             if not tags.count():
@@ -505,7 +548,7 @@ class BrowserPublisher:
         logger.info('Bilibili tag controls: placeholder_matches=%s editor_inputs=%s',
                     page.get_by_placeholder('按回车键Enter创建标签', exact=True).count(), tag_input.count())
         accepted_tags = []
-        for position, tag in enumerate(options['tags'], start=1):
+        for position, tag in enumerate(tags_to_fill, start=1):
             self._check()
             self._wait(lambda: self._tag_loading(tag_input) is not True, timeout=20)
             tag_input.fill(tag)
@@ -540,6 +583,19 @@ class BrowserPublisher:
             accepted_tags.append(tag)
         if not accepted_tags:
             raise PublicationTagRejected()
+
+    def _fill_statement(self, options):
+        page = self.page
+        statements = (self._pre.get('neutral_mark') or {}).get('mark_list') or []
+        if options['statement'] == '内容无需标注':
+            self._statement_id = -1
+        elif options['statement'] == '内容为转载':
+            self._statement_id = -2
+        else:
+            matches = [r for r in statements if r.get('content') == options['statement'] and type(r.get('id')) is int]
+            if len(matches) != 1:
+                raise PlatformFormError('当前账号已无法选择原创作声明，请重新配置后核对')
+            self._statement_id = matches[0]['id']
         statement = page.get_by_placeholder('请选择符合您视频内容的创作声明', exact=True)
         statement.click(timeout=5000)
         page.get_by_text(options['statement'], exact=True).filter(visible=True).click(timeout=5000)
@@ -555,24 +611,6 @@ class BrowserPublisher:
         elif options.get('rights_reserved'):
             raise PlatformFormError('当前页面没有对应的自制权利选项，已阻止投稿')
         page.get_by_placeholder('请输入稿件标题', exact=True).click(timeout=5000)
-        if options['statement'] == '内容为转载':
-            page.get_by_placeholder('转载视频请注明来源、时间、地点', exact=False).fill(options['source'])
-        more = page.get_by_text('更多设置', exact=False).filter(visible=True)
-        visibility = page.locator('.vu-only-self')
-        if not visibility.is_visible():
-            more.click(timeout=5000)
-        visibility.get_by_text('公开可见' if options['visibility'] == 'public' else '仅自己可见', exact=True).click(timeout=5000)
-        # Do not grant the separate video recreation agreement by default.
-        recreate = page.get_by_text('允许二创', exact=True)
-        if recreate.is_visible():
-            if self._recreate_enabled():
-                page.locator('.video-recreate .bcc-checkbox').filter(has_text='允许二创').click(timeout=5000)
-            if self._recreate_enabled():
-                raise PlatformFormError('无法关闭二创授权，已阻止投稿，请核对原窗口')
-        self._fill_covers(payload)
-        self._fill_schedule(payload.scheduled_publish_at)
-        self._ready = True
-        self._assert_form()
 
     def _fill_schedule(self, scheduled):
         if scheduled is None:
@@ -776,12 +814,15 @@ class BrowserPublisher:
           return text(root);
         }""")
 
+    def _assert_uploaded_video(self):
+        if not self._editor_identity_verified or self._current_upload_identity() != (self._cid, self._filename):
+            raise PlatformFormError('当前视频已变化，请回到原任务核对后再提交')
+
     def _assert_form(self):
         self._check()
         if not self._ready or self._capture['count']:
             raise PlatformFormError('form incomplete or already submitted')
-        if not self._editor_identity_verified or self._current_upload_identity() != (self._cid, self._filename):
-            raise PlatformFormError('当前视频已变化，请回到原任务核对后再提交')
+        self._assert_uploaded_video()
         page, content = self.page, self._payload.content
         options = content['bilibili']
         self._assert_schedule(self._payload.scheduled_publish_at)
@@ -900,12 +941,17 @@ class BilibiliPublisher:
                 ready = True
                 control.on_prepared()
                 control.check_stopped()
-            implementation.fill_form(session.page, payload, stopped=control.stopped,
+            incomplete = implementation.fill_form(session.page, payload, stopped=control.stopped,
                 replace_matching_draft=control.replace_matching_draft,
                 wait_for_human=human if control.wait_for_human is not None else None,
-                on_tag_skipped=control.on_tag_skipped, on_activity=control.on_activity)
+                on_tag_skipped=control.on_tag_skipped, on_activity=control.on_activity,
+                manual=not control.auto_submit)
             control.check_stopped()
             self._verify(payload.platform_uid, session.page)
+            if not control.auto_submit and control.on_field_incomplete is not None:
+                for label in incomplete or ():
+                    control.on_field_incomplete(label)
+            control.check_stopped()
             control.before_submit()
             control.check_stopped()
             if not control.auto_submit:

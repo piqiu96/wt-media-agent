@@ -9,13 +9,14 @@ import re
 import shutil
 import time
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.publish import (
     ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublicationInputError,
-    PublicationScheduleUnavailable, PublishControl, PublishPayload, PublishReceipt,
+    PublicationScheduleUnavailable, PublishControl, PublishPayload, PublishReceipt, publication_field,
 )
 from wt_media_agent.runtime.constants import PublishMethod
 from wt_media_agent.services.browser.session import BrowserSession
@@ -229,17 +230,17 @@ class BrowserPublisher:
             raise
 
     def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None,
-                  on_activity=None, manual_draft_help=False):
+                  on_activity=None, manual=False):
         self._wait_for_human = wait_for_human
         try:
-            self._fill_form(page, payload, stopped=stopped, replace_matching_draft=replace_matching_draft,
-                            on_activity=on_activity, manual_draft_help=manual_draft_help)
+            return self._fill_form(page, payload, stopped=stopped, replace_matching_draft=replace_matching_draft,
+                                   on_activity=on_activity, manual=manual)
         except Exception:
             self._record_failure()
             raise
 
     def _fill_form(self, page, payload, *, stopped, replace_matching_draft=False,
-                   on_activity=None, manual_draft_help=False):
+                   on_activity=None, manual=False):
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
         if self.page is not None:
@@ -304,7 +305,7 @@ class BrowserPublisher:
             logger.info('baidu_publication_restored_editor replacement_allowed=%s editor_count=%s description_matches=%s',
                         replace_matching_draft is True, editor.count(), description_matches)
             if replace_matching_draft is not True or not description_matches:
-                if not manual_draft_help or self._wait_for_human is None:
+                if not manual or self._wait_for_human is None:
                     raise ExistingPublicationDraft('new editor unexpectedly contains a prior video')
                 # 人工处理后必须回到同一页面的空白投稿表单才可上传。
                 blank_uploader = page.get_by_role('button', name='上传视频', exact=True)
@@ -326,16 +327,24 @@ class BrowserPublisher:
         if on_activity is not None:
             on_activity('upload_video')
         video_input.set_input_files(str(payload.video.resolve()))
+        upload_ready = self._processed_video_ready if manual else self._upload_ready
         if prior_sources is not None:
-            self._wait(lambda: self._upload_ready() and page.locator('video').evaluate_all(
+            self._wait(lambda: upload_ready() and page.locator('video').evaluate_all(
                 '(es, previous) => es.some(e => (e.currentSrc || e.src) && !previous.includes(e.currentSrc || e.src))',
                 prior_sources), stage='restored_video_replaced')
         else:
-            self._wait(self._upload_ready)
-        self._wait(self._video_covers_ready, stage='video_processing_and_initial_covers')
+            self._wait(upload_ready)
+        if not manual:
+            self._wait(self._video_covers_ready, stage='video_processing_and_initial_covers')
+        media_id = self._video_media_id
         if on_activity is not None:
             on_activity('fill_form')
-        self.fill_fields(page, payload, stopped=stopped)
+        incomplete = self.fill_fields(page, payload, stopped=stopped, manual=manual)
+        if manual:
+            self._assert_editor()
+            if self._video_media_id != media_id or not self._processed_video_ready():
+                raise PlatformFormError('current platform video upload is not confirmed')
+        return incomplete
 
     def _remember_video_response(self, response):
         url = urlsplit(response.url)
@@ -377,7 +386,10 @@ class BrowserPublisher:
             '(es, previous) => es.length === 2 && es.every(e => /^https?:/.test(e.src) && e.complete && e.naturalWidth > 0 && !previous.includes(e.src))',
             self._initial_video_covers)
 
-    def _upload_ready(self):
+    def _processed_video_ready(self):
+        return self._video_processed and self._video_upload_ready()
+
+    def _video_upload_ready(self):
         upload = self.page.locator('#cover-tabs-container')
         if upload.count() != 1:
             return False
@@ -389,101 +401,136 @@ class BrowserPublisher:
         if ('上传中' in body or '转码中' in body
                 or any(int(pct) < 100 for pct in re.findall(r'(?<!\d)(\d{1,3})\s*%', body))):
             return False
-        return (self.page.locator('[contenteditable=true]').count() == 1
+        return True
+
+    def _upload_ready(self):
+        return (self._video_upload_ready()
+                and self.page.locator('[contenteditable=true]').count() == 1
                 and self.page.locator('[data-testid=cover-preview], [data-testid=select-cover]').count() == 2
                 and self.page.get_by_role('button', name='发布', exact=True).is_enabled(timeout=1000))
 
-    def fill_fields(self, page, payload, *, stopped):
-        if payload.portrait_cover is None:
+    def _assert_editor(self):
+        if self._check() != '/builder/rc/edit':
+            raise PlatformFormError('not the video editor')
+
+    def fill_fields(self, page, payload, *, stopped, manual=False):
+        if not manual and payload.portrait_cover is None:
             raise PlatformFormError('confirmed portrait cover is missing')
         if self._ready or self._submitted:
             raise PlatformFormError('form preparation cannot be replayed')
         self.page, self._stopped = page, stopped
         self.protect_scene(page)
-        if self._check() != '/builder/rc/edit':
-            raise PlatformFormError('not the video editor')
-        self._description = publication_description(payload.content)
+        self._assert_editor()
         page.on('response', self._remember_image_response)
-        self._declaration = payload.content.get('declaration')
-        if not isinstance(self._declaration, str) or not self._declaration:
-            raise PlatformFormError('confirmed declaration is missing')
-        onboarding = page.get_by_role('button', name='我知道了', exact=True).filter(visible=True)
-        for _ in range(4):
-            if not onboarding.count() or not onboarding.first.evaluate(
-                    "e => getComputedStyle(e).opacity !== '0' && getComputedStyle(e).pointerEvents !== 'none'"):
-                break
-            self._check()
-            onboarding.click(timeout=5000)
-        self._check()
-        page.locator('[contenteditable=true]').fill(self._description)
-        page.get_by_placeholder('请选择创作声明', exact=True).click(timeout=5000)
         dialog = page.locator('[role=dialog]:visible')
-        dialog.get_by_text(self._declaration, exact=True).click(timeout=5000)
+        incomplete = [] if manual else None
+        timeout = min(self.timeout, 15) if manual else self.timeout
+        field = partial(publication_field, check=self._assert_editor, incomplete=incomplete,
+                        errors=(PlatformFormError, PublicationCoverPreviewUnavailable, PublicationScheduleUnavailable))
+        with field('页面提示'):
+            onboarding = page.get_by_role('button', name='我知道了', exact=True).filter(visible=True)
+            for _ in range(4):
+                if not onboarding.count() or not onboarding.first.evaluate(
+                        "e => getComputedStyle(e).opacity !== '0' && getComputedStyle(e).pointerEvents !== 'none'"):
+                    break
+                self._check()
+                onboarding.click(timeout=5000)
+        with field('作品描述与话题'):
+            self._description = publication_description(payload.content)
+            self._check()
+            page.locator('[contenteditable=true]').fill(self._description)
+        with field('创作声明'):
+            self._declaration = payload.content.get('declaration')
+            if not isinstance(self._declaration, str) or not self._declaration:
+                raise PlatformFormError('confirmed declaration is missing')
+            page.get_by_placeholder('请选择创作声明', exact=True).click(timeout=5000)
+            dialog.get_by_text(self._declaration, exact=True).click(timeout=5000)
+            self._check()
+            dialog.get_by_role('button', name='确定', exact=True).click(timeout=5000)
+            self._wait(lambda: page.get_by_placeholder('请选择创作声明', exact=True).input_value() == self._declaration,
+                       timeout=timeout)
+        for index, (label, source) in enumerate((('横版封面', payload.cover), ('竖版封面', payload.portrait_cover))):
+            with field(label, errors=(PlatformFormError, PublicationCoverPreviewUnavailable, OSError)):
+                self._fill_cover(index, source, dialog, timeout=timeout)
+        with field('预约时间'):
+            self._scheduled_publish_at = payload.scheduled_publish_at
+            if manual:
+                validate_schedule_window(self._scheduled_publish_at)
+            self._fill_schedule()
+            if manual:
+                self._assert_schedule()
+        if not incomplete:
+            self._ready = True
+            with field('发布信息核对'):
+                self._assert_form()
+        return incomplete
+
+    def _fill_cover(self, index, source, dialog, *, timeout):
+        page = self.page
+        if source is None:
+            raise PlatformFormError('confirmed cover is missing')
+        upload = image_upload_file(source)
         self._check()
-        dialog.get_by_role('button', name='确定', exact=True).click(timeout=5000)
-        self._wait(lambda: page.get_by_placeholder('请选择创作声明', exact=True).input_value() == self._declaration)
-        for index, source in enumerate((payload.cover, payload.portrait_cover)):
-            upload = image_upload_file(source)
-            self._check()
-            cover_control = page.locator('[data-testid=cover-preview], [data-testid=select-cover]').nth(index)
-            cover_control.click(timeout=5000)
-            dialog.wait_for(state='visible', timeout=5000)
-            file_input = dialog.locator('input[type=file][accept="image/*"]').last
-            # The modal also creates blob thumbnails from the uploaded video.
-            # Only a decoded image in this file input's upload control proves
-            # that the selected local cover was read successfully.
-            upload_control = file_input.locator('..')
-            previous = upload_control.locator('img').evaluate_all('(es) => es.map(e => e.src)')
-            crop_preview = dialog.locator('#drawCoverTab-preview img')
-            previous_crop = crop_preview.evaluate_all('(es) => es.map(e => e.src)')
-            self._check()
-            file_input.set_input_files(str(upload.resolve()))
-            try:
-                self._wait(lambda: upload_control.locator('img').evaluate_all(
-                    '(es, previous) => es.some(e => e.src.startsWith("blob:") && !previous.includes(e.src) && e.complete && e.naturalWidth > 0)', previous),
-                    timeout=min(self.timeout, 15), stage='cover_upload_decode', cover_index=index)
-            except _EditorWaitTimeout:
-                raise PublicationCoverPreviewUnavailable() from None
-            # 「确定」在上传缩略图解码后就可点，但实际提交的是异步生成的裁剪图。
-            # 等右侧预览换成本次上传的裁剪结果，避免提交空裁剪或旧视频帧。
-            self._wait(lambda: crop_preview.evaluate_all(
-                '(es, previous) => es.length === 1 && es[0].src.startsWith("blob:") && !previous.includes(es[0].src) && es[0].complete && es[0].naturalWidth > 0',
-                previous_crop), timeout=min(self.timeout, 15), stage='cover_crop_ready', cover_index=index)
-            self._record_failure(filename=f'cover-selection-{index}.png')
-            self._check()
-            def selected_cover_processed(response):
-                url = urlsplit(response.url)
-                return (response.request.method == 'POST' and url.scheme == 'https'
-                        and url.netloc == 'baijiahao.baidu.com'
-                        and url.path == '/pcui/picture/processproxy')
-            with page.expect_response(selected_cover_processed, timeout=self.timeout * 1000) as processed:
-                dialog.get_by_role('button', name='确定', exact=True).click(timeout=5000)
-            response = processed.value
+        cover_control = page.locator('[data-testid=cover-preview], [data-testid=select-cover]').nth(index)
+        cover_control.click(timeout=5000)
+        dialog.wait_for(state='visible', timeout=5000)
+        file_input = dialog.locator('input[type=file][accept="image/*"]').last
+        # The modal also creates blob thumbnails from the uploaded video.
+        # Only a decoded image in this file input's upload control proves
+        # that the selected local cover was read successfully.
+        upload_control = file_input.locator('..')
+        previous = upload_control.locator('img').evaluate_all('(es) => es.map(e => e.src)')
+        crop_preview = dialog.locator('#drawCoverTab-preview img')
+        previous_crop = crop_preview.evaluate_all('(es) => es.map(e => e.src)')
+        self._check()
+        file_input.set_input_files(str(upload.resolve()))
+        try:
+            self._wait(lambda: upload_control.locator('img').evaluate_all(
+                '(es, previous) => es.some(e => e.src.startsWith("blob:") && !previous.includes(e.src) && e.complete && e.naturalWidth > 0)', previous),
+                timeout=min(self.timeout, 15), stage='cover_upload_decode', cover_index=index)
+        except _EditorWaitTimeout:
+            raise PublicationCoverPreviewUnavailable() from None
+        # 「确定」在上传缩略图解码后就可点，但实际提交的是异步生成的裁剪图。
+        # 等右侧预览换成本次上传的裁剪结果，避免提交空裁剪或旧视频帧。
+        self._wait(lambda: crop_preview.evaluate_all(
+            '(es, previous) => es.length === 1 && es[0].src.startsWith("blob:") && !previous.includes(es[0].src) && es[0].complete && es[0].naturalWidth > 0',
+            previous_crop), timeout=min(self.timeout, 15), stage='cover_crop_ready', cover_index=index)
+        self._record_failure(filename=f'cover-selection-{index}.png')
+        self._check()
+        def selected_cover_processed(response):
+            url = urlsplit(response.url)
+            return (response.request.method == 'POST' and url.scheme == 'https'
+                    and url.netloc == 'baijiahao.baidu.com'
+                    and url.path == '/pcui/picture/processproxy')
+        with page.expect_response(selected_cover_processed, timeout=timeout * 1000) as processed:
+            dialog.get_by_role('button', name='确定', exact=True).click(timeout=5000)
+        response = processed.value
+        try:
             data = response.json() if response.ok else {}
-            result = data.get('ret') if isinstance(data, dict) and data.get('errno') == 0 else None
-            expected_source = result.get('url') if isinstance(result, dict) else None
-            if (not isinstance(expected_source, str)
-                    or urlsplit(expected_source).scheme not in ('https', 'http')
-                    or not urlsplit(expected_source).hostname):
-                raise PlatformFormError('selected cover upload was not confirmed')
-            self._wait(lambda: dialog.count() == 0, stage='cover_dialog_closed', cover_index=index)
-            preview = cover_control.locator('img')
-            source_kind = preview.evaluate_all("(es) => es.length !== 1 ? 'missing_or_multiple' : es[0].src.startsWith('blob:') ? 'temporary' : es[0].src.startsWith('https://') || es[0].src.startsWith('http://') ? 'uploaded' : 'other'")
-            logger.info('baidu_publication_cover_preview cover_index=%s source_kind=%s', index, source_kind)
-            # Baidu first renders a local blob, then replaces it with the
-            # uploaded cover URL. Freeze only the decoded network image in this
-            # exact slot matching the selected upload response. Recommended images
-            # and temporary previews cannot confirm the selected local file.
-            # Missing images keep polling without hiding later stop signals.
-            value = self._wait(lambda: preview.evaluate_all(
-                '(es, expected) => es.length === 1 && es[0].src.replace(/^http:/, "https:") === expected.replace(/^http:/, "https:") && es[0].complete && es[0].naturalWidth > 0 ? es[0].src : null',
-                expected_source), stage='cover_preview_replaced', cover_index=index)
-            self._covers.append(value)
-            self._cover_images.append(self._cover_image(preview))
-        self._scheduled_publish_at = payload.scheduled_publish_at
-        self._fill_schedule()
-        self._ready = True
-        self._assert_form()
+        except ValueError as error:
+            raise PlatformFormError('selected cover upload was not confirmed') from error
+        result = data.get('ret') if isinstance(data, dict) and data.get('errno') == 0 else None
+        expected_source = result.get('url') if isinstance(result, dict) else None
+        try:
+            parsed = urlsplit(expected_source) if isinstance(expected_source, str) else None
+            if parsed is None or parsed.scheme not in ('https', 'http') or not parsed.hostname:
+                raise ValueError('missing valid cover URL')
+        except ValueError as error:
+            raise PlatformFormError('selected cover upload was not confirmed') from error
+        self._wait(lambda: dialog.count() == 0, timeout=timeout, stage='cover_dialog_closed', cover_index=index)
+        preview = cover_control.locator('img')
+        source_kind = preview.evaluate_all("(es) => es.length !== 1 ? 'missing_or_multiple' : es[0].src.startsWith('blob:') ? 'temporary' : es[0].src.startsWith('https://') || es[0].src.startsWith('http://') ? 'uploaded' : 'other'")
+        logger.info('baidu_publication_cover_preview cover_index=%s source_kind=%s', index, source_kind)
+        # Baidu first renders a local blob, then replaces it with the
+        # uploaded cover URL. Freeze only the decoded network image in this
+        # exact slot matching the selected upload response. Recommended images
+        # and temporary previews cannot confirm the selected local file.
+        # Missing images keep polling without hiding later stop signals.
+        value = self._wait(lambda: preview.evaluate_all(
+            '(es, expected) => es.length === 1 && es[0].src.replace(/^http:/, "https:") === expected.replace(/^http:/, "https:") && es[0].complete && es[0].naturalWidth > 0 ? es[0].src : null',
+            expected_source), timeout=timeout, stage='cover_preview_replaced', cover_index=index)
+        self._covers.append(value)
+        self._cover_images.append(self._cover_image(preview))
 
     def _schedule_dialog(self):
         return self.page.locator('[role=dialog]:visible').filter(
@@ -842,12 +889,15 @@ class BaiduPublisher:
             if not initially_ready:
                 control.on_prepared()
                 control.check_stopped()
-            implementation.fill_form(session.page, payload, stopped=control.stopped,
-                                     replace_matching_draft=control.replace_matching_draft,
-                                     wait_for_human=human if control.wait_for_human is not None else None,
-                                     on_activity=control.on_activity, manual_draft_help=not control.auto_submit)
+            incomplete = implementation.fill_form(session.page, payload, stopped=control.stopped,
+                                                  replace_matching_draft=control.replace_matching_draft,
+                                                  wait_for_human=human if control.wait_for_human is not None else None,
+                                                  on_activity=control.on_activity, manual=not control.auto_submit)
             control.check_stopped()
             self._verify_identity(payload.platform_uid, page=session.page)
+            if not control.auto_submit and control.on_field_incomplete is not None:
+                for label in incomplete or ():
+                    control.on_field_incomplete(label)
             control.check_stopped()
             control.before_submit()
             control.check_stopped()

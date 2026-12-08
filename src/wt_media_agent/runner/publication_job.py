@@ -129,6 +129,7 @@ class PublicationJob:
         source = claim['attempt']['input_snapshot']
         manual = source.get('auto_submit') is False
         manual_packet = None
+        incomplete_fields = []
         evidence = publication_file_evidence(source)
         evidence['bit_profile_id'] = identity.bit_profile_id
 
@@ -145,7 +146,7 @@ class PublicationJob:
         def progress(stage, seq, **extra):
             nonlocal stop_reason
             task_log({PublicationStage.PREPARING: '准备发布资源', PublicationStage.AWAITING_HUMAN: '等待人工处理',
-                      PublicationStage.SUBMITTING: '向平台提交原稿'}.get(stage, str(stage)))
+                      PublicationStage.SUBMITTING: '准备将原窗口交给人工' if manual else '向平台提交原稿'}.get(stage, str(stage)))
             feedback = self.cloud.report_publication(token, identity.task_id, PublicationReport.REPORT,
                 dict(evidence, attempt_id=identity.attempt_id, report_seq=seq, stage=stage, **extra))
             if feedback.get('stop_reason') == PUBLICATION_INPUT_CHANGED:
@@ -181,7 +182,7 @@ class PublicationJob:
         def on_prepared():
             nonlocal stop_reason
             task_log('发布账号校验通过')
-            if claim['task']['platform'] == 'baidu':
+            if not manual and claim['task']['platform'] == 'baidu':
                 validate_baidu_schedule_window(scheduled)
             feedback = self.preparation.mark_ready(token, identity)
             if feedback.get('stop_reason') == PUBLICATION_INPUT_CHANGED:
@@ -241,10 +242,14 @@ class PublicationJob:
                     submission_denied = not allowed and feedback.get('stop_requested') is True
                     if not allowed or should_stop():
                         raise JournalConflict('no fresh manual handoff permission')
+                    message = '视频已上传，请在原窗口核对并手动投稿，关闭窗口后补录结果。'
+                    if incomplete_fields:
+                        fields = '、'.join(incomplete_fields)
+                        message = f'视频已上传。请在原窗口处理{fields}，核对后手动投稿，关闭窗口后补录结果。'
                     result = {
                         'status': PublicationStatus.UNCERTAIN,
                         'error_code': 'MANUAL_SUBMISSION_PENDING',
-                        'error_message': '已准备手动投稿，请在原窗口核实结果，关闭窗口后补录。',
+                        'error_message': message,
                         'evidence': dict(evidence, scene_closed=False),
                     }
                     BrowserSession(prepared.endpoint)
@@ -290,7 +295,7 @@ class PublicationJob:
             scheduled = parse_scheduled_publish_at(source.get('scheduled_publish_at'))
             if scheduled is not None:
                 receipt_status = PublicationStatus.SCHEDULED
-                if claim['task']['platform'] == 'baidu':
+                if not manual and claim['task']['platform'] == 'baidu':
                     validate_baidu_schedule_window(scheduled)
             # Reject unsupported platforms before resource preparation opens a Profile.
             publisher_factory = self.platform_factory(claim['task']['platform'])
@@ -318,12 +323,13 @@ class PublicationJob:
                 PublishControl(stopped=should_stop, on_prepared=on_prepared, before_submit=before_submit,
                     replace_matching_draft=replace_draft,
                     wait_for_human=None if prepared.headless or (manual and claim['task']['platform'] != 'baidu') else wait_for_human,
-                    on_tag_skipped=tag_skipped, on_activity=report_activity, auto_submit=not manual),
+                    on_tag_skipped=tag_skipped, on_activity=report_activity, auto_submit=not manual,
+                    on_field_incomplete=incomplete_fields.append),
                 method=PublishMethod.BROWSER)
             if manual:
                 if manual_packet is None or receipt is not None:
                     raise JournalConflict('manual publisher did not complete the handoff')
-                task_log('表单已准备，操作员可在原窗口完成投稿')
+                task_log(manual_packet['result']['error_message'], 'WARN' if incomplete_fields else 'INFO')
                 return manual_packet['result']
             work_id = receipt.get('platform_work_id', '')
             if not isinstance(work_id, str) or not work_id.isascii() or not work_id.isdecimal() or len(work_id) > 255 or int(work_id) <= 0 or str(int(work_id)) != work_id:

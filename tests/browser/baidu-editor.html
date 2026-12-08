@@ -110,6 +110,7 @@ window.fixtureEditor=()=>{
       if(!window.fixtureTemporaryCoversOnly)setTimeout(()=>preview.src='https://baijiahao.baidu.com/fixture-cover/'+i,150);
      };
      if(window.fixtureNeverPreview && i===0){}
+     else if(window.fixtureNeverPortraitPreview && i===1){cover.textContent='选择封面';cover.setAttribute('data-testid','select-cover')}
      else if(window.fixtureStalePreview && i===0){window.fixturePreviewWaiting=true;setTimeout(replace,1500)}
      else if(window.fixtureDelayedPortrait && i===1){cover.textContent='';window.fixturePreviewWaiting=true;setTimeout(replace,500)}
      else replace();

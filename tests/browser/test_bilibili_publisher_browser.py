@@ -526,6 +526,20 @@ self.addEventListener('message',e=>e.waitUntil(fetch('/preupload?name=video.mp4&
         self.assertEqual(self.sent, 1)
         self.assertEqual(self.unexpected, [])
 
+    def test_manual_still_hands_off_when_partition_cannot_be_filled(self):
+        self.payload.content['bilibili']['partition_name'] = '已下线分区'
+
+        def publisher(factory):
+            return BilibiliPublisher(self.endpoint, browser_session_factory=factory, browser_factory=FastPublisher,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': '456'})
+
+        retained = browser_harness.BrowserPublisherBrowserTests.assert_manual_editor_retained(
+            self, publisher, '立即投稿', 'window.fixture.submitted', '演示说明', '.ql-editor',
+            expected_incomplete=('分区',))
+        self.assertEqual(retained.locator('.label-item-v2-content').all_text_contents(), ['游戏', '画中画'])
+        self.assertEqual(self.sent, 0)
+        self.assertEqual(self.unexpected, [])
+
     def test_full_form_covers_tags_and_one_accepted_receipt(self):
         self.fill()
         self.adapter.submit()

@@ -61,13 +61,14 @@ class Preparation:
 class Platform:
     def __init__(self,journal,ident): self.journal=journal;self.ident=ident;self.fills=0;self.clicks=0;self.fail_click=False
     def protect_scene(self,page): pass
-    def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual_draft_help=False):
+    def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
         self.fills+=1
         self.replace_matching_draft=replace_matching_draft
         if on_activity is not None:
             on_activity('upload_video')
             on_activity('fill_form')
         assert not stopped()
+        return getattr(self, 'incomplete_fields', None)
     def submit(self):
         assert self.journal.get(self.ident)['phase']=='click_started'
         self.clicks+=1
@@ -116,6 +117,10 @@ class PublicationJobTests(unittest.TestCase):
 
     def test_manual_handoff_waits_for_durable_cloud_ack_then_retains_original(self):
         self.prepare_manual_attempt()
+        scheduled = (datetime.now(timezone.utc) + timedelta(minutes=50)).replace(second=0, microsecond=0)
+        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
+        self.platform.incomplete_fields = ['竖版封面', '预约时间']
+        self.job.task_logs = Mock()
         self.session.page.bring_to_front = Mock()
         self.session.retain_page = Mock()
         self.bit.close_profile_verified = Mock(side_effect=AssertionError('retained scene must stay open'))
@@ -133,6 +138,10 @@ class PublicationJobTests(unittest.TestCase):
             self.j.get(self.i)['result_hash'], self.cloud.stored_hash)
         result = self.run_job()
         self.assertEqual(result['status'], 'uncertain')
+        self.assertEqual(result['error_code'], 'MANUAL_SUBMISSION_PENDING')
+        self.assertIn('请在原窗口处理竖版封面、预约时间', result['error_message'])
+        self.assertEqual(self.job.task_logs.append.call_args.args[-1], result['error_message'])
+        self.assertEqual(self.job.task_logs.append.call_args.kwargs['level'], 'WARN')
         self.assertFalse(result['evidence']['scene_closed'])
         self.assertEqual(self.platform.clicks, 0)
         self.session.retain_page.assert_called_once()
@@ -160,7 +169,7 @@ class PublicationJobTests(unittest.TestCase):
         fill = self.platform.fill_form
 
         def resolve_restored_draft(page, payload, **options):
-            self.assertTrue(options['manual_draft_help'])
+            self.assertTrue(options['manual'])
             entered.set()
             options['wait_for_human'](shown.set)
             fill(page, payload, **options)
@@ -292,11 +301,11 @@ class PublicationJobTests(unittest.TestCase):
         self.assertEqual(self.platform.clicks, 1)
         self.assertEqual(self.j.get(self.i)['phase'], 'settled')
 
-    def test_baidu_schedule_too_soon_stops_before_download_and_browser_open(self):
-        self.prepare_manual_attempt()
+    def test_automatic_baidu_schedule_too_soon_stops_before_download_and_browser_open(self):
         scheduled = (datetime.now(timezone.utc) + timedelta(minutes=50)).replace(second=0, microsecond=0)
         self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
         self.prep.prepare = Mock(side_effect=AssertionError('no time to prepare this appointment'))
+        self.bit.is_profile_closed = Mock(return_value=True)
         result = self.run_job()
         self.prep.prepare.assert_not_called()
         self.assertEqual(result['status'], 'failed')
@@ -373,7 +382,7 @@ class PublicationJobTests(unittest.TestCase):
     def test_human_scene_continues_same_stack_and_rechecks_cloud_without_refill(self):
         entered, shown, result = Event(), Event(), []
         original_fill = self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual_draft_help=False):
+        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
             original_fill(page,payload,stopped=stopped,replace_matching_draft=replace_matching_draft)
             entered.set()
             wait_for_human(shown.set)
@@ -411,7 +420,7 @@ class PublicationJobTests(unittest.TestCase):
 
     def test_human_continuation_rechecks_changed_account_before_submit(self):
         original_fill=self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual_draft_help=False):
+        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
             original_fill(page,payload,stopped=stopped)
             wait_for_human(lambda:None)
         self.platform.fill_form=fill
@@ -818,7 +827,7 @@ class PublicationJobTests(unittest.TestCase):
             return value
         self.cloud.report_publication = observed_report
         fill = self.platform.fill_form
-        def wait_for_keepalive(page, payload, *, stopped, replace_matching_draft=False,wait_for_human=None,on_activity=None,manual_draft_help=False):
+        def wait_for_keepalive(page, payload, *, stopped, replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
             fill(page, payload, stopped=stopped, on_activity=on_activity)
             self.assertTrue(pulsed.wait(2), 'upload did not receive a keepalive')
         self.platform.fill_form = wait_for_keepalive

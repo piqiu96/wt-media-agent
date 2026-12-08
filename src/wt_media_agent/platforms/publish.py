@@ -1,4 +1,5 @@
 """Public publication boundary: fixed local inputs, execution control and receipt."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import re
@@ -50,6 +51,23 @@ class PublicationScheduleUnavailable(PublicationInputError):
         return '百家号无法选择原预约时间。本次未投稿。百家号要求至少提前 1 小时预约，请复制任务并设置新的预约时间。'
 
 
+@contextmanager
+def publication_field(label, *, check, incomplete, errors):
+    """Record recoverable field errors only in an owned manual editor."""
+    if incomplete is None:
+        yield
+        return
+
+    from playwright.sync_api import Error as PlaywrightError
+
+    check()
+    try:
+        yield
+    except (PlaywrightError, *errors):
+        check()
+        incomplete.append(label)
+
+
 PLATFORM_TIMEZONE = timezone(timedelta(hours=8))
 
 
@@ -94,6 +112,7 @@ class PublishControl:
     on_tag_skipped: Callable[[int], None] | None = None
     on_activity: Callable[[str], None] | None = None
     auto_submit: bool = True
+    on_field_incomplete: Callable[[str], None] | None = None
 
     def check_stopped(self) -> None:
         if self.stopped():

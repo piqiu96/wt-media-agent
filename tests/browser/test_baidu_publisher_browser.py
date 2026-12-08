@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher, BrowserPublisher, PlatformFormError
@@ -236,16 +237,21 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             self.publisher.submit()
         self.assertEqual(len(self.publish_posts), 1)
 
-    def assert_manual_editor_retained(self, publisher, button, counter, expected_text, text_locator):
+    def assert_manual_editor_retained(self, publisher, button, counter, expected_text, text_locator, *,
+                                      init_script=None, expected_incomplete=()):
         permissions = []
+        incomplete = []
 
         @contextmanager
         def session_factory(endpoint):
             with BrowserSession.for_publication(endpoint) as session:
                 session.page.route('**/*', self.isolated_route)
+                if init_script is not None:
+                    session.page.add_init_script(init_script)
                 yield session
 
-        control = PublishControl(lambda: False, lambda: None, lambda: permissions.append('handoff'), auto_submit=False)
+        control = PublishControl(lambda: False, lambda: None, lambda: permissions.append('handoff'),
+                                 auto_submit=False, on_field_incomplete=incomplete.append)
         previous_pages = set(self.page.context.pages)
         with ThreadPoolExecutor(max_workers=1) as worker:
             result = worker.submit(lambda: publisher(session_factory).publish(self.payload, control)).result(timeout=60)
@@ -262,6 +268,9 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(retained.locator(text_locator).inner_text(), expected_text)
         self.assertEqual(retained.evaluate(counter), 0)
         self.assertEqual(permissions, ['handoff'])
+        self.assertEqual(incomplete, list(expected_incomplete))
+        if expected_incomplete:
+            return retained
         # The operator's browser remains editable and can click after the
         # owning Playwright connection and its submission guards disconnect.
         retained.route('**/*', self.isolated_route)
@@ -285,8 +294,30 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             return BaiduPublisher(self.endpoint, browser_session_factory=factory,
                 identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
 
-        self.assert_manual_editor_retained(publisher, '定时发布', 'window.finalClicks',
-                                           '确认描述 #测试话题', '[contenteditable]')
+        with patch('wt_media_agent.platforms.baidu.publisher.validate_schedule_window'):
+            self.assert_manual_editor_retained(publisher, '定时发布', 'window.finalClicks',
+                                               '确认描述 #测试话题', '[contenteditable]')
+        self.assertEqual(self.external, [])
+
+    def test_manual_still_hands_off_when_cover_and_appointment_cannot_be_filled(self):
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
+
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                browser_factory=lambda: BrowserPublisher(timeout=2),
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        with patch('wt_media_agent.platforms.baidu.publisher.validate_schedule_window'):
+            retained = self.assert_manual_editor_retained(publisher, '定时发布', 'window.finalClicks',
+                '确认描述 #测试话题', '[contenteditable]',
+                init_script='window.fixtureNeverPortraitPreview = true; window.fixtureOnlyLastMinute = true',
+                expected_incomplete=('竖版封面', '预约时间'))
+        self.assertEqual(retained.locator('[data-testid=cover-preview] img').first.get_attribute('src'),
+                         'https://baijiahao.baidu.com/fixture-cover/0')
+        self.assertEqual(retained.locator('[data-testid=select-cover]').inner_text(), '选择封面')
+        self.assertEqual(self.cover_processes, ['0', '1'])
+        self.assertTrue(retained.get_by_text('59分', exact=True).is_visible())
+        self.assertEqual(self.publish_posts, [])
         self.assertEqual(self.external, [])
 
     def test_stop_and_changed_field_never_click_final(self):
@@ -654,6 +685,13 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
 
+    def test_manual_requires_confirmed_video_even_if_fields_are_visible(self):
+        self.page.add_init_script('window.fixtureUploadStalled=true')
+        with self.assertRaises(PlatformFormError):
+            self.publisher.fill_form(self.page, self.payload, stopped=lambda: False, manual=True)
+        self.assertEqual(self.cover_processes, [])
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+
     def test_video_thumbnail_cannot_mask_failed_local_cover_decode(self):
         # The real modal also creates fresh blob images for video-frame choices.
         # A failed local cover must not become ready merely because those decode.
@@ -705,7 +743,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
                 self.page.reload(wait_until='domcontentloaded')
 
         self.publisher.fill_form(self.page, self.payload, stopped=lambda: False,
-                                 wait_for_human=resolve_draft, manual_draft_help=True)
+                                 wait_for_human=resolve_draft, manual=True)
         self.assertEqual(waits, ['https://baijiahao.baidu.com/builder/rc/edit'] * 2)
         self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
         self.assertEqual(self.cover_processes, ['0', '1'])
