@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
@@ -285,13 +286,27 @@ class PublicationJobTests(unittest.TestCase):
         self.assertFalse(packet['result']['evidence']['scene_closed'])
 
     def test_accepted_scheduled_receipt_settles_when_window_is_already_closed(self):
-        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = '2026-12-10T05:30:00Z'
+        scheduled = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(second=0, microsecond=0)
+        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
         self.assertEqual(self.run_job()['status'], 'scheduled')
         self.assertEqual(self.platform.clicks, 1)
         self.assertEqual(self.j.get(self.i)['phase'], 'settled')
 
+    def test_baidu_schedule_too_soon_stops_before_download_and_browser_open(self):
+        self.prepare_manual_attempt()
+        scheduled = (datetime.now(timezone.utc) + timedelta(minutes=50)).replace(second=0, microsecond=0)
+        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
+        self.prep.prepare = Mock(side_effect=AssertionError('no time to prepare this appointment'))
+        result = self.run_job()
+        self.prep.prepare.assert_not_called()
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('至少提前 1 小时', result['error_message'])
+        self.assertTrue(result['evidence']['not_submitted'])
+        self.assertEqual(self.platform.clicks, 0)
+
     def test_scheduled_receipt_is_saved_and_replayed_before_close(self):
-        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = '2026-12-10T05:30:00Z'
+        scheduled = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(second=0, microsecond=0)
+        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
         self.value['receipt_before_close'] = True
         self.assertEqual(self.run_job()['status'], 'scheduled')
         first, second = [packet for op, packet in self.cloud.reports if op == 'complete']

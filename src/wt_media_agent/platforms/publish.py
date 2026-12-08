@@ -44,6 +44,12 @@ class ExistingPublicationDraft(PublicationInputError):
     """A platform restored an unsent video that this attempt cannot own."""
 
 
+class PublicationScheduleUnavailable(PublicationInputError):
+    @property
+    def operator_message(self) -> str:
+        return '百家号无法选择原预约时间。本次未投稿。百家号要求至少提前 1 小时预约，请复制任务并设置新的预约时间。'
+
+
 PLATFORM_TIMEZONE = timezone(timedelta(hours=8))
 
 

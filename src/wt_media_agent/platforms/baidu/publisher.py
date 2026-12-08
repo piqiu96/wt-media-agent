@@ -8,13 +8,14 @@ import os
 import re
 import shutil
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.publish import (
     ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublicationInputError,
-    PublishControl, PublishPayload, PublishReceipt,
+    PublicationScheduleUnavailable, PublishControl, PublishPayload, PublishReceipt,
 )
 from wt_media_agent.runtime.constants import PublishMethod
 from wt_media_agent.services.browser.session import BrowserSession
@@ -29,6 +30,11 @@ class PlatformFormError(PublicationInputError):
 
 class _EditorWaitTimeout(PlatformFormError):
     pass
+
+
+def validate_schedule_window(scheduled):
+    if scheduled is not None and scheduled < datetime.now(scheduled.tzinfo) + timedelta(hours=1):
+        raise PublicationScheduleUnavailable('Baidu appointment requires one hour of lead time')
 
 
 def publication_description(content):
@@ -538,11 +544,14 @@ class BrowserPublisher:
                 return node.scrollTop !== start;
             }''', scanning, timeout=1000)
             if scanning and not moved:
-                raise PlatformFormError('百家号定时列表中没有任务指定的时间')
+                raise PublicationScheduleUnavailable('Baidu picker does not offer the frozen appointment')
             scanning = True
             return False
 
-        self._wait(find_option, timeout=5, stage='schedule_option')
+        try:
+            self._wait(find_option, timeout=5, stage='schedule_option')
+        except _EditorWaitTimeout as error:
+            raise PublicationScheduleUnavailable('Baidu picker did not show the frozen appointment') from error
         self._check()
         option.click(timeout=5000)
 

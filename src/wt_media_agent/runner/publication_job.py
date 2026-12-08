@@ -27,9 +27,10 @@ from wt_media_agent.services.browser.publication_session import capture_verified
 from wt_media_agent.services.browser.session import BrowserSession
 from wt_media_agent.services.files.verified_download import ResourceVerificationError
 from wt_media_agent.storage.publication import JournalConflict, publication_file_evidence
+from wt_media_agent.platforms.baidu.publisher import validate_schedule_window as validate_baidu_schedule_window
 from wt_media_agent.platforms.publish import (
     ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable,
-    PublicationTagRejected, PublishControl, PublishPayload, parse_scheduled_publish_at,
+    PublicationScheduleUnavailable, PublicationTagRejected, PublishControl, PublishPayload, parse_scheduled_publish_at,
 )
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,8 @@ class PublicationJob:
         def on_prepared():
             nonlocal stop_reason
             task_log('发布账号校验通过')
+            if claim['task']['platform'] == 'baidu':
+                validate_baidu_schedule_window(scheduled)
             feedback = self.preparation.mark_ready(token, identity)
             if feedback.get('stop_reason') == PUBLICATION_INPUT_CHANGED:
                 stop_reason = PUBLICATION_INPUT_CHANGED
@@ -287,6 +290,8 @@ class PublicationJob:
             scheduled = parse_scheduled_publish_at(source.get('scheduled_publish_at'))
             if scheduled is not None:
                 receipt_status = PublicationStatus.SCHEDULED
+                if claim['task']['platform'] == 'baidu':
+                    validate_baidu_schedule_window(scheduled)
             # Reject unsupported platforms before resource preparation opens a Profile.
             publisher_factory = self.platform_factory(claim['task']['platform'])
             prepared = self.preparation.prepare(token, claim, identity, current=lambda: not should_stop(),
@@ -348,6 +353,8 @@ class PublicationJob:
                 preparation_message = str(error)
             elif isinstance(error, PublicationCoverPreviewUnavailable):
                 preparation_message = str(error)
+            elif isinstance(error, PublicationScheduleUnavailable):
+                preparation_message = error.operator_message
             elif open_unconfirmed:
                 preparation_message = '无法确认比特窗口是否已启动，请核对原发布任务和窗口。'
             elif isinstance(error, PublicationTagRejected):

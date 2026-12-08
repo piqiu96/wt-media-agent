@@ -58,7 +58,7 @@ window.fixtureEditor=()=>{
      return;
     }
     const item=document.createElement('button');item.className='cheetah-select-item-option';
-    item.textContent=['12月10日','13点','30分'][index];
+    item.textContent=['12月10日','13点',window.fixtureOnlyLastMinute?'59分':'30分'][index];
     item.onclick=()=>{control.textContent=item.textContent;list.remove()};
     list.append(item);schedule.append(list);
    };

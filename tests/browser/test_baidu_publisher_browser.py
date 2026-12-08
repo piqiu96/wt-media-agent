@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher, BrowserPublisher, PlatformFormError
 from wt_media_agent.platforms.publish import (
     ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublishControl, PublishPayload,
-    parse_scheduled_publish_at,
+    PublicationScheduleUnavailable, parse_scheduled_publish_at,
 )
 from wt_media_agent.services.browser.session import BrowserSession
 
@@ -142,6 +142,13 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('[contenteditable]').inner_text(), '确认描述 #测试话题')
         self.assertEqual(self.page.locator('.select-wrap').all_text_contents(), ['12月10日', '13点', '30分'])
         self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        self.assertEqual(self.publish_posts, [])
+
+    def test_restricted_minute_list_fails_without_substituting_the_time(self):
+        self.page.evaluate('window.fixtureOnlyLastMinute=true')
+        with self.assertRaises(PublicationScheduleUnavailable):
+            self.fill_scheduled()
+        self.assertEqual(self.page.locator('.select-wrap').nth(2).inner_text(), '0分')
         self.assertEqual(self.publish_posts, [])
 
     def test_scheduled_form_confirms_only_the_dialog_and_sends_the_frozen_timer(self):
