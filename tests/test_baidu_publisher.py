@@ -110,6 +110,38 @@ class BrowserPublisherTests(unittest.TestCase):
                 capture['text'] = json.dumps({'errno': 0, 'ret': dict(receipt, timer_time=value)})
                 accepted_receipt(capture, 'confirmed', scheduled)
 
+        capture['text'] = json.dumps({'errno': 0, 'ret': {'nid': '123', 'timer_time': 1796719800}})
+        with self.assertRaises(PlatformFormError):
+            accepted_receipt(capture, 'confirmed', scheduled)
+        self.assertEqual(accepted_receipt(capture, 'confirmed'), {'platform_work_id': '123'})
+
+    def test_stop_after_final_click_aborts_the_delayed_scheduled_post(self):
+        from unittest.mock import Mock
+        from wt_media_agent.platforms.publish import parse_scheduled_publish_at
+
+        adapter = BrowserPublisher()
+        page = Mock()
+        adapter.protect_scene(page)
+        _, guard = page.route.call_args.args
+        adapter._scheduled_publish_at = parse_scheduled_publish_at('2026-12-08T08:50:00Z')
+        adapter._description = 'confirmed'
+        adapter._submitted = True
+        adapter._stopped = lambda: True
+        route = Mock()
+        route.request.method = 'POST'
+        route.request.url = 'https://baijiahao.baidu.com/pcui/article/publish?type=video'
+        route.request.headers = {'content-type': 'application/x-www-form-urlencoded'}
+        route.request.post_data = 'title=confirmed&timer_time=1796719800'
+
+        guard(route)
+
+        route.abort.assert_called_once()
+        route.fallback.assert_not_called()
+        adapter._stopped = lambda: False
+        guard(route)
+        self.assertEqual(route.abort.call_count, 2)
+        route.fallback.assert_not_called()
+
     def test_scheduled_rejection_aborts_retries_and_cannot_produce_receipt(self):
         from unittest.mock import Mock
         from wt_media_agent.platforms.publish import parse_scheduled_publish_at

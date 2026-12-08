@@ -76,7 +76,9 @@ def accepted_receipt(capture, expected_description, scheduled_publish_at=None):
             timer = ret.get('timer_time')
             if type(timer) is not int or timer != int(scheduled_publish_at.timestamp()):
                 raise ValueError('platform did not confirm the scheduled time')
-        value = ret.get('article_id') or ret.get('nid')
+            value = ret['article_id']
+        else:
+            value = ret.get('article_id') or ret.get('nid')
         if type(value) is int:
             value = str(value)
         if (not isinstance(value, str) or not value.isascii() or not value.isdecimal()
@@ -634,17 +636,21 @@ class BrowserPublisher:
                 except Exception:
                     pass  # response loss leaves an unknown result, never permission to resubmit
         forwarded = 0
+        stopped = False
 
         def guard(route):
-            nonlocal forwarded
+            nonlocal forwarded, stopped
             request = route.request
             scheduled_post = self._scheduled_publish_at is not None and request.method == 'POST'
             if not (scheduled_post or self._is_publish(request)):
                 route.fallback()
-            elif not self._submitted or forwarded or self._scheduled_post_rejected:
+            elif not self._submitted or forwarded or stopped or self._scheduled_post_rejected:
                 route.abort()
             elif scheduled_post and not self._matches_scheduled_post(request):
                 self._scheduled_post_rejected = True
+                route.abort()
+            elif self._stopped():
+                stopped = True
                 route.abort()
             else:
                 forwarded += 1

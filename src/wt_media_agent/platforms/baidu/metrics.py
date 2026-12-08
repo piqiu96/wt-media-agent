@@ -1,4 +1,5 @@
 """Collect counters for an exact Baidu submission through its bound Profile."""
+from time import monotonic
 from urllib.parse import urlencode, urlsplit
 
 from wt_media_agent.clients.baidu.publication import (
@@ -11,7 +12,6 @@ from wt_media_agent.services.browser.session import BrowserSession, ProfileReadS
 _CREATOR_REFERER = 'https://baijiahao.baidu.com/builder/rc/content'
 _COUNTERS = {'view': 'read_amount', 'like': 'like_amount', 'favorite': 'collection_amount',
              'reply': 'comment_amount'}
-_MAX_SEARCH_PAGES = 5
 
 
 class BaiduMetricsCollector:
@@ -22,7 +22,7 @@ class BaiduMetricsCollector:
         self.browser_session_factory = browser_session_factory
         self.identity_reader = identity_reader
 
-    def __call__(self, claim, *, current):
+    def __call__(self, claim, *, current, deadline):
         from playwright.sync_api import Error as PlaywrightError
 
         profile_id = claim['bit_profile_id']
@@ -30,6 +30,8 @@ class BaiduMetricsCollector:
         def require_current():
             if not current():
                 raise MetricsError('profile_unavailable')
+            if monotonic() >= deadline:
+                raise MetricsError('invalid_response')
 
         try:
             with self.profile_operations.acquire(profile_id):
@@ -41,14 +43,14 @@ class BaiduMetricsCollector:
                 resources = ProfileReadSession(self.bitbrowser, profile_id, api_first=True, protect_owned=True,
                                                before_open=require_current)
                 with resources.browser() as endpoint:
-                    counts = self._read(endpoint, claim, require_current)
+                    counts = self._read(endpoint, claim, require_current, deadline)
                 if not resources.closed:
                     raise MetricsError('profile_unavailable')
                 return counts
         except (PlaywrightError, OSError, RuntimeError):
             raise MetricsError('profile_unavailable') from None
 
-    def _read(self, endpoint, claim, require_current):
+    def _read(self, endpoint, claim, require_current, deadline):
         try:
             session = self.browser_session_factory(endpoint)
         except ValueError:
@@ -68,17 +70,21 @@ class BaiduMetricsCollector:
                 if identity.get('platform_account_id') != claim['platform_account_uid']:
                     raise MetricsError('identity_mismatch')
                 require_current()
-                return _read_counts(page, claim, require_current)
+                return _read_counts(page, claim, require_current, min(deadline, monotonic() + 40))
             finally:
                 page.close()
 
 
-def _read_counts(page, claim, require_current):
+def _read_counts(page, claim, require_current, deadline):
     submission_id = claim['platform_submission_id']
 
     def fetch(url):
         require_current()
-        response = page.request.get(url, headers={'Referer': _CREATOR_REFERER}, max_redirects=0, timeout=15000)
+        remaining = int((deadline - monotonic()) * 1000)
+        if remaining <= 0:
+            raise MetricsError('invalid_response')
+        response = page.request.get(url, headers={'Referer': _CREATOR_REFERER}, max_redirects=0,
+                                    timeout=min(remaining, 15000))
         require_current()
         if response.status in (401, 403) or 300 <= response.status < 400:
             raise MetricsError('profile_unavailable')
@@ -119,7 +125,9 @@ def _read_counts(page, claim, require_current):
 
 def _read_metrics_row(fetch, title, submission_id, work_id):
     # 标题用于搜索，原投稿 ID 与公开作品 ID 共同确认指标归属。
-    for number in range(1, _MAX_SEARCH_PAGES + 1):
+    number = 1
+    last_page = None
+    while last_page is None or number <= last_page:
         query = urlencode({'currentPage': number, 'pageSize': 10, 'type': 'video', 'search': title})
         response = fetch('https://baijiahao.baidu.com/pcui/article/lists?' + query)
         body = response.get('json')
@@ -141,4 +149,6 @@ def _read_metrics_row(fetch, title, submission_id, work_id):
         if (not isinstance(page, dict) or page.get('currentPage') != number
                 or type(page.get('totalPage')) is not int or page['totalPage'] <= number):
             break
+        last_page = page['totalPage'] if last_page is None else min(last_page, page['totalPage'])
+        number += 1
     raise MetricsError('invalid_response')

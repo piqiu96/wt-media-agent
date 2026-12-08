@@ -113,10 +113,10 @@ class BaiduMetricsTest(unittest.TestCase):
         before_open()
         return '127.0.0.1:9222'
 
-    def collect(self, *, current=lambda: True):
+    def collect(self, *, current=lambda: True, deadline=float('inf')):
         collector = BaiduMetricsCollector(self.bit, self.guard, browser_session_factory=self.browser,
                                          identity_reader=self.identity)
-        return collector(self.claim, current=current)
+        return collector(self.claim, current=current, deadline=deadline)
 
     def assert_failure(self, code):
         with self.assertRaises(MetricsError) as caught:
@@ -158,6 +158,30 @@ class BaiduMetricsTest(unittest.TestCase):
 
         self.bit.close_profile_verified.side_effect = close
         self.assertEqual(self.collect(), {'view': 0, 'like': 2, 'favorite': 1, 'reply': 3})
+
+    @patch('wt_media_agent.runner.work_metrics.routing_user_id', return_value='9')
+    @patch('wt_media_agent.runner.work_metrics.monotonic')
+    @patch('wt_media_agent.platforms.baidu.metrics.monotonic')
+    def test_baidu_poll_budget_includes_claim_and_profile_preparation(self, collector_clock, loop_clock, _):
+        clock = [100.0]
+        loop_clock.side_effect = collector_clock.side_effect = lambda: clock[0]
+        cloud = Mock()
+        cloud.claim_work_metrics.return_value = self.claim
+        token = Mock()
+        token.get.return_value = 'token'
+        identity = self.identity.return_value
+
+        def resolve_identity(*_, **__):
+            clock[0] += 64
+            return identity
+
+        self.identity.side_effect = resolve_identity
+        collector = BaiduMetricsCollector(self.bit, self.guard, browser_session_factory=self.browser,
+                                         identity_reader=self.identity)
+        WorkMetricsLoop(cloud, token, baidu_collect=collector).tick()
+        self.assertEqual(self.page.request.get.call_count, 2)
+        self.assertEqual(self.page.request.get.call_args.kwargs['timeout'], 1000)
+        self.bit.close_profile_verified.assert_called_once()
         self.assertEqual(self.page.request.get.call_args_list[0].args, (
             'https://baijiahao.baidu.com/pcui/article/auditinfodetail?article_id=123',))
         from urllib.parse import parse_qs, urlsplit
@@ -208,12 +232,14 @@ class BaiduMetricsTest(unittest.TestCase):
         self.assert_failure('invalid_response')
 
     def test_same_title_uses_exact_submission_and_public_work_on_later_page(self):
-        first = {'errno': 0, 'data': {'list': [dict(self.list_row, id='124', article_id='124')],
-                                      'page': {'currentPage': 1, 'totalPage': 2}}}
-        second = {'errno': 0, 'data': {'list': [self.list_row], 'page': {'currentPage': 2, 'totalPage': 2}}}
-        self.stats.json.side_effect = [first, second]
+        other = dict(self.list_row, id='124', article_id='124')
+        self.stats.json.side_effect = [
+            {'errno': 0, 'data': {'list': [self.list_row if number == 6 else other],
+                                 'page': {'currentPage': number, 'totalPage': 6}}}
+            for number in range(1, 7)
+        ]
         self.assertEqual(self.collect()['view'], 0)
-        self.assertIn('currentPage=2', self.page.request.get.call_args.args[0])
+        self.assertIn('currentPage=6', self.page.request.get.call_args.args[0])
 
     def test_metrics_list_checks_the_public_id_even_after_detail_matches(self):
         self.list_row['nid'] = '457'

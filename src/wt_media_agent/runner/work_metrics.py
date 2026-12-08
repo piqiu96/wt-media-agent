@@ -1,11 +1,13 @@
 """Bounded read-only metric polling. Cloud owns scheduling, scope and leases."""
 import logging
 from threading import Event
+from time import monotonic
 
 from wt_media_agent.clients.bilibili.metrics import MetricsError, read_metrics
 from wt_media_agent.runtime.agent_token import routing_user_id
 
 logger = logging.getLogger(__name__)
+_BAIDU_READ_BUDGET_SECONDS = 65  # Cloud leases for 90 s. Reserve time to close and report.
 
 
 class WorkMetricsLoop:
@@ -24,6 +26,7 @@ class WorkMetricsLoop:
         def current():
             return not self._stop.is_set() and self.agent_token.get() == token
 
+        deadline = monotonic() + _BAIDU_READ_BUDGET_SECONDS
         claim = self.cloud.claim_work_metrics(token, supported_platforms=self.supported_platforms)
         if claim is None:
             return
@@ -33,7 +36,7 @@ class WorkMetricsLoop:
         body = {key: claim[key] for key in ('lease_token', 'platform_work_id', 'platform_account_uid')}
         try:
             if claim.get('platform', 'bilibili') == 'baidu':
-                body['counts'] = self.baidu_collect(claim, current=current)
+                body['counts'] = self.baidu_collect(claim, current=current, deadline=deadline)
             else:
                 body['counts'] = self.collect(claim['platform_work_id'], claim['platform_account_uid'])
         except MetricsError as error:
