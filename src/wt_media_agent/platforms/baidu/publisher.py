@@ -61,6 +61,22 @@ def image_upload_file(source: Path) -> Path:
     return target
 
 
+def _processed_cover_url(response):
+    if not response.ok:
+        return None
+    try:
+        body = response.json()
+        result = body.get('ret') if isinstance(body, dict) and body.get('errno') == 0 else None
+        source = result.get('url') if isinstance(result, dict) else None
+        if isinstance(source, str):
+            parsed = urlsplit(source)
+            if parsed.scheme in ('http', 'https') and parsed.hostname:
+                return source
+    except ValueError:
+        pass
+    return None
+
+
 def accepted_receipt(capture, expected_description, scheduled_publish_at=None):
     """Read only this editor's one video publish response, never save/upload."""
     if not isinstance(capture, dict) or capture.get('count') != 1:
@@ -377,6 +393,8 @@ class BrowserPublisher:
                 and self.page.get_by_role('button', name='发布', exact=True).is_enabled(timeout=1000))
 
     def fill_fields(self, page, payload, *, stopped):
+        from playwright.sync_api import Error as PlaywrightError
+
         if payload.portrait_cover is None:
             raise PlatformFormError('confirmed portrait cover is missing')
         if self._ready or self._submitted:
@@ -427,33 +445,45 @@ class BrowserPublisher:
                 raise PublicationCoverPreviewUnavailable() from None
             self._record_failure(filename=f'cover-selection-{index}.png')
             self._check()
-            def selected_cover_processed(response):
-                url = urlsplit(response.url)
-                return (response.request.method == 'POST' and url.scheme == 'https'
+            def remember_request(request):
+                url = urlsplit(request.url)
+                if (request.method == 'POST' and url.scheme == 'https'
                         and url.netloc == 'baijiahao.baidu.com'
-                        and url.path == '/pcui/picture/processproxy')
-            with page.expect_response(selected_cover_processed, timeout=self.timeout * 1000) as processed:
-                dialog.get_by_role('button', name='确定', exact=True).click(timeout=5000)
-            response = processed.value
-            data = response.json() if response.ok else {}
-            result = data.get('ret') if isinstance(data, dict) and data.get('errno') == 0 else None
-            expected_source = result.get('url') if isinstance(result, dict) else None
-            if (not isinstance(expected_source, str)
-                    or urlsplit(expected_source).scheme not in ('https', 'http')
-                    or not urlsplit(expected_source).hostname):
-                raise PlatformFormError('selected cover upload was not confirmed')
-            self._wait(lambda: dialog.count() == 0, stage='cover_dialog_closed', cover_index=index)
+                        and url.path == '/pcui/picture/processproxy'):
+                    cover_requests.add(request)
+
+            cover_requests = set()
+            candidates = []
+
+            def remember_cover(response):
+                if response.request not in cover_requests:
+                    return
+                try:
+                    if uploaded_url := _processed_cover_url(response):
+                        candidates.append(uploaded_url)
+                except PlaywrightError:
+                    pass  # An aborted response cannot confirm a cover.
+
+            page.on('request', remember_request)
+            page.on('response', remember_cover)
             preview = cover_control.locator('img')
-            source_kind = preview.evaluate_all("(es) => es.length !== 1 ? 'missing_or_multiple' : es[0].src.startsWith('blob:') ? 'temporary' : es[0].src.startsWith('https://') || es[0].src.startsWith('http://') ? 'uploaded' : 'other'")
-            logger.info('baidu_publication_cover_preview cover_index=%s source_kind=%s', index, source_kind)
-            # Baidu first renders a local blob, then replaces it with the
-            # uploaded cover URL. Freeze only the decoded network image in this
-            # exact slot matching the selected upload response. Recommended images
-            # and temporary previews cannot confirm the selected local file.
-            # Missing images keep polling without hiding later stop signals.
-            value = self._wait(lambda: preview.evaluate_all(
-                '(es, expected) => es.length === 1 && es[0].src.replace(/^http:/, "https:") === expected.replace(/^http:/, "https:") && es[0].complete && es[0].naturalWidth > 0 ? es[0].src : null',
-                expected_source), stage='cover_preview_replaced', cover_index=index)
+            try:
+                dialog.get_by_role('button', name='确定', exact=True).click(timeout=5000)
+                self._wait(lambda: dialog.count() == 0, timeout=min(self.timeout, 20),
+                           stage='cover_dialog_closed', cover_index=index)
+                # A transient or unrelated response cannot confirm the selected
+                # image. Require a successful receipt matching this decoded slot.
+                value = self._wait(lambda: candidates and preview.evaluate_all(
+                    '''(es, expected) => {
+                        const normalize = src => src.replace(/^http:/, "https:");
+                        const img = es[0];
+                        return es.length === 1 && img.complete && img.naturalWidth > 0 &&
+                            expected.some(src => normalize(src) === normalize(img.src)) ? img.src : null;
+                    }''', candidates), timeout=min(self.timeout, 20),
+                    stage='cover_preview_replaced', cover_index=index)
+            finally:
+                page.remove_listener('response', remember_cover)
+                page.remove_listener('request', remember_request)
             self._covers.append(value)
             self._cover_images.append(self._cover_image(preview))
         self._scheduled_publish_at = payload.scheduled_publish_at

@@ -52,7 +52,7 @@ class BaiduMetricsCollector:
 
     def _read(self, endpoint, claim, require_current, deadline):
         try:
-            session = self.browser_session_factory(endpoint)
+            session = self.browser_session_factory(endpoint, connect_timeout_ms=_request_timeout(deadline, 30000))
         except ValueError:
             raise MetricsError('profile_unavailable') from None
         with session as browser:
@@ -60,7 +60,8 @@ class BaiduMetricsCollector:
             try:
                 require_current()
                 try:
-                    identity = self.identity_reader(endpoint, browser_context=page.context)
+                    identity = self.identity_reader(endpoint, browser_context=page.context,
+                                                    timeout_ms=_request_timeout(deadline, 15000))
                 except ValueError:
                     raise MetricsError('invalid_response') from None
                 if identity.get('login_status') == 'rate_limited':
@@ -75,16 +76,20 @@ class BaiduMetricsCollector:
                 page.close()
 
 
+def _request_timeout(deadline, maximum):
+    remaining = int((deadline - monotonic()) * 1000)
+    if remaining <= 0:
+        raise MetricsError('invalid_response')
+    return min(remaining, maximum)
+
+
 def _read_counts(page, claim, require_current, deadline):
     submission_id = claim['platform_submission_id']
 
     def fetch(url):
         require_current()
-        remaining = int((deadline - monotonic()) * 1000)
-        if remaining <= 0:
-            raise MetricsError('invalid_response')
         response = page.request.get(url, headers={'Referer': _CREATOR_REFERER}, max_redirects=0,
-                                    timeout=min(remaining, 15000))
+                                    timeout=_request_timeout(deadline, 15000))
         require_current()
         if response.status in (401, 403) or 300 <= response.status < 400:
             raise MetricsError('profile_unavailable')

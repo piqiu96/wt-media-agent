@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 
 class BrowserSession:
-    def __init__(self, endpoint, *, playwright_factory=None, close_page_on_exit=False):
+    def __init__(self, endpoint, *, playwright_factory=None, close_page_on_exit=False, connect_timeout_ms=30000):
         parsed = urlsplit('http://' + endpoint)
         if (parsed.hostname not in ('127.0.0.1', 'localhost', '::1') or not parsed.port
                 or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
@@ -12,6 +12,7 @@ class BrowserSession:
         self.endpoint = 'http://' + endpoint
         self._factory = playwright_factory
         self._close_page_on_exit = close_page_on_exit
+        self._connect_timeout_ms = connect_timeout_ms
         self._runtime = None
         self.page = None
 
@@ -28,7 +29,7 @@ class BrowserSession:
             playwright = manager.start()
             self._runtime = playwright
             browser = playwright.chromium.connect_over_cdp(
-                self.endpoint, is_local=True, timeout=30000)
+                self.endpoint, is_local=True, timeout=self._connect_timeout_ms)
             if len(browser.contexts) != 1:
                 raise RuntimeError('expected the existing BitBrowser default context')
             self.page = browser.contexts[0].new_page()

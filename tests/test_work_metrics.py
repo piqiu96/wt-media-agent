@@ -113,10 +113,12 @@ class BaiduMetricsTest(unittest.TestCase):
         before_open()
         return '127.0.0.1:9222'
 
-    def collect(self, *, current=lambda: True, deadline=float('inf')):
+    def collect(self, *, current=lambda: True, deadline=None):
+        from time import monotonic
+
         collector = BaiduMetricsCollector(self.bit, self.guard, browser_session_factory=self.browser,
                                          identity_reader=self.identity)
-        return collector(self.claim, current=current, deadline=deadline)
+        return collector(self.claim, current=current, deadline=monotonic() + 65 if deadline is None else deadline)
 
     def assert_failure(self, code):
         with self.assertRaises(MetricsError) as caught:
@@ -166,19 +168,24 @@ class BaiduMetricsTest(unittest.TestCase):
         clock = [100.0]
         loop_clock.side_effect = collector_clock.side_effect = lambda: clock[0]
         cloud = Mock()
-        cloud.claim_work_metrics.return_value = self.claim
         token = Mock()
         token.get.return_value = 'token'
         identity = self.identity.return_value
 
+        def claim(*_, **__):
+            clock[0] += 40
+            return self.claim
+
         def resolve_identity(*_, **__):
-            clock[0] += 64
+            clock[0] += 24
             return identity
 
+        cloud.claim_work_metrics.side_effect = claim
         self.identity.side_effect = resolve_identity
         collector = BaiduMetricsCollector(self.bit, self.guard, browser_session_factory=self.browser,
                                          identity_reader=self.identity)
         WorkMetricsLoop(cloud, token, baidu_collect=collector).tick()
+        self.browser.assert_called_once_with('127.0.0.1:9222', connect_timeout_ms=25000)
         self.assertEqual(self.page.request.get.call_count, 2)
         self.assertEqual(self.page.request.get.call_args.kwargs['timeout'], 1000)
         self.bit.close_profile_verified.assert_called_once()
@@ -191,7 +198,7 @@ class BaiduMetricsTest(unittest.TestCase):
         self.assertEqual(query, {'currentPage': ['1'], 'pageSize': ['10'], 'type': ['video'],
                                  'search': ['confirmed video']})
         self.assertEqual(stats_call.kwargs['max_redirects'], 0)
-        self.identity.assert_called_once_with('127.0.0.1:9222', browser_context=self.page.context)
+        self.identity.assert_called_once_with('127.0.0.1:9222', browser_context=self.page.context, timeout_ms=15000)
         self.page.close.assert_called_once_with()
         self.bit.close_profile_verified.assert_called_once_with('profile-a', '127.0.0.1:9222', owned_only=True)
 
