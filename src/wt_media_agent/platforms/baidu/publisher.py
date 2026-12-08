@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.publish import (
-    PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublicationInputError,
+    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublicationInputError,
     PublishControl, PublishPayload, PublishReceipt,
 )
 from wt_media_agent.runtime.constants import PublishMethod
@@ -231,6 +231,8 @@ class BrowserPublisher:
             raise
 
     def _fill_form(self, page, payload, *, stopped, replace_matching_draft=False, on_activity=None):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
         if self.page is not None:
             raise PlatformFormError('form preparation cannot be replayed')
         self.page, self._stopped = page, stopped
@@ -267,13 +269,20 @@ class BrowserPublisher:
         self._check()
         # Wait for the portal's actual placement and hit target. Visibility
         # alone can precede placement; auto-scrolling then dismisses the menu.
-        self._wait(lambda: video_entry.evaluate("""e => {
+        try:
+            self._wait(lambda: video_entry.evaluate("""e => {
             const r=e.getBoundingClientRect();
             if(r.width<=0 || r.height<=0 || r.left<0 || r.top<0 || r.right>innerWidth || r.bottom>innerHeight) return false;
             const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
             return hit===e || e.contains(hit);
-        }"""),timeout=min(self.timeout,15),stage='video_entry_ready')
-        video_entry.click(timeout=15000)
+            }""", timeout=1000), timeout=min(self.timeout, 15), stage='video_entry_ready')
+            self._check()
+            video_entry.click(timeout=5000)
+        except (_EditorWaitTimeout, PlaywrightTimeout):
+            # The hover menu can dismiss itself during the pointer move.
+            # The observed video editor route uses the same identity and draft guards.
+            if self._check() == '/builder/rc/home':
+                page.goto('https://baijiahao.baidu.com/builder/rc/edit?type=videoV2', wait_until='domcontentloaded')
         self._wait(lambda: self._check() == '/builder/rc/edit'
                    and page.locator('input[type=file][accept*=".mp4"]').count())
         editor = page.locator('[contenteditable=true]')
@@ -286,8 +295,7 @@ class BrowserPublisher:
             logger.info('baidu_publication_restored_editor replacement_allowed=%s editor_count=%s description_matches=%s',
                         replace_matching_draft is True, editor.count(), description_matches)
             if replace_matching_draft is not True or not description_matches:
-                self._record_failure()
-                raise PlatformFormError('new editor unexpectedly contains a prior video')
+                raise ExistingPublicationDraft('new editor unexpectedly contains a prior video')
             prior_sources = page.locator('video').evaluate_all('(es) => es.map(e => e.currentSrc || e.src).filter(Boolean)')
             if not prior_sources:
                 raise PlatformFormError('restored video cannot be identified for replacement')

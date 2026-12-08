@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher, BrowserPublisher, PlatformFormError
 from wt_media_agent.platforms.publish import (
-    PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublishControl, PublishPayload,
+    ExistingPublicationDraft, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublishControl, PublishPayload,
     parse_scheduled_publish_at,
 )
 from wt_media_agent.services.browser.session import BrowserSession
@@ -71,7 +71,9 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             request=route.request
             if request.url=='https://baijiahao.baidu.com/builder/rc/home':
                 route.fulfill(content_type='text/html',body=self.home)
-            elif request.url=='https://baijiahao.baidu.com/builder/rc/edit':
+            elif request.url in (
+                    'https://baijiahao.baidu.com/builder/rc/edit',
+                    'https://baijiahao.baidu.com/builder/rc/edit?type=videoV2'):
                 route.fulfill(content_type='text/html',body=FIXTURE)
             elif request.url == 'https://baijiahao.baidu.com/materialui/video/compuploadvideo':
                 route.fulfill(content_type='application/json',body='{"error_code":0,"mediaId":"fixture-new-video"}')
@@ -537,6 +539,18 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertTrue(self.page.url.endswith('/builder/rc/home'))
         self.assertEqual(self.external,[])
 
+    def test_editor_route_is_used_when_popup_disappears_during_pointer_move(self):
+        self.home = '''<meta charset="utf-8">
+        <div id="home-publish-btn" style="width:40px;height:40px" onmouseenter="popup.hidden=false">＋</div>
+        <div id="popup" class="cheetah-popover-inner" hidden style="position:absolute;top:90px">
+          <a href="/builder/rc/edit" onmousemove="this.closest('div').hidden=true">发布视频</a>
+        </div>'''
+        self.publisher.timeout = 2
+        self.publisher.fill_form(self.page, self.payload, stopped=lambda: False)
+        self.assertTrue(self.page.url.endswith('/builder/rc/edit?type=videoV2'))
+        self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
+        self.assertEqual(self.publish_posts, [])
+
     def test_delayed_portrait_preview_uses_poll_budget_instead_of_action_timeout(self):
         self.page.evaluate('window.fixtureDelayedPortrait=true')
         self.page.set_default_timeout(200)
@@ -635,7 +649,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
 
     def test_recovered_editor_is_preserved_without_reupload_or_submit(self):
         self.page.add_init_script('window.fixtureRestoreEditor=true')
-        with self.assertRaisesRegex(PlatformFormError,'prior video'):
+        with self.assertRaisesRegex(ExistingPublicationDraft,'prior video'):
             self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
         self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
         self.assertEqual(self.page.locator('[contenteditable]').inner_text(),'default filename')
@@ -651,7 +665,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
 
     def test_matching_text_without_explicit_prior_attempt_proof_is_preserved(self):
         self.page.add_init_script("window.fixtureRestoreEditor=true;window.fixtureMatchingDraft=true")
-        with self.assertRaisesRegex(PlatformFormError,'prior video'):
+        with self.assertRaisesRegex(ExistingPublicationDraft,'prior video'):
             self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
         self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
