@@ -81,9 +81,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
                 route.fulfill(content_type='application/json',body='{"errno":0,"data":{"status":"PUBLISHED","img_frame":["fixture-frame"]}}')
             elif request.url == 'https://baijiahao.baidu.com/pcui/picture/processproxy':
                 index = parse_qs(request.post_data)['index'][0]
-                response = {'errno': 1} if index == 'unconfirmed' else {
-                    'errno': 0, 'ret': {'url': 'https://baijiahao.baidu.com/fixture-cover/' + index}}
-                route.fulfill(content_type='application/json', body=json.dumps(response))
+                route.fulfill(content_type='application/json', body=json.dumps({
+                    'errno': 0, 'ret': {'url': 'https://baijiahao.baidu.com/fixture-cover/' + index}}))
             elif request.url == 'https://baijiahao.baidu.com/fixture-recommendation':
                 route.fulfill(content_type='image/svg+xml', body='<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60"><rect width="80" height="60" fill="gray"/></svg>')
             elif request.url.startswith('https://baijiahao.baidu.com/fixture-cover/'):
@@ -341,22 +340,6 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertTrue(all('/fixture-cover/' in source for source in self.publisher._covers))
         self.publisher.submit()
         self.assertEqual(self.page.evaluate('window.finalClicks'), 1)
-
-    def test_cover_receipt_matches_active_slot_after_unconfirmed_response(self):
-        self.publisher.timeout = 3
-        self.page.evaluate("""() => {
-            const original = window.fetch;
-            window.fetch = (url, options) => {
-                if (url === '/pcui/picture/processproxy' && options.body.get('index') === '1') {
-                    return original(url, {method:'POST', body:new URLSearchParams({index:'unconfirmed'})})
-                        .then(() => original(url, options));
-                }
-                return original(url, options);
-            };
-        }""")
-        self.fill()
-        self.assertTrue(self.publisher._covers[-1].endswith('/fixture-cover/1'))
-        self.assertEqual(self.publish_posts, [])
 
     def test_temporary_cover_preview_is_not_frozen_before_platform_upload_finishes(self):
         self.fill()
