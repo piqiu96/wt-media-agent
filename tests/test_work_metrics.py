@@ -98,8 +98,15 @@ class BaiduMetricsTest(unittest.TestCase):
         self.response = self.page.request.get.return_value
         self.response.status = 200
         self.row = {'id': '123', 'nid': '456', 'status': 'publish', 'is_published': 1,
-                    'play_count': 0, 'like_count': 2, 'comment_count': 3}
+                    'title': 'confirmed video'}
+        self.list_row = {'id': '123', 'article_id': '123', 'nid': '456', 'type': 'video',
+                         'status': 'publish', 'is_published': 1, 'read_amount': 0,
+                         'like_amount': 2, 'collection_amount': 1, 'comment_amount': 3}
         self.response.json.return_value = {'errno': 0, 'data': self.row}
+        self.stats = Mock(status=200)
+        self.stats.json.return_value = {'errno': 0, 'data': {'list': [self.list_row],
+                                         'page': {'currentPage': 1, 'totalPage': 1}}}
+        self.page.request.get.side_effect = (lambda url, **_: self.stats if '/article/lists?' in url else self.response)
 
     def open_profile(self, profile_id, *, before_open):
         self.assertEqual(profile_id, 'profile-a')
@@ -141,7 +148,7 @@ class BaiduMetricsTest(unittest.TestCase):
         cloud.claim_work_metrics.assert_called_once_with('token', supported_platforms=['bilibili', 'baidu'])
         cloud.report_work_metrics.assert_called_once_with('token', '16', {
             'lease_token': 'a' * 64, 'platform_work_id': '456', 'platform_account_uid': '9',
-            'counts': {'view': 0, 'like': 2, 'reply': 3}})
+            'counts': {'view': 0, 'like': 2, 'favorite': 1, 'reply': 3}})
 
     def test_reads_only_the_exact_submission_with_owned_browser_cleanup(self):
         def close(*_, **__):
@@ -150,10 +157,16 @@ class BaiduMetricsTest(unittest.TestCase):
             return True
 
         self.bit.close_profile_verified.side_effect = close
-        self.assertEqual(self.collect(), {'view': 0, 'like': 2, 'reply': 3})
-        self.assertEqual(self.page.request.get.call_args.args, (
+        self.assertEqual(self.collect(), {'view': 0, 'like': 2, 'favorite': 1, 'reply': 3})
+        self.assertEqual(self.page.request.get.call_args_list[0].args, (
             'https://baijiahao.baidu.com/pcui/article/auditinfodetail?article_id=123',))
-        self.assertEqual(self.page.request.get.call_args.kwargs['max_redirects'], 0)
+        from urllib.parse import parse_qs, urlsplit
+
+        stats_call = self.page.request.get.call_args
+        query = parse_qs(urlsplit(stats_call.args[0]).query)
+        self.assertEqual(query, {'currentPage': ['1'], 'pageSize': ['10'], 'type': ['video'],
+                                 'search': ['confirmed video']})
+        self.assertEqual(stats_call.kwargs['max_redirects'], 0)
         self.identity.assert_called_once_with('127.0.0.1:9222', browser_context=self.page.context)
         self.page.close.assert_called_once_with()
         self.bit.close_profile_verified.assert_called_once_with('profile-a', '127.0.0.1:9222', owned_only=True)
@@ -189,10 +202,22 @@ class BaiduMetricsTest(unittest.TestCase):
     def test_missing_or_malformed_counts_do_not_become_zero(self):
         for value in (None, True, -1, 9007199254740992, '0'):
             with self.subTest(value=value):
-                self.row['like_count'] = value
+                self.list_row['like_amount'] = value
                 self.assert_failure('invalid_response')
-        del self.row['like_count'], self.row['play_count']
+        del self.list_row['like_amount'], self.list_row['read_amount']
         self.assert_failure('invalid_response')
+
+    def test_same_title_uses_exact_submission_and_public_work_on_later_page(self):
+        first = {'errno': 0, 'data': {'list': [dict(self.list_row, id='124', article_id='124')],
+                                      'page': {'currentPage': 1, 'totalPage': 2}}}
+        second = {'errno': 0, 'data': {'list': [self.list_row], 'page': {'currentPage': 2, 'totalPage': 2}}}
+        self.stats.json.side_effect = [first, second]
+        self.assertEqual(self.collect()['view'], 0)
+        self.assertIn('currentPage=2', self.page.request.get.call_args.args[0])
+
+    def test_metrics_list_checks_the_public_id_even_after_detail_matches(self):
+        self.list_row['nid'] = '457'
+        self.assert_failure('identity_mismatch')
 
     def test_rate_limits_and_failed_login_do_not_mark_work_unavailable(self):
         self.identity.return_value['login_status'] = 'expired'

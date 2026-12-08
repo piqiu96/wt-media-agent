@@ -1,4 +1,6 @@
 """Collect counters for an exact Baidu submission through its bound Profile."""
+from urllib.parse import urlencode, urlsplit
+
 from wt_media_agent.clients.baidu.publication import (
     BaiduPublicationApiError, BaiduPublicationRateLimited, read_submission,
 )
@@ -7,7 +9,9 @@ from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.services.browser.session import BrowserSession, ProfileReadSession
 
 _CREATOR_REFERER = 'https://baijiahao.baidu.com/builder/rc/content'
-_COUNTERS = {'view': 'play_count', 'like': 'like_count', 'favorite': 'collect_count', 'reply': 'comment_count'}
+_COUNTERS = {'view': 'read_amount', 'like': 'like_amount', 'favorite': 'collection_amount',
+             'reply': 'comment_amount'}
+_MAX_SEARCH_PAGES = 5
 
 
 class BaiduMetricsCollector:
@@ -64,23 +68,27 @@ class BaiduMetricsCollector:
                 if identity.get('platform_account_id') != claim['platform_account_uid']:
                     raise MetricsError('identity_mismatch')
                 require_current()
-                return _read_counts(page, claim)
+                return _read_counts(page, claim, require_current)
             finally:
                 page.close()
 
 
-def _read_counts(page, claim):
+def _read_counts(page, claim, require_current):
     submission_id = claim['platform_submission_id']
 
     def fetch(url):
+        require_current()
         response = page.request.get(url, headers={'Referer': _CREATOR_REFERER}, max_redirects=0, timeout=15000)
+        require_current()
         if response.status in (401, 403) or 300 <= response.status < 400:
             raise MetricsError('profile_unavailable')
+        if response.status == 429:
+            raise MetricsError('rate_limited')
         try:
             body = response.json() if response.status == 200 else None
         except ValueError:
             raise MetricsError('invalid_response') from None
-        if isinstance(body, dict) and type(body.get('errno')) is int and body['errno'] == 0:
+        if urlsplit(url).path == '/pcui/article/auditinfodetail' and isinstance(body, dict) and type(body.get('errno')) is int and body['errno'] == 0:
             row = body.get('data')
             if isinstance(row, dict) and 'id' in row and row['id'] != submission_id:
                 raise MetricsError('identity_mismatch')
@@ -99,7 +107,38 @@ def _read_counts(page, claim):
         raise MetricsError('identity_mismatch')
     if row.get('status') != 'publish' or type(row.get('is_published')) is not int or row['is_published'] != 1:
         raise MetricsError('invalid_response')
-    counts = {metric: row[field] for metric, field in _COUNTERS.items() if field in row}
+    title = row.get('title')
+    if not isinstance(title, str) or not title.strip() or len(title) > 255:
+        raise MetricsError('invalid_response')
+    stats = _read_metrics_row(fetch, title, submission_id, claim['platform_work_id'])
+    counts = {metric: stats[field] for metric, field in _COUNTERS.items() if field in stats}
     if 'view' not in counts or any(type(n) is not int or not 0 <= n <= 9007199254740991 for n in counts.values()):
         raise MetricsError('invalid_response')
     return counts
+
+
+def _read_metrics_row(fetch, title, submission_id, work_id):
+    # 标题用于搜索，原投稿 ID 与公开作品 ID 共同确认指标归属。
+    for number in range(1, _MAX_SEARCH_PAGES + 1):
+        query = urlencode({'currentPage': number, 'pageSize': 10, 'type': 'video', 'search': title})
+        response = fetch('https://baijiahao.baidu.com/pcui/article/lists?' + query)
+        body = response.get('json')
+        if (response.get('status') != 200 or not isinstance(body, dict)
+                or type(body.get('errno')) is not int or body['errno'] != 0):
+            break
+        data = body.get('data')
+        if not isinstance(data, dict) or not isinstance(data.get('list'), list):
+            break
+        matches = [row for row in data['list'] if isinstance(row, dict) and row.get('id') == submission_id]
+        if matches:
+            row = matches[0]
+            if len(matches) != 1 or row.get('article_id') != submission_id or row.get('nid') != work_id:
+                raise MetricsError('identity_mismatch')
+            if row.get('type') != 'video' or row.get('status') != 'publish' or type(row.get('is_published')) is not int or row['is_published'] != 1:
+                break
+            return row
+        page = data.get('page')
+        if (not isinstance(page, dict) or page.get('currentPage') != number
+                or type(page.get('totalPage')) is not int or page['totalPage'] <= number):
+            break
+    raise MetricsError('invalid_response')
