@@ -60,7 +60,7 @@ class Preparation:
 class Platform:
     def __init__(self,journal,ident): self.journal=journal;self.ident=ident;self.fills=0;self.clicks=0;self.fail_click=False
     def protect_scene(self,page): pass
-    def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
+    def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual_draft_help=False):
         self.fills+=1
         self.replace_matching_draft=replace_matching_draft
         if on_activity is not None:
@@ -147,6 +147,56 @@ class PublicationJobTests(unittest.TestCase):
         self.cloud.resolved = True
         self.job.recover('token', self.i.user_id)
         self.assertFalse(self.j.profile_in_use(self.i.bit_profile_id))
+
+    def test_manual_baidu_attempt_parks_before_upload_then_hands_off(self):
+        self.prepare_manual_attempt()
+        entered, shown = Event(), Event()
+        results = []
+        self.session.page.bring_to_front = Mock()
+        self.session.retain_page = Mock()
+        self.bit.close_profile_verified = Mock()
+        self.bit.publication_scene_is_closed = Mock(return_value=False)
+        fill = self.platform.fill_form
+
+        def resolve_restored_draft(page, payload, **options):
+            self.assertTrue(options['manual_draft_help'])
+            entered.set()
+            options['wait_for_human'](shown.set)
+            fill(page, payload, **options)
+
+        self.platform.fill_form = resolve_restored_draft
+        report = self.cloud.report_publication
+
+        def manual_report(token, task, operation, packet):
+            reply = report(token, task, operation, packet)
+            if operation == 'report' and packet.get('stage') == 'submitting':
+                return {'stop_requested': False, 'allow_submit': False, 'allow_manual_handoff': True}
+            return reply
+
+        self.cloud.report_publication = manual_report
+        self.cloud.publication_human = lambda token, task, attempt, revision, *, resume, capacity: {
+            'attempt_id': attempt, 'stop_requested': False, 'allow_submit': False,
+            'task_status': 'running' if resume else 'awaiting_human', 'scene_parked': not resume,
+        }
+        worker = Thread(target=lambda: results.append(self.run_job()), daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(2))
+        for _ in range(100):
+            try:
+                self.job.handle_human_action('memory-only-token', self.i.user_id, self.i.task_id, self.i.attempt_id, '5', resume=False)
+                break
+            except JournalConflict:
+                Event().wait(.01)
+        self.assertTrue(shown.wait(2))
+        self.assertEqual(self.platform.fills, 0)
+        self.bit.close_profile_verified.assert_not_called()
+        self.job.handle_human_action('memory-only-token', self.i.user_id, self.i.task_id, self.i.attempt_id, '5', resume=True)
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results[0]['error_code'], 'MANUAL_SUBMISSION_PENDING')
+        self.assertEqual((self.platform.fills, self.platform.clicks), (1, 0))
+        self.session.retain_page.assert_called_once()
+        self.bit.close_profile_verified.assert_not_called()
 
     def test_manual_does_not_hand_off_when_completion_ack_is_lost(self):
         self.prepare_manual_attempt()
@@ -308,7 +358,7 @@ class PublicationJobTests(unittest.TestCase):
     def test_human_scene_continues_same_stack_and_rechecks_cloud_without_refill(self):
         entered, shown, result = Event(), Event(), []
         original_fill = self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
+        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual_draft_help=False):
             original_fill(page,payload,stopped=stopped,replace_matching_draft=replace_matching_draft)
             entered.set()
             wait_for_human(shown.set)
@@ -346,7 +396,7 @@ class PublicationJobTests(unittest.TestCase):
 
     def test_human_continuation_rechecks_changed_account_before_submit(self):
         original_fill=self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
+        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual_draft_help=False):
             original_fill(page,payload,stopped=stopped)
             wait_for_human(lambda:None)
         self.platform.fill_form=fill
@@ -753,7 +803,7 @@ class PublicationJobTests(unittest.TestCase):
             return value
         self.cloud.report_publication = observed_report
         fill = self.platform.fill_form
-        def wait_for_keepalive(page, payload, *, stopped, replace_matching_draft=False,wait_for_human=None,on_activity=None):
+        def wait_for_keepalive(page, payload, *, stopped, replace_matching_draft=False,wait_for_human=None,on_activity=None,manual_draft_help=False):
             fill(page, payload, stopped=stopped, on_activity=on_activity)
             self.assertTrue(pulsed.wait(2), 'upload did not receive a keepalive')
         self.platform.fill_form = wait_for_keepalive

@@ -136,6 +136,14 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('.select-wrap').all_text_contents(), ['01月05日', '23点', '55分'])
         self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
 
+    def test_schedule_preflight_preserves_unmatched_topics_and_does_not_publish(self):
+        self.page.evaluate('window.fixtureTopicsBeforeSchedule=true')
+        self.fill_scheduled()
+        self.assertEqual(self.page.locator('[contenteditable]').inner_text(), '确认描述 #测试话题')
+        self.assertEqual(self.page.locator('.select-wrap').all_text_contents(), ['12月10日', '13点', '30分'])
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        self.assertEqual(self.publish_posts, [])
+
     def test_scheduled_form_confirms_only_the_dialog_and_sends_the_frozen_timer(self):
         self.fill_scheduled()
         controls = self.page.locator('.select-wrap')
@@ -675,6 +683,26 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
         self.assertEqual(self.page.locator('[contenteditable]').inner_text(),'default filename')
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
+
+    def test_manual_draft_conflict_waits_for_blank_editor_on_same_page(self):
+        self.page.add_init_script('window.fixtureRestoreEditor = !sessionStorage.getItem("discarded-test-draft")')
+        waits = []
+
+        def resolve_draft(show):
+            waits.append(self.page.url)
+            show()
+            self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
+            self.assertEqual(self.page.locator('[contenteditable]').inner_text(), 'default filename')
+            if len(waits) == 2:
+                self.page.evaluate('sessionStorage.setItem("discarded-test-draft", "1")')
+                self.page.reload(wait_until='domcontentloaded')
+
+        self.publisher.fill_form(self.page, self.payload, stopped=lambda: False,
+                                 wait_for_human=resolve_draft, manual_draft_help=True)
+        self.assertEqual(waits, ['https://baijiahao.baidu.com/builder/rc/edit'] * 2)
+        self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
+        self.assertEqual(self.cover_processes, ['0', '1'])
+        self.assertEqual(self.publish_posts, [])
 
     def test_matching_unsubmitted_draft_replaces_current_video_without_adding_another(self):
         self.page.add_init_script("window.fixtureRestoreEditor=true;window.fixtureMatchingDraft=true")

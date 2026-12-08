@@ -222,15 +222,18 @@ class BrowserPublisher:
                             stage, cover_index, type(error).__name__)
             raise
 
-    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None, on_activity=None):
+    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None,
+                  on_activity=None, manual_draft_help=False):
         self._wait_for_human = wait_for_human
         try:
-            self._fill_form(page, payload, stopped=stopped, replace_matching_draft=replace_matching_draft, on_activity=on_activity)
+            self._fill_form(page, payload, stopped=stopped, replace_matching_draft=replace_matching_draft,
+                            on_activity=on_activity, manual_draft_help=manual_draft_help)
         except Exception:
             self._record_failure()
             raise
 
-    def _fill_form(self, page, payload, *, stopped, replace_matching_draft=False, on_activity=None):
+    def _fill_form(self, page, payload, *, stopped, replace_matching_draft=False,
+                   on_activity=None, manual_draft_help=False):
         from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
         if self.page is not None:
@@ -283,8 +286,8 @@ class BrowserPublisher:
             # The observed video editor route uses the same identity and draft guards.
             if self._check() == '/builder/rc/home':
                 page.goto('https://baijiahao.baidu.com/builder/rc/edit?type=videoV2', wait_until='domcontentloaded')
-        self._wait(lambda: self._check() == '/builder/rc/edit'
-                   and page.locator('input[type=file][accept*=".mp4"]').count())
+        video_input = page.locator('input[type=file][accept*=".mp4"]')
+        self._wait(lambda: self._check() == '/builder/rc/edit' and video_input.count())
         editor = page.locator('[contenteditable=true]')
         prior_sources = None
         if editor.count():
@@ -295,12 +298,20 @@ class BrowserPublisher:
             logger.info('baidu_publication_restored_editor replacement_allowed=%s editor_count=%s description_matches=%s',
                         replace_matching_draft is True, editor.count(), description_matches)
             if replace_matching_draft is not True or not description_matches:
-                raise ExistingPublicationDraft('new editor unexpectedly contains a prior video')
-            prior_sources = page.locator('video').evaluate_all('(es) => es.map(e => e.currentSrc || e.src).filter(Boolean)')
-            if not prior_sources:
-                raise PlatformFormError('restored video cannot be identified for replacement')
+                if not manual_draft_help or self._wait_for_human is None:
+                    raise ExistingPublicationDraft('new editor unexpectedly contains a prior video')
+                # 人工处理后必须回到同一页面的空白投稿表单才可上传。
+                blank_uploader = page.get_by_role('button', name='上传视频', exact=True)
+                while True:
+                    self._wait_for_human(page.bring_to_front)
+                    if (self._check() == '/builder/rc/edit' and not editor.count()
+                            and video_input.count() == 1 and blank_uploader.is_visible()):
+                        break
+            else:
+                prior_sources = page.locator('video').evaluate_all('(es) => es.map(e => e.currentSrc || e.src).filter(Boolean)')
+                if not prior_sources:
+                    raise PlatformFormError('restored video cannot be identified for replacement')
         self._check()
-        video_input = page.locator('input[type=file][accept*=".mp4"]')
         if prior_sources is not None:
             # The restored editor exposes both Replace and Add-video inputs.
             # Select this video's action, never the separate .cover-add input.
@@ -475,6 +486,10 @@ class BrowserPublisher:
     def _schedule_controls(self):
         return self._schedule_dialog().locator('div.select-wrap:visible')
 
+    def _topic_confirmation(self):
+        return self.page.locator('[role=dialog]:visible').filter(
+            has=self.page.get_by_text('作品描述中存在未匹配的话题/@内容', exact=True))
+
     def _schedule_options(self):
         scheduled = self._scheduled_publish_at
         return (re.compile(rf'^0?{scheduled.month}月0?{scheduled.day}日$'),
@@ -489,6 +504,12 @@ class BrowserPublisher:
         controls = self._schedule_controls()
         if controls.count() == 0:
             toggle.click(timeout=5000)
+            confirmation = self._topic_confirmation()
+            self._wait(lambda: controls.count() == 3 or confirmation.count() == 1, timeout=5)
+            if confirmation.count() == 1:
+                # 打开预约面板也可能触发话题确认。保留冻结文案，投稿拦截仍生效。
+                self._check()
+                confirmation.get_by_role('button', name='不处理', exact=True).click(timeout=5000)
         self._wait(lambda: controls.count() == 3, timeout=5)
         for index, value in enumerate(self._schedule_options()):
             self._check()
@@ -714,8 +735,7 @@ class BrowserPublisher:
         self._assert_form()
         self._submitted = True
         self._submit_button().click(timeout=5000)
-        confirmation = self.page.locator('[role=dialog]:visible').filter(
-            has=self.page.get_by_text('作品描述中存在未匹配的话题/@内容', exact=True))
+        confirmation = self._topic_confirmation()
         self._wait(lambda: self._scheduled_post_rejected or self._capture['count'] or confirmation.count() == 1,
                    timeout=15)
         self._assert_scheduled_post_not_rejected()
@@ -816,7 +836,7 @@ class BaiduPublisher:
             implementation.fill_form(session.page, payload, stopped=control.stopped,
                                      replace_matching_draft=control.replace_matching_draft,
                                      wait_for_human=human if control.wait_for_human is not None else None,
-                                     on_activity=control.on_activity)
+                                     on_activity=control.on_activity, manual_draft_help=not control.auto_submit)
             control.check_stopped()
             self._verify_identity(payload.platform_uid, page=session.page)
             control.check_stopped()

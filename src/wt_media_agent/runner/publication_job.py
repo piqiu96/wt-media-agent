@@ -311,7 +311,8 @@ class PublicationJob:
                     portrait_cover=prepared.portrait_cover, space_cover=getattr(prepared, 'space_cover', None),
                     scheduled_publish_at=scheduled),
                 PublishControl(stopped=should_stop, on_prepared=on_prepared, before_submit=before_submit,
-                    replace_matching_draft=replace_draft, wait_for_human=None if prepared.headless or manual else wait_for_human,
+                    replace_matching_draft=replace_draft,
+                    wait_for_human=None if prepared.headless or (manual and claim['task']['platform'] != 'baidu') else wait_for_human,
                     on_tag_skipped=tag_skipped, on_activity=report_activity, auto_submit=not manual),
                 method=PublishMethod.BROWSER)
             if manual:

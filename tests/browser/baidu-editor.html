@@ -1,6 +1,6 @@
 <!doctype html><meta charset="utf-8"><title>Isolated controls — not platform acceptance</title>
 <style>body{margin:30px;font:16px sans-serif}button,input{margin:12px;padding:10px}[role=dialog]{position:fixed;inset:10%;background:white;border:2px solid gray;padding:30px;z-index:10}[contenteditable]{border:1px solid #ccc;min-height:70px}img{width:80px;height:60px}input[type=file]{display:none}.covers{display:flex;gap:20px;margin:20px}</style>
-<div id="cover-tabs-container"><input type="file" accept=".mp4"></div><div id="mount"></div>
+<div id="cover-tabs-container"><input type="file" accept=".mp4"><button type="button">上传视频</button></div><div id="mount"></div>
 <script>
 window.finalClicks=0;
 window.fixtureEditor=()=>{
@@ -24,7 +24,7 @@ window.fixtureEditor=()=>{
   if(window.fixtureConfirmTopics){if(scheduled)schedule.hidden=true;let d=dialog();d.innerHTML='<div>作品描述中存在未匹配的话题/@内容</div><button>不处理</button><button>自动匹配</button>';if(window.fixtureChangeTopicsText)document.querySelector('[contenteditable]').innerText='unexpected edit';d.querySelector('button').onclick=()=>{d.remove();publish()}}else publish();
  };
  document.querySelector('#final').onclick=()=>submit(false);
- document.querySelector('.op-btn-outter-content button').onclick=()=>{
+ const openSchedule=()=>{
   schedule.hidden=false;
   schedule.setAttribute('role','dialog');
   schedule.innerHTML='<h2>定时发文</h2><button type="button">取消</button><button type="button" id="schedule-submit">定时发布</button>';
@@ -64,6 +64,12 @@ window.fixtureEditor=()=>{
    };
    schedule.append(control);
   });
+ };
+ document.querySelector('.op-btn-outter-content button').onclick=()=>{
+  if(!window.fixtureTopicsBeforeSchedule){openSchedule();return}
+  const d=dialog();
+  d.innerHTML='<div>作品描述中存在未匹配的话题/@内容</div><button>不处理</button><button>自动匹配</button>';
+  d.querySelector('button').onclick=()=>{d.remove();openSchedule()};
  };
  const blank='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60"><rect width="80" height="60" fill="gray"/></svg>');document.querySelectorAll('.covers img').forEach(e=>e.src=blank);
  function dialog(){const d=document.createElement('div');d.setAttribute('role','dialog');document.querySelector('#dialogs').append(d);return d}
@@ -121,6 +127,6 @@ if(window.fixtureRestoreEditor){
  add.querySelector('input').onchange=e=>window.addedVideoSize=e.target.files[0].size;
  root.replaceChildren(current,add);
 }
-document.querySelector('input[accept=".mp4"]').onchange=e=>{window.selectedVideoSize=e.target.files[0].size;window.fixtureEditor();fetch('/materialui/video/compuploadvideo',{method:'POST',body:'fixture upload'}).then(()=>new Promise(resolve=>setTimeout(resolve,window.fixtureVideoProcessingDelayed?150:0))).then(()=>fetch('/pcui/video/process',{method:'POST',body:new URLSearchParams({mediaId:'fixture-new-video'})})).then(()=>{window.fixtureVideoProcessed=true;document.querySelectorAll('[data-testid=cover-preview], [data-testid=select-cover]').forEach((cover,index)=>{cover.setAttribute('data-testid','cover-preview');let image=cover.querySelector('img');if(!image){cover.textContent='';image=document.createElement('img');cover.append(image)}image.src='https://baijiahao.baidu.com/fixture-cover/initial-'+index})});if(window.fixtureUploadStalled)document.querySelector('#cover-tabs-container').insertAdjacentHTML('beforeend','<p>上传中 25%</p>')};
+document.querySelector('input[accept=".mp4"]').onchange=e=>{document.querySelector('#cover-tabs-container button')?.remove();window.selectedVideoSize=e.target.files[0].size;window.fixtureEditor();fetch('/materialui/video/compuploadvideo',{method:'POST',body:'fixture upload'}).then(()=>new Promise(resolve=>setTimeout(resolve,window.fixtureVideoProcessingDelayed?150:0))).then(()=>fetch('/pcui/video/process',{method:'POST',body:new URLSearchParams({mediaId:'fixture-new-video'})})).then(()=>{window.fixtureVideoProcessed=true;document.querySelectorAll('[data-testid=cover-preview], [data-testid=select-cover]').forEach((cover,index)=>{cover.setAttribute('data-testid','cover-preview');let image=cover.querySelector('img');if(!image){cover.textContent='';image=document.createElement('img');cover.append(image)}image.src='https://baijiahao.baidu.com/fixture-cover/initial-'+index})});if(window.fixtureUploadStalled)document.querySelector('#cover-tabs-container').insertAdjacentHTML('beforeend','<p>上传中 25%</p>')};
 if(window.fixtureRestoreEditor)window.fixtureEditor();
 </script>
