@@ -74,6 +74,21 @@ class BaiduPublicationCheckerTests(unittest.TestCase):
         self.client.read_work_url.assert_called_once_with(PREVIEW, '456')
         self.browser.assert_not_called()
 
+    def test_approved_scheduled_submission_stays_in_review_until_public(self):
+        self.row.update(status='pre_publish', is_published=1, timer_time=1796719800,
+                        publish_at='2026-12-08 15:52:13')
+
+        result = self.checker.check(self.reference, self.control(fallback=False))
+
+        self.assertEqual((result.conclusion, result.lookup_result), ('reviewing', 'found'))
+        self.assertEqual(result.submission_id, '123')
+        self.assertEqual(result.target_url, PREVIEW)
+        self.assertEqual(result.work_id, '')
+        self.assertEqual(result.work_url, '')
+        self.assertIsNone(result.published_at)
+        self.client.read_work_url.assert_not_called()
+        self.browser.assert_not_called()
+
     def test_foreign_uid_blocks_before_submission_query(self):
         self.client.read_identity.return_value['platform_account_id'] = '10'
         self.assertEqual(self.checker.check(self.reference, self.control()).lookup_result, 'blocked')
