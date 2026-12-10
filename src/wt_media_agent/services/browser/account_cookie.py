@@ -5,7 +5,12 @@ import json
 import math
 from . import cdp
 
-DOMAINS = {'bilibili': ('bilibili.com', 'biliapi.net', 'biliapi.com'), 'baidu': ('baidu.com',), 'douyin': ('douyin.com',)}
+DOMAINS = {
+    'bilibili': ('bilibili.com', 'biliapi.net', 'biliapi.com'),
+    'baidu': ('baidu.com',),
+    'xhs': ('xiaohongshu.com', 'xhscdn.com'),
+    'douyin': ('douyin.com',),
+}
 FIELDS = ('name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite', 'priority', 'sameParty', 'sourceScheme', 'sourcePort', 'partitionKey')
 
 def belongs(cookie, platform):

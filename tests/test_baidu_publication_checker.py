@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, Mock, call
 
 from wt_media_agent.platforms.baidu import publication_check as baidu
 from wt_media_agent.platforms.publication_check import PublicationCheckControl, PublicationReference
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 DETAIL = 'https://baijiahao.baidu.com/pcui/article/auditinfodetail?article_id=123'
 PREVIEW = 'https://baijiahao.baidu.com/builder/preview/s?id=123'

@@ -15,7 +15,7 @@ from wt_media_agent.runtime.agent_token import routing_user_id
 from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
 from wt_media_agent.drivers.browser.session import BrowserSession
 from wt_media_agent.services.browser.account_cookie import scoped
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 from wt_media_agent.storage.profile_admission import COMMENT_SYNC, INTERACTION
 from wt_media_agent.storage.publication import JournalConflict
 from wt_media_agent.utils.time import utc_now_iso

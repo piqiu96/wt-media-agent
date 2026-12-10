@@ -15,7 +15,7 @@ from wt_media_agent.platforms.baidu.rules import (
     parse_baidu_identity,
 )
 from wt_media_agent.services.browser import cdp
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 
 def _has_bduss(cookies: list[dict[str, object]]) -> bool:

@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import Mock
-from wt_media_agent.services.browser.http import ProfileHttpSession, ProfileHttpError, profile_proxy
+from wt_media_agent.platforms.core.api_client import DirectHttpTransport
+from wt_media_agent.platforms.core.errors import ProfileHttpError
+from wt_media_agent.platforms.core.proxy_resolver import profile_proxy
 from wt_media_agent.platforms.baidu.api import BaiduPublicationClient, read_submission
 from wt_media_agent.platforms.baidu.rules import BaiduPublicationApiError
 
@@ -13,7 +15,7 @@ class PublicationApiTests(unittest.TestCase):
    {'name':'owned','value':'yes','domain':'.example.test'},
    {'name':'foreign','value':'no','domain':'.baidu.com'},
    {'name':'expired','value':'no','domain':'.example.test','expires':1}]}
-  client=ProfileHttpSession(env,allowed_endpoints={('api.example.test','/read')},
+  client=DirectHttpTransport(env,allowed_endpoints={('api.example.test','/read')},
    cookie_domains={'example.test'},headers={'Referer':'https://example.test/'},session_factory=factory)
   self.assertEqual(client.get_json('https://api.example.test/read')['json'],{'ok':True})
   session.cookies.set.assert_called_once_with('owned','yes',domain='.example.test',path='/')
@@ -43,7 +45,7 @@ class PublicationApiTests(unittest.TestCase):
   session=Mock();factory=Mock(return_value=session)
   response=session.get.return_value;response.status_code=200;response.content=b'{}';response.json.return_value={'errno':0}
   env={'proxyType':'http','host':'proxy.example','port':8080,'proxyUserName':'name','proxyPassword':'secret','browserFingerPrint':{'userAgent':'ProfileAgent'},'cookie':[{'name':'BDUSS','value':'private','domain':'.baidu.com'}]}
-  client=BaiduPublicationClient(env,session_factory=lambda config,**policy:ProfileHttpSession(config,session_factory=factory,**policy)).session
+  client=BaiduPublicationClient(env,session_factory=lambda config,**policy:DirectHttpTransport(config,session_factory=factory,**policy)).session
   client.get_json('https://baijiahao.baidu.com/pcui/article/auditinfodetail?article_id=123')
   factory.assert_called_once_with(trust_env=False)
   options=session.get.call_args.kwargs
@@ -54,5 +56,5 @@ class PublicationApiTests(unittest.TestCase):
   with self.assertRaises(ProfileHttpError):client.get_json('https://baijiahao.baidu.com.evil.test/pcui/article/auditinfodetail')
  def test_missing_proxy_details_never_fall_back_to_direct(self):
   factory=Mock()
-  with self.assertRaises(ProfileHttpError):ProfileHttpSession({'proxyType':'http','host':'','browserFingerPrint':{'userAgent':'Agent'}},allowed_endpoints=set(),cookie_domains=set(),session_factory=factory)
+  with self.assertRaises(ProfileHttpError):DirectHttpTransport({'proxyType':'http','host':'','browserFingerPrint':{'userAgent':'Agent'}},allowed_endpoints=set(),cookie_domains=set(),session_factory=factory)
   factory.assert_not_called()

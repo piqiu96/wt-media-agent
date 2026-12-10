@@ -112,6 +112,13 @@ def _as_str(raw: object) -> str:
     return raw if isinstance(raw, str) else str(raw)
 
 
+def _as_browser_driver(raw: object) -> str:
+    value = _as_str(raw).strip().lower()
+    if value not in {"bitbrowser", "local_chromium"}:
+        raise ConfigError(f"expected 'bitbrowser' or 'local_chromium', got {raw!r}")
+    return value
+
+
 def _as_environment(raw: object) -> str:
     value = _as_str(raw)
     if value not in ENVIRONMENTS:
@@ -243,6 +250,7 @@ _SPEC: tuple[Field, ...] = (
     Field("bitbrowser_timeout_seconds", "bitbrowser.timeout_seconds", ("WT_MEDIA_BITBROWSER_TIMEOUT_SECONDS",), DEFAULT_BITBROWSER_TIMEOUT, _as_float),
     Field("bitbrowser_create_timeout_seconds", "bitbrowser.create_timeout_seconds", ("WT_MEDIA_BITBROWSER_CREATE_TIMEOUT_SECONDS",), None, _as_optional_float),
     Field("bitbrowser_mutation_timeout_seconds", "bitbrowser.mutation_timeout_seconds", ("WT_MEDIA_BITBROWSER_MUTATION_TIMEOUT_SECONDS",), None, _as_optional_float),
+    Field("browser_driver", "browser.driver", ("WT_MEDIA_BROWSER_DRIVER",), "bitbrowser", _as_browser_driver),
     Field("agent_id", "agent.id", ("WT_MEDIA_AGENT_ID",), "local-agent-dev", _as_str),
     Field("data_dir", "agent.data_dir", ("WT_MEDIA_AGENT_DATA_DIR",), "", _as_str),
     # The compatibility switch for the surviving file-transfer loop. Off by
@@ -310,6 +318,7 @@ class AgentConfig:
     database_timeout_seconds: float = DEFAULT_DATABASE_TIMEOUT_SECONDS
     publication_automatic_slots: int = DEFAULT_PUBLICATION_AUTOMATIC_SLOTS
     publication_window_slots: int = DEFAULT_PUBLICATION_WINDOW_SLOTS
+    browser_driver: str = "bitbrowser"
 
     @property
     def local_api_address(self) -> str:

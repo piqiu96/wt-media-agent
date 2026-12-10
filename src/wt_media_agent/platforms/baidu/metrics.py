@@ -20,7 +20,7 @@ from wt_media_agent.platforms.baidu.rules import (
 )
 from wt_media_agent.platforms.core.errors import MetricsError
 from wt_media_agent.services.browser.account_cookie import scoped
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 _CREATOR_REFERER = CREATOR_REFERER
 _COUNTERS = {

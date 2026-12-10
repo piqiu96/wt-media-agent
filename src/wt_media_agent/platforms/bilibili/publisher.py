@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from wt_media_agent.drivers.browser.session import BrowserSession
+from wt_media_agent.platforms.bilibili.direct_publisher import BilibiliDirectPublisher
 from wt_media_agent.platforms.bilibili.dom.publish_page import (
     BrowserPublisher,
     PlatformFormError,
@@ -19,11 +20,14 @@ from wt_media_agent.runtime.constants import PublishMethod
 
 class BilibiliPublisher:
     def __init__(self, endpoint, *, browser_session_factory=BrowserSession.for_publication,
-                 identity_reader=None, browser_factory=BrowserPublisher):
+                 identity_reader=None, browser_factory=BrowserPublisher,
+                 environment=None, direct_publisher_factory=BilibiliDirectPublisher):
         self.endpoint = endpoint
         self.browser_session_factory = browser_session_factory
         self.identity_reader = identity_reader
         self.browser_factory = browser_factory
+        self.environment = environment
+        self.direct_publisher_factory = direct_publisher_factory
         self._started = False
 
     def _identity(self, page=None):
@@ -39,7 +43,14 @@ class BilibiliPublisher:
             raise PublicationInputError('B站当前登录身份与原任务不一致或登录已失效，请核对原账号')
 
     def publish(self, payload, control, *, method=PublishMethod.BROWSER):
-        if method != PublishMethod.BROWSER or self._started:
+        if self._started:
+            raise PublicationInputError('publication method unavailable or instance already used')
+        if method == PublishMethod.API:
+            if self.environment is None:
+                raise PublicationInputError('DIRECT_API publication requires Profile environment')
+            self._started = True
+            return self.direct_publisher_factory(self.environment).publish(payload, control)
+        if method != PublishMethod.BROWSER:
             raise PublicationInputError('publication method unavailable or instance already used')
         self._started = True
         control.check_stopped()

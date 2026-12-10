@@ -53,6 +53,7 @@ from wt_media_agent.clients.cloud.errors import (
 from wt_media_agent.platforms import registry as platform_registry
 from wt_media_agent.platforms.baidu import identity as baidu_identity
 from wt_media_agent.platforms.bilibili import identity as bilibili_identity
+from wt_media_agent.platforms.xhs import identity as xhs_identity
 from wt_media_agent.services.browser import cookies as browser_cookies
 from wt_media_agent.services.browser import account_cookie
 from wt_media_agent.drivers.browser.session import ProfileReadSession, ProfileWindowOccupied
@@ -679,6 +680,8 @@ class LocalApiServer:
                     result = bilibili_identity.identify_bilibili(cookies, bilibili_identity.fetch_nav_via_cdp(devtools))
                 elif platform == "baidu":
                     result = baidu_identity.identify_baidu(cookies, devtools=devtools)
+                elif platform == "xhs":
+                    result = xhs_identity.identify_xhs(cookies, devtools=devtools)
                 else:
                     result = platform_registry.identify_platform_account(platform, cookies)
             if not session.untouched and not session.closed:
@@ -732,6 +735,8 @@ class LocalApiServer:
                 return bilibili_identity.identify_bilibili(cookies, bilibili_identity.fetch_nav_via_cdp(endpoint))
             if platform == "baidu":
                 return baidu_identity.identify_baidu(cookies, devtools=endpoint)
+            if platform == "xhs":
+                return xhs_identity.identify_xhs(cookies, devtools=endpoint)
             return platform_registry.identify_platform_account(platform, cookies)
         try:
             return 200, {"data": account_cookie.execute(self.bitbrowser, stage, body, identify)}

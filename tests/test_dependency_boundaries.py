@@ -911,7 +911,7 @@ class BoundaryRuleControls(unittest.TestCase):
         """D-06 allows one file per exception, not the whole layer.
 
         Two controls: another `runtime/` module may not reach `clients/` at all,
-        and `runtime/environment.py` may reach `clients.bitbrowser` but not a
+        and `runtime/environment.py` may reach `drivers.browser.bitbrowser` but not a
         neighbouring client module. Without these, widening an exception to a
         whole layer would look exactly like the frozen state.
         """

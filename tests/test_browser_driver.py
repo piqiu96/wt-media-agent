@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock
 
@@ -9,12 +10,14 @@ from wt_media_agent.drivers.browser import (
     BitBrowserDriver,
     BrowserFingerprint,
     BrowserRuntimeDriver,
+    BrowserSession,
     DriverType,
     EnvironmentConfigError,
     EnvironmentProfile,
     IsolationLevel,
     LocalBrowserDriver,
     LocalProfileConfig,
+    ProfileReadSession,
     ProxyConfig,
 )
 
@@ -65,20 +68,42 @@ class BrowserDriverAbstractionTests(unittest.TestCase):
         self.assertEqual(headers["Accept-Language"], "zh-CN,zh;q=0.9")
         self.assertEqual(len(profile.raw_cookies), 1)
 
-    def test_local_browser_driver_exposes_environment_and_blocks_phase3_launch(self) -> None:
-        driver = LocalBrowserDriver()
-        driver.register_profile(
-            LocalProfileConfig(
-                profile_id="local-1",
-                user_data_dir=Path("/tmp/local-1"),
-                proxy=ProxyConfig(proxy_type="http", host="127.0.0.1", port=7890),
+    def test_local_browser_driver_crud_and_real_headless_chromium_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LocalBrowserDriver(root_dir=Path(tmp))
+            profile_id = driver.create_profile(
+                {
+                    "id": "local-real-1",
+                    "name": "本地无头测试",
+                    "proxyType": "noproxy",
+                }
             )
-        )
-        env = driver.environment_profile("local-1")
-        self.assertEqual(env.driver_type, DriverType.LOCAL_CHROMIUM)
-        self.assertEqual(env.proxy.to_url(), "http://127.0.0.1:7890")
-        with self.assertRaises(NotImplementedError):
-            driver.open_profile_for_check("local-1", headless=True)
+            self.assertEqual(profile_id, "local-real-1")
+            snap = driver.scan_profiles()
+            self.assertEqual(len(snap.profiles), 1)
+            self.assertEqual(snap.profiles[0].bit_profile_id, "local-real-1")
+
+            driver.update_profile(profile_id, {"name": "更新名称"})
+            self.assertEqual(driver.scan_profiles().profiles[0].name, "更新名称")
+            self.assertTrue(driver.is_profile_closed(profile_id))
+
+            session = ProfileReadSession(driver, profile_id, api_first=True, protect_owned=True, headless=True)
+            try:
+                with session.browser() as endpoint:
+                    self.assertTrue(endpoint.startswith("127.0.0.1:"))
+                    self.assertFalse(driver.is_profile_closed(profile_id))
+                    self.assertEqual(driver.current_profile_endpoint(profile_id), endpoint)
+                    with BrowserSession(endpoint) as bs:
+                        bs.page.goto("about:blank")
+                        self.assertEqual(bs.page.url, "about:blank")
+                        bs.page.close()
+                self.assertTrue(session.closed)
+                self.assertTrue(driver.is_profile_closed(profile_id))
+            finally:
+                driver.close_all()
+
+            driver.delete_profile(profile_id)
+            self.assertEqual(len(driver.scan_profiles().profiles), 0)
 
 
 if __name__ == "__main__":

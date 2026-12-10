@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from wt_media_agent.platforms.bilibili.publication_check import BilibiliPublicationChecker
 from wt_media_agent.platforms.publication_check import PublicationCheckControl, PublicationReference
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 
 class BilibiliCheckTest(unittest.TestCase):

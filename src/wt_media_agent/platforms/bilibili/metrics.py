@@ -15,7 +15,7 @@ from wt_media_agent.platforms.bilibili.rules import (
 )
 from wt_media_agent.platforms.core.errors import MetricsError
 from wt_media_agent.platforms.core.execution import AuthRequirement
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 _VISITOR_TTL_SECONDS = 6 * 3600
 _DEFAULT_JITTER = (2.0, 5.0)
@@ -54,6 +54,7 @@ def fetch_public(
     *,
     environment: Mapping[str, Any] | None = None,
     session_factory=None,
+    proxy_resolver=None,
     jitter_range: tuple[float, float] = _DEFAULT_JITTER,
 ) -> dict[str, Any]:
     """Fetch Bilibili public view payload via curl_cffi Chrome TLS + visitor buvid3 (never raw urllib)."""
@@ -62,13 +63,16 @@ def fetch_public(
     env_payload = dict(environment or {})
     if visitor:
         env_payload["visitor_cookies"] = visitor
+    used_proxy: str | None = None
     try:
         with BilibiliApi.from_environment(
             env_payload,
             auth=AuthRequirement.ANONYMOUS,
             session_factory=session_factory,
+            proxy_resolver=proxy_resolver,
             jitter_range=jitter_range,
         ) as api:
+            used_proxy = getattr(api.transport, "proxy", None)
             if not visitor and session_factory is None:
                 fetched = api.fetch_visitor_buvid()
                 if fetched:
@@ -79,6 +83,8 @@ def fetch_public(
         raise MetricsError("unavailable") from None
     status = response.get("status")
     if status in (412, 429):
+        if proxy_resolver is not None and hasattr(proxy_resolver, "report_rate_limited"):
+            proxy_resolver.report_rate_limited(used_proxy)
         raise MetricsError("rate_limited")
     if status != 200:
         raise MetricsError("unavailable")
@@ -103,10 +109,12 @@ class BilibiliMetricsCollector:
         driver=None,
         *,
         collect: Callable[[str, str], dict[str, int]] | None = None,
+        proxy_resolver=None,
         jitter_range: tuple[float, float] = _DEFAULT_JITTER,
     ) -> None:
         self.driver = driver
         self._collect = collect
+        self.proxy_resolver = proxy_resolver
         self.jitter_range = jitter_range
 
     def __call__(self, claim: Mapping[str, Any], *, current: Callable[[], bool], deadline: float) -> dict[str, int]:
@@ -123,10 +131,11 @@ class BilibiliMetricsCollector:
                 environment = {k: v for k, v in raw.items() if k != "cookie"}
             except Exception:
                 environment = None
+        kwargs: dict[str, Any] = {"environment": environment, "jitter_range": self.jitter_range}
+        if self.proxy_resolver is not None:
+            kwargs["proxy_resolver"] = self.proxy_resolver
         return read_metrics(
             aid,
             uid,
-            fetch=lambda target_aid: fetch_public(
-                target_aid, environment=environment, jitter_range=self.jitter_range
-            ),
+            fetch=lambda target_aid: fetch_public(target_aid, **kwargs),
         )

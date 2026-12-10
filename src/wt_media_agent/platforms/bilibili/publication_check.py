@@ -12,7 +12,7 @@ from wt_media_agent.platforms.bilibili.rules import (
 from wt_media_agent.platforms.bilibili.identity import read_bilibili_identity
 from wt_media_agent.platforms.publication_check import PublicationCheckError, PublicWorkObservation
 from wt_media_agent.services.browser.account_cookie import scoped
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 from wt_media_agent.drivers.browser.session import BrowserSession
 
 

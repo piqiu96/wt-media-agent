@@ -25,7 +25,7 @@ from wt_media_agent.platforms.bilibili.wbi import WbiKeyCache, extract_wbi_keys,
 from wt_media_agent.platforms.core.api_client import BasePlatformApiClient, DirectHttpTransport, HttpTransport
 from wt_media_agent.platforms.core.errors import InteractionBrowserError, MetricsError, PlatformApiError
 from wt_media_agent.platforms.core.execution import AuthRequirement
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 REPLY_WBI_MAIN_URL = "https://api.bilibili.com/x/v2/reply/wbi/main"
 REPLY_SUB_URL = "https://api.bilibili.com/x/v2/reply/reply"
@@ -34,6 +34,7 @@ REPLY_TOP_URL = "https://api.bilibili.com/x/v2/reply/top"
 REPLY_DEL_URL = "https://api.bilibili.com/x/v2/reply/del"
 ARCHIVE_LIKE_URL = "https://api.bilibili.com/x/web-interface/archive/like"
 FAV_DEAL_URL = "https://api.bilibili.com/x/v3/fav/resource/deal"
+CREATOR_ARCHIVES_URL = "https://member.bilibili.com/x/web/archives"
 
 BILIBILI_API_ENDPOINTS = frozenset(
     {
@@ -48,6 +49,7 @@ BILIBILI_API_ENDPOINTS = frozenset(
         ("api.bilibili.com", "/x/web-interface/archive/like"),
         ("api.bilibili.com", "/x/v3/fav/resource/deal"),
         ("member.bilibili.com", DETAIL_PATH),
+        ("member.bilibili.com", "/x/web/archives"),
     }
 )
 BILIBILI_COOKIE_DOMAINS = frozenset({"bilibili.com", "biliapi.net", "biliapi.com"})
@@ -256,6 +258,42 @@ class BilibiliApi(BasePlatformApiClient):
         if status != 200:
             raise MetricsError("unavailable")
         return parse_bilibili_metrics(aid, uid, response.get("json"))
+
+    def read_creator_archives(self, *, pn: int = 1, ps: int = 20, status: str = "pubed") -> dict[str, dict[str, int]]:
+        """Batch-read published archive metrics via creator endpoint (avoids per-video public rate limits)."""
+        query = urlencode({"status": status, "pn": pn, "ps": ps})
+        try:
+            response = self.transport.get_json(
+                CREATOR_ARCHIVES_URL + "?" + query,
+                headers={"Referer": CREATOR_ORIGIN + "/platform/upload-manager/article"},
+            )
+        except (ProfileHttpError, PlatformApiError):
+            raise MetricsError("unavailable") from None
+        http_status = response.get("status")
+        if http_status in (412, 429):
+            raise MetricsError("rate_limited")
+        body = response.get("json")
+        if http_status != 200 or not isinstance(body, Mapping) or body.get("code") != 0:
+            raise MetricsError("unavailable")
+        data = body.get("data") if isinstance(body.get("data"), Mapping) else {}
+        audits = data.get("arc_audits") or []
+        results: dict[str, dict[str, int]] = {}
+        if not isinstance(audits, list):
+            return results
+        fields = ("view", "like", "favorite", "coin", "reply", "danmaku")
+        for item in audits:
+            if not isinstance(item, Mapping):
+                continue
+            stat = item.get("stat")
+            archive = item.get("Archive") if isinstance(item.get("Archive"), Mapping) else {}
+            raw_aid = (stat.get("aid") if isinstance(stat, Mapping) else None) or archive.get("aid")
+            aid = str(raw_aid) if type(raw_aid) in (str, int) else ""
+            if not decimal_id(aid) or not isinstance(stat, Mapping):
+                continue
+            if any(type(stat.get(k)) is not int or not 0 <= stat[k] <= 9007199254740991 for k in fields):
+                continue
+            results[aid] = {k: stat[k] for k in fields}
+        return results
 
     def read_comments(
         self,

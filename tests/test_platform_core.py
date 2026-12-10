@@ -20,7 +20,8 @@ from wt_media_agent.platforms.core import (
     run_api_first,
 )
 from wt_media_agent.platforms.core.dom_operator import SelectorSpec
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
+from wt_media_agent.platforms.core.proxy_resolver import AnonymousPoolProxyResolver
 
 
 class FakeSession:
@@ -150,6 +151,37 @@ class PlatformCoreTests(unittest.TestCase):
         self.assertEqual(reg.cookie_domains("bilibili"), ("bilibili.com",))
         with self.assertRaises(ValueError):
             reg.get("unknown")
+
+    def test_anonymous_pool_resolver_strictly_isolates_account_auth_and_cools_down_rate_limited_exits(self) -> None:
+        clock = [100.0]
+        pool = [
+            {"proxyType": "socks5", "host": "10.0.0.1", "port": 1080},
+            {"proxyType": "http", "host": "10.0.0.2", "port": 8080},
+        ]
+        resolver = AnonymousPoolProxyResolver(lambda: pool, cooldown_seconds=60.0, clock=lambda: clock[0])
+
+        # ACCOUNT_READ on direct profile MUST stay direct (never substitute anonymous_pool!)
+        acc = resolver.resolve(AuthRequirement.ACCOUNT_READ, {"proxyType": "noproxy"})
+        self.assertIsNone(acc.proxy_url)
+        self.assertEqual(acc.source, "profile_direct")
+
+        # ANONYMOUS on bound profile still prefers owning profile proxy
+        bound = resolver.resolve(AuthRequirement.ANONYMOUS, {"proxyType": "http", "host": "10.0.0.9", "port": 3128})
+        self.assertEqual(bound.proxy_url, "http://10.0.0.9:3128")
+        self.assertEqual(bound.source, "profile_proxy_anonymous")
+
+        # ANONYMOUS on direct profile rotates anonymous_pool and respects cooldown
+        r1 = resolver.resolve(AuthRequirement.ANONYMOUS, {"proxyType": "noproxy"})
+        self.assertEqual(r1.proxy_url, "socks5h://10.0.0.1:1080")
+        self.assertEqual(r1.source, "anonymous_pool")
+        resolver.report_rate_limited(r1.proxy_url)
+        r2 = resolver.resolve(AuthRequirement.ANONYMOUS, {"proxyType": "noproxy"})
+        self.assertEqual(r2.proxy_url, "http://10.0.0.2:8080")
+        r3 = resolver.resolve(AuthRequirement.ANONYMOUS, {"proxyType": "noproxy"})
+        self.assertEqual(r3.proxy_url, "http://10.0.0.2:8080")  # first IP still cooling down
+        clock[0] = 170.0
+        r4 = resolver.resolve(AuthRequirement.ANONYMOUS, {"proxyType": "noproxy"})
+        self.assertEqual(r4.proxy_url, "socks5h://10.0.0.1:1080")  # recovered after cooldown
 
 
 if __name__ == "__main__":

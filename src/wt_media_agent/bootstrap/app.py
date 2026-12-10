@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient, bitbrowser_from_config
+from wt_media_agent.drivers.browser.local_chromium import LocalBrowserDriver
 from wt_media_agent.clients.cloud import CloudAgentClient
 from wt_media_agent.executors.material_download import MaterialDownloadExecutor
 from wt_media_agent.local_api.state import LocalAgentState
@@ -53,6 +54,7 @@ from wt_media_agent.runner.publication_cache import PublicationCacheCleanup
 from wt_media_agent.runner.publication_job import PublicationJob
 from wt_media_agent.runner.publication_check import PublicationCheckJob
 from wt_media_agent.platforms.registry import default_registry
+from wt_media_agent.platforms.core.proxy_resolver import AnonymousPoolProxyResolver
 from wt_media_agent.platforms.baidu.metrics import BaiduMetricsCollector
 from wt_media_agent.platforms.bilibili.metrics import BilibiliMetricsCollector
 from wt_media_agent.runner.publication_loop import PublicationLoop
@@ -153,8 +155,11 @@ def build_components(config: AgentConfig | None = None) -> Components:
     configure_frozen_ca_bundle()
 
 
-    # 4. The BitBrowser client. Loopback HTTP with the configured timeouts.
-    bitbrowser = bitbrowser_from_config(config)
+    # 4. Browser runtime driver (default BitBrowser; opt-in local_chromium).
+    if config.browser_driver == "local_chromium":
+        bitbrowser = LocalBrowserDriver(root_dir=config.paths.data_dir / "local_profiles")
+    else:
+        bitbrowser = bitbrowser_from_config(config)
 
     # 5. The Cloud client for binding and file-transfer calls.
     cloud = CloudAgentClient(
@@ -298,6 +303,10 @@ def build_components(config: AgentConfig | None = None) -> Components:
         ),
     )
 
+    anonymous_proxy_resolver = AnonymousPoolProxyResolver(
+        lambda: cloud.fetch_anonymous_proxies(agent_token.get()) if agent_token.get() else [],
+    )
+
     return Components(
         config=config,
         state=state,
@@ -318,7 +327,7 @@ def build_components(config: AgentConfig | None = None) -> Components:
             cloud,
             agent_token,
             collectors={
-                'bilibili': BilibiliMetricsCollector(driver=bitbrowser),
+                'bilibili': BilibiliMetricsCollector(driver=bitbrowser, proxy_resolver=anonymous_proxy_resolver),
                 'baidu': BaiduMetricsCollector(
                     bitbrowser,
                     publication_journal.profile_operations,

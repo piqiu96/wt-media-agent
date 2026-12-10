@@ -8,7 +8,7 @@ from wt_media_agent.drivers.browser.session import BrowserSession
 from wt_media_agent.platforms.bilibili.api import BilibiliApi
 from wt_media_agent.platforms.bilibili.rules import NAV_URL, identify_bilibili
 from wt_media_agent.services.browser import cdp
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 
 def fetch_nav_via_cdp(devtools: str) -> dict[str, object] | None:

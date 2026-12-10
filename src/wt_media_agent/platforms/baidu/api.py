@@ -26,7 +26,7 @@ from wt_media_agent.platforms.baidu.rules import (
 from wt_media_agent.platforms.core.api_client import BasePlatformApiClient, DirectHttpTransport, HttpTransport
 from wt_media_agent.platforms.core.errors import InteractionBrowserError, MetricsError, PlatformApiError
 from wt_media_agent.platforms.core.execution import AuthRequirement
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 logger = logging.getLogger(__name__)
 

@@ -13,7 +13,7 @@ from wt_media_agent.drivers.browser.protocol import BrowserFingerprint, Environm
 from wt_media_agent.platforms.core.errors import PlatformApiError, PlatformRateLimitedError
 from wt_media_agent.platforms.core.execution import AuthRequirement
 from wt_media_agent.platforms.core.proxy_resolver import ProfileProxyResolver, ProxyResolver
-from wt_media_agent.services.browser.http import ProfileHttpError
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 DEFAULT_CHROME_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "

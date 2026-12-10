@@ -68,6 +68,30 @@ class CloudAgentClient:
         # 所以单独用一个返回状态码的 transport。
         self._transfer_transport = transfer_transport or self._http_transfer_transport
 
+    def fetch_anonymous_proxies(self, token: str) -> list[dict[str, object]]:
+        """Fetch team-scoped anonymous_pool proxies from Cloud (never returns profile_bound proxies)."""
+        response = self._transport('GET', '/api/v1/cloud-agent/anonymous-proxies', {}, _bearer(token))
+        _raise_on_failure(response)
+        data = response.get('data')
+        if not isinstance(data, list):
+            return []
+        result: list[dict[str, object]] = []
+        for item in data:
+            if not isinstance(item, Mapping):
+                continue
+            protocol = str(item.get('protocol') or '').strip().lower()
+            host = str(item.get('host') or '').strip()
+            port = item.get('port')
+            if protocol in {'http', 'https', 'socks5'} and host and type(port) is int and 1 <= port <= 65535:
+                result.append({
+                    'proxyType': protocol,
+                    'host': host,
+                    'port': port,
+                    'proxyUserName': str(item.get('username') or ''),
+                    'proxyPassword': str(item.get('password') or ''),
+                })
+        return result
+
     def claim_work_metrics(self, token, *, supported_platforms=('bilibili',)):
         platforms = list(supported_platforms)
         response = self._transport('POST', '/api/v1/cloud-agent/work-metrics/claim',

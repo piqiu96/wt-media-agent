@@ -8,6 +8,8 @@ from wt_media_agent.platforms.baidu.api import BaiduPublicationClient
 from wt_media_agent.platforms.baidu.identity import verify_baidu_owner
 from wt_media_agent.platforms.bilibili.adapter import BILIBILI_ENTRY
 from wt_media_agent.platforms.bilibili.identity import fetch_nav_via_cdp, identify_bilibili
+from wt_media_agent.platforms.xhs.adapter import XHS_ENTRY
+from wt_media_agent.platforms.xhs.identity import fetch_xhs_identity_via_cdp
 from wt_media_agent.platforms.core.contracts import PlatformManifest
 from wt_media_agent.platforms.core.registry import PlatformEntry, PlatformRegistry
 from wt_media_agent.services.browser.account_cookie import scoped
@@ -26,6 +28,7 @@ def default_registry() -> PlatformRegistry:
     registry = PlatformRegistry()
     registry.register(BAIDU_ENTRY)
     registry.register(BILIBILI_ENTRY)
+    registry.register(XHS_ENTRY)
     registry.register(DOUYIN_ENTRY)
     return registry
 
@@ -101,6 +104,8 @@ def capture_verified_session(bitbrowser, profile_id: str, platform: str, expecte
             return None
         finally:
             with_identity.close()
+    elif platform == "xhs":
+        identity = fetch_xhs_identity_via_cdp(endpoint)
     else:
         identity = identify_bilibili(cookies, fetch_nav_via_cdp(endpoint))
     if identity.get("login_status") == "normal" and identity.get("platform_account_id") == expected_uid:

@@ -15,6 +15,10 @@ class RiskSignal(StrEnum):
     ENVIRONMENT_ERROR = "environment_error"
 
 
+class ProfileHttpError(RuntimeError):
+    """Raised when a Profile-scoped direct HTTP request or proxy configuration fails."""
+
+
 class PlatformError(RuntimeError):
     """Base error for platform execution failures."""
 
