@@ -5,11 +5,19 @@ import subprocess
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from wt_media_agent.platforms.baidu.publisher import BrowserPublisher, PlatformFormError
-from wt_media_agent.platforms.publish import PublicationAccountActionRequired, PublishPayload
+from wt_media_agent.platforms.baidu.publisher import BaiduPublisher, BrowserPublisher, PlatformFormError
+from wt_media_agent.platforms.publish import (
+    ExistingPublicationDraft, ManualPublishReceipt, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublishControl, PublishPayload,
+    PublicationScheduleUnavailable, parse_scheduled_publish_at,
+)
 from wt_media_agent.services.browser.session import BrowserSession
 
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
@@ -24,6 +32,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         cls.profile = tempfile.TemporaryDirectory(prefix='wt-publisher-browser-')
         cls.browser = subprocess.Popen([str(CHROME), '--headless=new', '--no-first-run',
             '--no-default-browser-check', '--remote-debugging-port=0',
+            '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1', '--disable-background-networking',
             '--user-data-dir='+cls.profile.name, 'about:blank'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         port_file = Path(cls.profile.name)/'DevToolsActivePort'
         deadline = time.monotonic()+15
@@ -56,12 +65,19 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.addCleanup(self.session.close)
         self.page=self.session.page
         self.external=[]
+        self.publish_posts=[]
+        self.cover_processes=[]
+        self.schedule_response_lost = False
+        self.schedule_response_offset = 0
+        self.echo_manual_schedule = False
         self.home='<meta charset="utf-8"><a href="/builder/rc/edit">发布视频</a>'
         def isolated(route):
             request=route.request
             if request.url=='https://baijiahao.baidu.com/builder/rc/home':
                 route.fulfill(content_type='text/html',body=self.home)
-            elif request.url=='https://baijiahao.baidu.com/builder/rc/edit':
+            elif request.url in (
+                    'https://baijiahao.baidu.com/builder/rc/edit',
+                    'https://baijiahao.baidu.com/builder/rc/edit?type=videoV2'):
                 route.fulfill(content_type='text/html',body=FIXTURE)
             elif request.url == 'https://baijiahao.baidu.com/materialui/video/compuploadvideo':
                 route.fulfill(content_type='application/json',body='{"error_code":0,"mediaId":"fixture-new-video"}')
@@ -69,6 +85,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
                 route.fulfill(content_type='application/json',body='{"errno":0,"data":{"status":"PUBLISHED","img_frame":["fixture-frame"]}}')
             elif request.url == 'https://baijiahao.baidu.com/pcui/picture/processproxy':
                 index = parse_qs(request.post_data)['index'][0]
+                self.cover_processes.append(index)
                 route.fulfill(content_type='application/json', body=json.dumps({
                     'errno': 0, 'ret': {'url': 'https://baijiahao.baidu.com/fixture-cover/' + index}}))
             elif request.url == 'https://baijiahao.baidu.com/fixture-recommendation':
@@ -76,10 +93,25 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             elif request.url.startswith('https://baijiahao.baidu.com/fixture-cover/'):
                 route.fulfill(content_type='image/png',body=self.cover_response)
             elif request.url=='https://baijiahao.baidu.com/pcui/article/publish?type=video' and request.method=='POST':
-                route.fulfill(content_type='application/json',body='{"errno":0,"ret":{"article_id":1862233438702758904}}')
+                body = parse_qs(request.post_data)
+                self.publish_posts.append(body)
+                receipt = {'article_id': '1862233438702758904'}
+                if self.echo_manual_schedule:
+                    receipt['timer_time'] = int(body['timer_time'][0])
+                if self.payload.scheduled_publish_at is not None:
+                    expected = int(self.payload.scheduled_publish_at.timestamp())
+                    if body.get('timer_time') != [str(expected)]:
+                        route.fulfill(status=400, content_type='application/json', body='{"errno":1}')
+                        return
+                    if self.schedule_response_lost:
+                        route.abort()
+                        return
+                    receipt['timer_time'] = expected + self.schedule_response_offset
+                route.fulfill(content_type='application/json', body=json.dumps({'errno': 0, 'ret': receipt}))
             else:
                 self.external.append(request.url)
                 route.abort()
+        self.isolated_route = isolated
         self.page.route('**/*',isolated)
         self.page.goto('https://baijiahao.baidu.com/builder/rc/edit')
         self.page.evaluate('window.fixtureEditor()')
@@ -97,6 +129,299 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         with self.assertRaises(PlatformFormError):self.publisher.submit()
         self.assertEqual(self.page.evaluate('window.finalClicks'),1)
         self.assertEqual(self.external,[])
+
+    def fill_scheduled(self):
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
+        self.fill()
+
+    def test_scheduled_form_selects_padded_month_and_offscreen_time(self):
+        self.page.evaluate('window.fixtureVirtualSchedule=true')
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-01-05T15:55:00Z'))
+        self.fill()
+        self.assertEqual(self.page.locator('.select-wrap').all_text_contents(), ['01月05日', '23点', '55分'])
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+
+    def test_schedule_preflight_preserves_unmatched_topics_and_does_not_publish(self):
+        self.page.evaluate('window.fixtureTopicsBeforeSchedule=true')
+        self.fill_scheduled()
+        self.assertEqual(self.page.locator('[contenteditable]').inner_text(), '确认描述 #测试话题')
+        self.assertEqual(self.page.locator('.select-wrap').all_text_contents(), ['12月10日', '13点', '30分'])
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        self.assertEqual(self.publish_posts, [])
+
+    def test_restricted_minute_list_fails_without_substituting_the_time(self):
+        self.page.evaluate('window.fixtureOnlyLastMinute=true')
+        with self.assertRaises(PublicationScheduleUnavailable):
+            self.fill_scheduled()
+        self.assertEqual(self.page.locator('.select-wrap').nth(2).inner_text(), '0分')
+        self.assertEqual(self.publish_posts, [])
+
+    def test_scheduled_form_confirms_only_the_dialog_and_sends_the_frozen_timer(self):
+        self.fill_scheduled()
+        controls = self.page.locator('.select-wrap')
+        self.assertEqual(controls.all_text_contents(), ['12月10日', '13点', '30分'])
+        self.assertEqual(self.page.get_by_test_id('publish-btn').inner_text(), '发布')
+        controls.nth(2).evaluate("node => node.textContent = '35分'")
+        with self.assertRaises(PlatformFormError):
+            self.publisher.submit()
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        controls.nth(2).evaluate("node => node.textContent = '30分'")
+        self.publisher.submit()
+        self.assertEqual(self.publisher.read_receipt()['platform_work_id'], '1862233438702758904')
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 1)
+        self.assertEqual(self.publish_posts, [{
+            'title': ['确认描述 #测试话题'],
+            'timer_time': [str(int(self.payload.scheduled_publish_at.timestamp()))],
+        }])
+        self.assertEqual(self.external, [])
+
+    def assert_scheduled_post_blocked(self, alter):
+        self.fill_scheduled()
+        self.page.evaluate(f'() => {{ window.fixtureAlterSchedulePost = body => {{{alter}}}; }}')
+        with self.assertRaisesRegex(PlatformFormError, '定时发布请求'):
+            self.publisher.submit()
+        with self.assertRaisesRegex(PlatformFormError, '定时发布请求'):
+            self.publisher.read_receipt()
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 1)
+        self.assertEqual(self.publish_posts, [])
+        self.assertEqual(self.external, [])
+
+    def test_schedule_survives_topic_confirmation_after_the_picker_closes(self):
+        self.fill_scheduled()
+        self.page.evaluate('window.fixtureConfirmTopics = true')
+        self.publisher.submit()
+        self.assertEqual(self.publisher.read_receipt()['platform_work_id'], '1862233438702758904')
+        self.assertEqual(len(self.publish_posts), 1)
+
+    def test_cover_without_a_preview_has_a_separate_decode_deadline(self):
+        from unittest.mock import patch
+
+        self.page.evaluate('window.fixtureSkipLocalCoverPreview = true')
+        self.publisher.timeout = 900
+        wait = self.publisher._wait
+
+        def inspect_wait(condition, *, timeout=None, stage=None, cover_index=None):
+            if stage == 'cover_upload_decode':
+                self.assertEqual(timeout, 15)
+                timeout = .05
+            return wait(condition, timeout=timeout, stage=stage, cover_index=cover_index)
+
+        with patch.object(self.publisher, '_wait', side_effect=inspect_wait):
+            with self.assertRaisesRegex(PublicationCoverPreviewUnavailable, '封面.*预览'):
+                self.fill()
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        self.assertEqual(self.external, [])
+
+    def test_title_only_scheduled_post_is_blocked(self):
+        self.assert_scheduled_post_blocked("body.delete('timer_time')")
+
+    def test_immediate_mode_is_blocked(self):
+        self.assert_scheduled_post_blocked("body.set('timer_time','0')")
+
+    def test_wrong_frozen_time_is_blocked_despite_matching_picker(self):
+        self.assert_scheduled_post_blocked("body.set('timer_time','1796880900')")
+
+    def test_wrong_receipt_time_cannot_confirm_scheduled_submission(self):
+        self.fill_scheduled()
+        self.schedule_response_offset = 60
+        self.publisher.submit()
+        with self.assertRaisesRegex(PlatformFormError, 'no credible accepted video receipt'):
+            self.publisher.read_receipt()
+        self.assertEqual(len(self.publish_posts), 1)
+
+    def test_lost_schedule_response_cannot_be_retried_by_the_editor(self):
+        self.fill_scheduled()
+        self.schedule_response_lost = True
+        self.publisher.submit()
+        from unittest.mock import patch
+        with patch('wt_media_agent.platforms.baidu.publisher.time.monotonic', side_effect=[0, 46]):
+            with self.assertRaisesRegex(PlatformFormError, 'platform receipt is unknown'):
+                self.publisher.read_receipt()
+        with self.assertRaisesRegex(PlatformFormError, 'cannot be repeated'):
+            self.publisher.submit()
+        self.assertEqual(len(self.publish_posts), 1)
+
+    def assert_manual_editor_retained(self, publisher, button, counter, expected_text, text_locator, *,
+                                      init_script=None, expected_incomplete=()):
+        permissions = []
+        incomplete = []
+
+        @contextmanager
+        def session_factory(endpoint):
+            with BrowserSession.for_publication(endpoint) as session:
+                session.page.route('**/*', self.isolated_route)
+                if init_script is not None:
+                    session.page.add_init_script(init_script)
+                yield session
+
+        control = PublishControl(lambda: False, lambda: None, lambda: permissions.append('handoff'),
+                                 auto_submit=False, on_field_incomplete=incomplete.append)
+        previous_pages = set(self.page.context.pages)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            result = worker.submit(lambda: publisher(session_factory).publish(self.payload, control)).result(timeout=60)
+        self.assertIsNone(result)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            pages = [page for page in self.page.context.pages if page not in previous_pages and urlsplit(page.url).scheme == 'https']
+            if pages:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(pages), 1, [(page.url, page.is_closed()) for page in self.page.context.pages])
+        retained = pages[0]
+        self.addCleanup(retained.close)
+        self.assertEqual(retained.locator(text_locator).inner_text(), expected_text)
+        self.assertEqual(retained.evaluate(counter), 0)
+        self.assertEqual(permissions, ['handoff'])
+        self.assertEqual(incomplete, list(expected_incomplete))
+        if expected_incomplete:
+            return retained
+        # The operator's browser remains editable and can click after the
+        # owning Playwright connection and its submission guards disconnect.
+        retained.route('**/*', self.isolated_route)
+        with retained.expect_response(lambda response: '/publish?' in response.url or '/add/v3' in response.url):
+            target = retained.get_by_role('dialog').filter(has_text='定时发文') if self.payload.scheduled_publish_at else retained
+            target.get_by_role('button', name=button, exact=True).click(timeout=5000)
+        self.assertEqual(retained.evaluate(counter), 1)
+
+    def assert_manual_receipt_observed(self, publisher, operator, *, expect_observation=True):
+        handed_off = Event()
+        observed = Event()
+        stopped = Event()
+        receipts = []
+
+        @contextmanager
+        def session_factory(endpoint):
+            with BrowserSession.for_publication(endpoint) as session:
+                session.page.route('**/*', self.isolated_route)
+                yield session
+
+        def record(receipt):
+            receipts.append(receipt)
+            observed.set()
+
+        control = PublishControl(stopped.is_set, lambda: None, lambda: None,
+                                 auto_submit=False, on_manual_receipt=record, on_manual_ready=handed_off.set)
+        before = set(self.page.context.pages)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(lambda: publisher(session_factory).publish(self.payload, control))
+            editor = None
+            try:
+                self.assertTrue(handed_off.wait(12), pending.exception() if pending.done() else None)
+                deadline = time.monotonic() + 5
+                while not (set(self.page.context.pages) - before) and time.monotonic() < deadline:
+                    self.page.wait_for_timeout(50)
+                editor, = set(self.page.context.pages) - before
+                operator(editor)
+                if expect_observation:
+                    deadline = time.monotonic() + 8
+                    while not observed.is_set() and not pending.done() and time.monotonic() < deadline:
+                        self.page.wait_for_timeout(50)
+                    self.assertTrue(observed.is_set(), pending.exception() if pending.done() else None)
+                    self.assertFalse(editor.is_closed())
+            finally:
+                if editor is not None and not editor.is_closed():
+                    editor.close()
+                stopped.set()
+            self.assertIsNone(pending.result(timeout=10))
+        return receipts
+
+    def test_manual_observer_keeps_edited_description_and_records_only_the_owned_page(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        def operator(editor):
+            self.assertEqual(editor.evaluate('window.finalClicks'), 0)
+            self.page.get_by_role('button', name='发布', exact=True).click()
+            editor.locator('[contenteditable]').fill('运营修改后的描述')
+            editor.get_by_role('button', name='发布', exact=True).click()
+
+        receipts = self.assert_manual_receipt_observed(publisher, operator)
+        self.assertEqual(receipts, [ManualPublishReceipt('1862233438702758904', 0)])
+        self.assertEqual(len(self.publish_posts), 2)
+
+    def test_manual_observer_rejects_changed_video_even_if_platform_returns_success(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        def operator(editor):
+            editor.locator('video').evaluate("video => video.src = 'data:video/mp4;base64,b2xk'")
+            editor.get_by_role('button', name='发布', exact=True).click()
+
+        self.assertEqual(self.assert_manual_receipt_observed(publisher, operator), [None])
+        self.assertEqual(len(self.publish_posts), 1)
+
+    def test_manual_observer_reads_the_operator_appointment(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        def operator(editor):
+            editor.get_by_role('button', name='定时发布', exact=True).click()
+            for index, value in enumerate(('12月10日', '13点', '30分')):
+                editor.locator('.select-wrap').nth(index).click()
+                editor.get_by_text(value, exact=True).click()
+            editor.get_by_role('dialog').get_by_role('button', name='定时发布', exact=True).click()
+
+        self.echo_manual_schedule = True
+        expected = int(parse_scheduled_publish_at('2026-12-10T05:30:00Z').timestamp())
+        self.assertEqual(self.assert_manual_receipt_observed(publisher, operator),
+                         [ManualPublishReceipt('1862233438702758904', expected)])
+
+    def test_manual_observer_closing_before_receipt_does_not_invent_one(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        def operator(editor):
+            editor.route('**/pcui/article/publish?type=video', lambda route: route.abort())
+            editor.get_by_role('button', name='发布', exact=True).click()
+            editor.close()
+
+        receipts = self.assert_manual_receipt_observed(publisher, operator, expect_observation=False)
+        self.assertTrue(all(receipt is None for receipt in receipts))
+
+    def test_manual_handoff_retains_editor_after_disconnect(self):
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+        self.assert_manual_editor_retained(publisher, '发布', 'window.finalClicks',
+                                           '确认描述 #测试话题', '[contenteditable]')
+        self.assertEqual(self.external, [])
+
+    def test_manual_scheduled_handoff_leaves_the_real_confirmation_for_the_operator(self):
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
+
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        with patch('wt_media_agent.platforms.baidu.publisher.validate_schedule_window'):
+            self.assert_manual_editor_retained(publisher, '定时发布', 'window.finalClicks',
+                                               '确认描述 #测试话题', '[contenteditable]')
+        self.assertEqual(self.external, [])
+
+    def test_manual_still_hands_off_when_cover_and_appointment_cannot_be_filled(self):
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
+
+        def publisher(factory):
+            return BaiduPublisher(self.endpoint, browser_session_factory=factory,
+                browser_factory=lambda: BrowserPublisher(timeout=2),
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
+
+        with patch('wt_media_agent.platforms.baidu.publisher.validate_schedule_window'):
+            retained = self.assert_manual_editor_retained(publisher, '定时发布', 'window.finalClicks',
+                '确认描述 #测试话题', '[contenteditable]',
+                init_script='window.fixtureNeverPortraitPreview = true; window.fixtureOnlyLastMinute = true',
+                expected_incomplete=('竖版封面', '预约时间'))
+        self.assertEqual(retained.locator('[data-testid=cover-preview] img').first.get_attribute('src'),
+                         'https://baijiahao.baidu.com/fixture-cover/0')
+        self.assertEqual(retained.locator('[data-testid=select-cover]').inner_text(), '选择封面')
+        self.assertEqual(self.cover_processes, ['0', '1'])
+        self.assertTrue(retained.get_by_text('59分', exact=True).is_visible())
+        self.assertEqual(self.publish_posts, [])
+        self.assertEqual(self.external, [])
 
     def test_stop_and_changed_field_never_click_final(self):
         self.fill()
@@ -173,6 +498,18 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertTrue(all('/fixture-cover/' in source for source in self.publisher._covers))
         self.publisher.submit()
         self.assertEqual(self.page.evaluate('window.finalClicks'), 1)
+
+    def test_portrait_waits_for_a_new_decoded_crop_before_confirming(self):
+        self.page.evaluate('window.fixtureDelayedPortraitCrop=true')
+        self.publisher.timeout = 3
+        self.fill()
+        self.assertEqual(self.cover_processes, ['0', '1'])
+        self.assertEqual(self.publisher._covers, [
+            'https://baijiahao.baidu.com/fixture-cover/0',
+            'https://baijiahao.baidu.com/fixture-cover/1',
+        ])
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+        self.assertEqual(self.publish_posts, [])
 
     def test_temporary_cover_preview_is_not_frozen_before_platform_upload_finishes(self):
         self.fill()
@@ -372,6 +709,18 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertTrue(self.page.url.endswith('/builder/rc/home'))
         self.assertEqual(self.external,[])
 
+    def test_editor_route_is_used_when_popup_disappears_during_pointer_move(self):
+        self.home = '''<meta charset="utf-8">
+        <div id="home-publish-btn" style="width:40px;height:40px" onmouseenter="popup.hidden=false">＋</div>
+        <div id="popup" class="cheetah-popover-inner" hidden style="position:absolute;top:90px">
+          <a href="/builder/rc/edit" onmousemove="this.closest('div').hidden=true">发布视频</a>
+        </div>'''
+        self.publisher.timeout = 2
+        self.publisher.fill_form(self.page, self.payload, stopped=lambda: False)
+        self.assertTrue(self.page.url.endswith('/builder/rc/edit?type=videoV2'))
+        self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
+        self.assertEqual(self.publish_posts, [])
+
     def test_delayed_portrait_preview_uses_poll_budget_instead_of_action_timeout(self):
         self.page.evaluate('window.fixtureDelayedPortrait=true')
         self.page.set_default_timeout(200)
@@ -415,7 +764,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.page.evaluate("document.querySelector('#dialogs').addEventListener('change',e=>e.stopPropagation(),true)")
         # An invalid image never decodes, so form completion must time out.
         self.cover.write_bytes(b'\xff\xd8\xffinvalid fixture image')
-        with self.assertRaises(PlatformFormError):self.fill()
+        with self.assertRaises(PublicationCoverPreviewUnavailable):self.fill()
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
         self.page.evaluate("document.body.insertAdjacentHTML('beforeend','<div class=passMod_dialog-wrapper>security verification</div>')")
         with self.assertRaisesRegex(PublicationAccountActionRequired, '安全验证'):
@@ -439,6 +788,13 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
 
+    def test_manual_requires_confirmed_video_even_if_fields_are_visible(self):
+        self.page.add_init_script('window.fixtureUploadStalled=true')
+        with self.assertRaises(PlatformFormError):
+            self.publisher.fill_form(self.page, self.payload, stopped=lambda: False, manual=True)
+        self.assertEqual(self.cover_processes, [])
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
+
     def test_video_thumbnail_cannot_mask_failed_local_cover_decode(self):
         # The real modal also creates fresh blob images for video-frame choices.
         # A failed local cover must not become ready merely because those decode.
@@ -448,7 +804,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             e.target.closest('[role=dialog]').append(thumbnail);
         })''')
         self.cover.write_bytes(b'\xff\xd8\xffinvalid cover image')
-        with self.assertRaises(PlatformFormError):self.fill()
+        with self.assertRaises(PublicationCoverPreviewUnavailable):self.fill()
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
 
     def test_upload_restart_after_form_fill_blocks_final_click(self):
@@ -470,11 +826,31 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
 
     def test_recovered_editor_is_preserved_without_reupload_or_submit(self):
         self.page.add_init_script('window.fixtureRestoreEditor=true')
-        with self.assertRaisesRegex(PlatformFormError,'prior video'):
+        with self.assertRaisesRegex(ExistingPublicationDraft,'prior video'):
             self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
         self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
         self.assertEqual(self.page.locator('[contenteditable]').inner_text(),'default filename')
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
+
+    def test_manual_draft_conflict_waits_for_blank_editor_on_same_page(self):
+        self.page.add_init_script('window.fixtureRestoreEditor = !sessionStorage.getItem("discarded-test-draft")')
+        waits = []
+
+        def resolve_draft(show):
+            waits.append(self.page.url)
+            show()
+            self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
+            self.assertEqual(self.page.locator('[contenteditable]').inner_text(), 'default filename')
+            if len(waits) == 2:
+                self.page.evaluate('sessionStorage.setItem("discarded-test-draft", "1")')
+                self.page.reload(wait_until='domcontentloaded')
+
+        self.publisher.fill_form(self.page, self.payload, stopped=lambda: False,
+                                 wait_for_human=resolve_draft, manual=True)
+        self.assertEqual(waits, ['https://baijiahao.baidu.com/builder/rc/edit'] * 2)
+        self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
+        self.assertEqual(self.cover_processes, ['0', '1'])
+        self.assertEqual(self.publish_posts, [])
 
     def test_matching_unsubmitted_draft_replaces_current_video_without_adding_another(self):
         self.page.add_init_script("window.fixtureRestoreEditor=true;window.fixtureMatchingDraft=true")
@@ -486,7 +862,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
 
     def test_matching_text_without_explicit_prior_attempt_proof_is_preserved(self):
         self.page.add_init_script("window.fixtureRestoreEditor=true;window.fixtureMatchingDraft=true")
-        with self.assertRaisesRegex(PlatformFormError,'prior video'):
+        with self.assertRaisesRegex(ExistingPublicationDraft,'prior video'):
             self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
         self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)

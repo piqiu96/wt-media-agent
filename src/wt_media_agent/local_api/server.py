@@ -27,7 +27,8 @@ from wt_media_agent.local_api.reporting import (
     _duration_ms,
     _safe_groups,
 )
-from wt_media_agent.local_api.publication_run import publication_run_response
+from wt_media_agent.local_api.interaction_run import interaction_run_response
+from wt_media_agent.local_api.publication_run import publication_manual_response, publication_run_response
 from wt_media_agent.local_api.publication_draft import publication_draft_response, refusal
 from wt_media_agent.storage.publication_draft import PublicationDraftStore, MAX_DRAFT_BYTES
 from wt_media_agent.local_api.state import LocalAgentState
@@ -54,6 +55,7 @@ from wt_media_agent.clients.baidu import identity as baidu_identity
 from wt_media_agent.clients.bilibili import identity as bilibili_identity
 from wt_media_agent.services.browser import cookies as browser_cookies
 from wt_media_agent.services.browser import account_cookie
+from wt_media_agent.services.browser.session import ProfileReadSession, ProfileWindowOccupied
 from wt_media_agent.services.net.proxy import parse_first_proxy_address
 from wt_media_agent.runtime.constants import BITBROWSER_SCAN_REUSE_SECONDS
 from wt_media_agent.runtime.environment import (
@@ -96,6 +98,8 @@ class LocalApiServer:
         save_directories: Optional[SaveDirectoryStore] = None,
         publication_draft: Optional[PublicationDraftStore] = None,
         publication_job=None,
+        publication_loop=None,
+        interaction_loop=None,
         session_cache=None,
         publication_logs=None,
         agent_token: Optional[AgentToken] = None,
@@ -119,6 +123,8 @@ class LocalApiServer:
         self.save_directories = save_directories
         self.publication_draft = publication_draft
         self.publication_job = publication_job
+        self.publication_loop = publication_loop
+        self.interaction_loop = interaction_loop
         self.session_cache = session_cache
         self.publication_logs = publication_logs
         # Desktop 通过本机路由写入 Token，任务循环读取同一个对象。没装配时
@@ -663,10 +669,18 @@ class LocalApiServer:
 
         if account_id and not authorized():
             return 409, {'error': {'code': 'account_check_scope_unconfirmed', 'message': '无法确认账号检查操作与当前窗口的绑定'}}
-        devtools = ""
+        nav_data = None
         try:
-            devtools = self.bitbrowser.open_profile_with_devtools(profile_id)
-            cookies = browser_cookies.read_account_cookies(self.bitbrowser, profile_id, devtools)
+            session = ProfileReadSession(self.bitbrowser, profile_id, api_first=True, reuse_existing=True,
+                                         protect_owned=True, headless=True)
+            with session.browser() as devtools:
+                cookies = browser_cookies.read_account_cookies(self.bitbrowser, profile_id, devtools)
+                if platform == "bilibili":
+                    nav_data = bilibili_identity.fetch_nav_via_cdp(devtools)
+            if not session.untouched and not session.closed:
+                raise BitBrowserResponseError("无法确认账号检查窗口已关闭")
+        except ProfileWindowOccupied:
+            return 409, {"error": {"code": "profile_operation_busy", "message": "窗口正在打开，请稍后重试"}}
         except BitBrowserIdentityError:
             return 409, {"error": {"code": "bitbrowser_identity_unverifiable"}}
         except BitBrowserUnavailableError:
@@ -676,10 +690,6 @@ class LocalApiServer:
 
         except browser_cookies.LiveCookieReadError as exc:
             return 502, {"error": {"code": "account_check_live_read_failed", "message": str(exc)}}
-
-        nav_data = None
-        if platform == "bilibili" and devtools:
-            nav_data = bilibili_identity.fetch_nav_via_cdp(devtools)
 
         if platform == "baidu":
             result = baidu_identity.identify_baidu(cookies)
@@ -788,6 +798,16 @@ def _path_id(path: str, prefix: str, suffix: str) -> Optional[str]:
         return None
     middle = path[len(prefix) : len(path) - len(suffix)]
     return middle or None
+
+
+def _path_pair(path: str, prefix: str, separator: str, suffix: str) -> tuple[str, str] | None:
+    middle = _path_id(path, prefix, suffix)
+    if middle is None:
+        return None
+    parent, found, child = middle.partition(separator)
+    if not found or not parent or not child or '/' in parent or '/' in child:
+        return None
+    return parent, child
 
 
 def _cloud_failure(exc: Exception) -> tuple[int, dict[str, object]]:
@@ -936,6 +956,13 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
                 route.path[len(prefix):], self.headers.get('X-Publication-User-ID', ''), body)
             self._write_json(status, payload)
 
+        def _read_scene_body(self):
+            length = int(self.headers.get('content-length', '0'))
+            if not 0 < length <= 1024:
+                self.close_connection = True
+                raise ValueError('invalid body length')
+            return json.loads(self.rfile.read(length))
+
         def _handle_publication_run(self) -> None:
             if not api.auth_token:
                 self._write_json(401,{"error":"unauthorized"})
@@ -946,26 +973,48 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
                 self._write_json(404,{"error":"not_found"})
                 return
             try:
-                length=int(self.headers.get('content-length','0'))
-                if not 0 < length <= 1024:
-                    self.close_connection=True
-                    raise ValueError('invalid body length')
-                body=json.loads(self.rfile.read(length))
+                body = self._read_scene_body()
             except (ValueError,UnicodeDecodeError,RecursionError):
                 self._write_json(*refusal(400,'publication_input_invalid','发布现场输入无效'))
                 return
-            self._write_json(*publication_run_response(api.publication_job,
-                api.agent_token.get() if api.agent_token else None,
-                self.headers.get('X-Publication-User-ID',''),parts[4],parts[5],body))
+            token = api.agent_token.get() if api.agent_token else None
+            user = self.headers.get('X-Publication-User-ID', '')
+            if parts[5] == 'manual':
+                self._write_json(*publication_manual_response(api.publication_loop, token, user, parts[4], body))
+            else:
+                self._write_json(*publication_run_response(api.publication_job, token, user, parts[4], parts[5], body))
+
+        def _handle_interaction_run(self, ids, operation) -> None:
+            if not api.auth_token:
+                self._write_json(401, {"error": "unauthorized"})
+                return
+            if urlparse.urlsplit(self.path).query:
+                self._write_json(404, {"error": "not_found"})
+                return
+            try:
+                body = self._read_scene_body()
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                self._write_json(*refusal(400, 'interaction_input_invalid', '互动现场输入无效'))
+                return
+            token = api.agent_token.get() if api.agent_token else None
+            user = self.headers.get('X-Interaction-User-ID', '')
+            self._write_json(*interaction_run_response(
+                api.interaction_loop, token, user, *ids, operation, body,
+            ))
 
         def do_POST(self) -> None:
             if not self._check_auth():
                 self._write_json(401, {"error": "unauthorized"})
                 return
             route = urlparse.urlsplit(self.path).path
-            if (_path_id(route,"/api/v1/publication-run/","/scene") is not None
-                    or _path_id(route,"/api/v1/publication-run/","/resume") is not None):
+            if (_path_id(route, '/api/v1/publication-run/', '/scene') is not None
+                    or _path_id(route, '/api/v1/publication-run/', '/resume') is not None
+                    or _path_id(route, '/api/v1/publication-run/', '/manual') is not None):
                 self._handle_publication_run()
+            elif (ids := _path_pair(route, '/api/v1/interaction-run/', '/items/', '/scene')) is not None:
+                self._handle_interaction_run(ids, 'scene')
+            elif (ids := _path_pair(route, '/api/v1/interaction-run/', '/items/', '/resume')) is not None:
+                self._handle_interaction_run(ids, 'resume')
             elif self.path == "/api/v1/bit-account/bind":
                 status, payload = api.bit_account_bind_response(self._read_body())
                 self._write_json(status, payload)
@@ -1166,6 +1215,8 @@ def serve(
     save_directory_store: Optional[SaveDirectoryStore] = None,
     publication_draft: Optional[PublicationDraftStore] = None,
     publication_job=None,
+    publication_loop=None,
+    interaction_loop=None,
     session_cache=None,
     publication_logs=None,
     agent_token: Optional[AgentToken] = None,
@@ -1182,6 +1233,8 @@ def serve(
         save_directories=save_directory_store,
         publication_draft=publication_draft,
         publication_job=publication_job,
+        publication_loop=publication_loop,
+        interaction_loop=interaction_loop,
         session_cache=session_cache,
         publication_logs=publication_logs,
         agent_token=agent_token,

@@ -55,6 +55,8 @@ def read_metrics(aid, uid, *, fetch=fetch_public):
     body = fetch(aid)
     if not isinstance(body, dict) or type(body.get('code')) is not int:
         raise MetricsError('invalid_response')
+    if body['code'] == -404:
+        raise MetricsError('work_deleted')
     if body['code'] != 0:
         raise MetricsError('rate_limited' if body['code'] in (-412, -509, -799) else 'unavailable')
     data = body.get('data')

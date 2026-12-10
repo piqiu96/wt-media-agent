@@ -27,8 +27,8 @@ class ParallelPublicationLoopTests(unittest.TestCase):
             self.entered[i].set()
             self.release.wait(3)
         holder = AgentToken(); holder.set(token())
-        loop = PublicationLoop(holder, SimpleNamespace(claim=claim),
-            SimpleNamespace(run=run, recover=lambda *a: self.recovered.set()),
+        loop = PublicationLoop(holder, SimpleNamespace(claim=claim, recover_manual_claims=lambda *a, **kw: None),
+            SimpleNamespace(run=run, recover=lambda *a, **kwargs: self.recovered.set(), save_interrupted_manual_results=lambda *a: None),
             SimpleNamespace(tick=lambda *a, **kw: self.checked.set()),
             max_workers=windows, window_count=held)
         self.addCleanup(self.release.set)
@@ -179,8 +179,8 @@ class ParallelPublicationLoopTests(unittest.TestCase):
                 index = int(owner.task_id)-100
                 if index < len(entered): entered[index].set()
                 release.wait(3)
-            loop = PublicationLoop(holder,SimpleNamespace(claim=claim),
-                SimpleNamespace(run=run,recover=lambda *args:None),
+            loop = PublicationLoop(holder,SimpleNamespace(claim=claim, recover_manual_claims=lambda *a, **kw: None),
+                SimpleNamespace(run=run, recover=lambda *a, **kwargs: None, save_interrupted_manual_results=lambda *a: None),
                 SimpleNamespace(tick=lambda *args,**kwargs:None),window_count=journal.retained_window_count,
                 max_workers=10,max_automatic=5,
                 automatic_count=lambda parked:journal.retained_window_count(excluded_identities=parked))

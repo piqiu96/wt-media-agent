@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from wt_media_agent.local_api.state import LocalAgentState
 from wt_media_agent.local_api.server import LocalApiServer
-from wt_media_agent.clients.bitbrowser import BitBrowserResponseError
+from wt_media_agent.clients.bitbrowser import BitBrowserClient, BitBrowserResponseError
 
 
 class CookieClient:
@@ -22,8 +22,10 @@ class CookieClient:
     def open_profile(self, profile_id: str) -> None:
         self.opened.append(profile_id)
 
-    def open_profile_with_devtools(self, profile_id: str) -> str:
-        self.opened.append(profile_id)
+    def is_profile_closed(self, profile_id: str) -> bool:
+        return False
+
+    def current_profile_endpoint(self, profile_id: str) -> str:
         return "localhost:9222"
 
     def read_cookies(self, profile_id: str) -> list[dict[str, object]]:
@@ -46,10 +48,7 @@ class CookieClient:
 
 
 class ErrorClient(CookieClient):
-    def open_profile(self, profile_id: str) -> None:
-        raise BitBrowserResponseError("upstream unavailable")
-
-    def open_profile_with_devtools(self, profile_id: str) -> str:
+    def is_profile_closed(self, profile_id: str) -> bool:
         raise BitBrowserResponseError("upstream unavailable")
 
 
@@ -88,6 +87,49 @@ class LocalAccountCheckTests(unittest.TestCase):
         status,payload=server.account_check_response({"profile_id":"profile-1","platform":"bilibili"})
         self.assertEqual(status,200)
         self.assertEqual(payload["data"]["platform_account_id"],"293793435")
+
+    def test_closed_profile_is_opened_headless_and_released_after_check(self):
+        transport = mock.Mock(side_effect=lambda url, *_: {
+            "success": True,
+            "data": {"http": "127.0.0.1:9222"} if url.endswith("/browser/open") else {},
+        })
+        client = BitBrowserClient("http://127.0.0.1:54345", transport=transport)
+        server = LocalApiServer(LocalAgentState(), bitbrowser=client)
+
+        with mock.patch.object(client, "close_profile_verified", return_value=True) as close:
+            status, payload = server.account_check_response({"profile_id": "profile-1", "platform": "bilibili"})
+
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["login_status"], "normal")
+        opens = [call.args[1] for call in transport.call_args_list if call.args[0].endswith("/browser/open")]
+        self.assertEqual(opens, [{"id": "profile-1", "args": ["--headless"], "ignoreDefaultUrls": True}])
+        self.nav.assert_called_once_with("127.0.0.1:9222")
+        close.assert_called_once_with("profile-1", "127.0.0.1:9222", owned_only=True)
+
+    def test_existing_manual_profile_is_read_without_opening_or_closing_it(self):
+        transport = mock.Mock(return_value={"success": True, "data": {"profile-1": 9222}})
+        client = BitBrowserClient("http://127.0.0.1:54345", transport=transport)
+        server = LocalApiServer(LocalAgentState(), bitbrowser=client)
+
+        status, payload = server.account_check_response({"profile_id": "profile-1", "platform": "bilibili"})
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(all(call.args[0].endswith("/browser/ports") for call in transport.call_args_list))
+        self.nav.assert_called_once_with("127.0.0.1:9222")
+
+    def test_closed_profile_is_released_even_if_live_cookie_read_fails(self):
+        self.live.side_effect = RuntimeError("CDP unavailable")
+        client = mock.Mock()
+        client.is_profile_closed.return_value = True
+        client.open_profile_for_check.return_value = "127.0.0.1:9222"
+        client.close_profile_verified.return_value = True
+        server = LocalApiServer(LocalAgentState(), bitbrowser=client)
+
+        status, payload = server.account_check_response({"profile_id": "profile-1", "platform": "bilibili"})
+
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["error"]["code"], "account_check_live_read_failed")
+        client.close_profile_verified.assert_called_once_with("profile-1", "127.0.0.1:9222", owned_only=True)
 
     def test_live_read_failure_never_uses_saved_cookie(self):
         self.live.side_effect=RuntimeError("CDP unavailable")

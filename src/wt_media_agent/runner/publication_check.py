@@ -47,7 +47,7 @@ class PublicationCheckJob:
         if (not all(_identity(value) for value in identities)
                 or task.get('operator_id') != user or attempt.get('executor_user_id') != user
                 or attempt.get('publication_id') != task['id'] or task.get('current_attempt_id') != attempt['id']
-                or task.get('status') != 'reviewing' or task.get('platform') not in ('baidu', 'bilibili') or source.get('platform', 'baidu') != task.get('platform')
+                or task.get('status') not in ('reviewing', 'scheduled') or task.get('platform') not in ('baidu', 'bilibili') or source.get('platform', 'baidu') != task.get('platform')
                 or task.get('revision') != claim['expected_revision']
                 or attempt['profile_id'] != source['profile_id']
                 or not isinstance(source.get('platform_uid'), str) or not source['platform_uid']
@@ -122,8 +122,10 @@ class PublicationCheckJob:
                                   'Cloud 已确认核验结果', label=f"核验 #{claim['generation']}")
         self._change(user, state, 'settled')
 
-    def _claim(self, token, state):
+    def _claim(self, token, state, *, recovery_only=False):
         options = {'window_free': True} if state.get('window_free') else {}
+        if recovery_only:
+            options['recovery_only'] = True
         return self.cloud.claim_publication_check(token, state['request_key'], capacity=state['capacity'], **options)
 
     def tick(self, token, user, *, current, recovery_only=False):
@@ -146,7 +148,7 @@ class PublicationCheckJob:
                     return self._flush(token, user, state, current)
                 if state['phase'] == 'active' and current():
                     try:
-                        replay = self._claim(token, state)
+                        replay = self._claim(token, state, recovery_only=True)
                     except CloudError:
                         # A current same-owner replacement session can only settle this
                         # never-opened local reservation, not inherit the old work grant.

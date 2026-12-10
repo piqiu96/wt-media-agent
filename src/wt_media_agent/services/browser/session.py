@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 
 class BrowserSession:
-    def __init__(self, endpoint, *, playwright_factory=None, close_page_on_exit=False):
+    def __init__(self, endpoint, *, playwright_factory=None, close_page_on_exit=False, connect_timeout_ms=30000):
         parsed = urlsplit('http://' + endpoint)
         if (parsed.hostname not in ('127.0.0.1', 'localhost', '::1') or not parsed.port
                 or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
@@ -12,6 +12,7 @@ class BrowserSession:
         self.endpoint = 'http://' + endpoint
         self._factory = playwright_factory
         self._close_page_on_exit = close_page_on_exit
+        self._connect_timeout_ms = connect_timeout_ms
         self._runtime = None
         self.page = None
 
@@ -28,7 +29,7 @@ class BrowserSession:
             playwright = manager.start()
             self._runtime = playwright
             browser = playwright.chromium.connect_over_cdp(
-                self.endpoint, is_local=True, timeout=30000)
+                self.endpoint, is_local=True, timeout=self._connect_timeout_ms)
             if len(browser.contexts) != 1:
                 raise RuntimeError('expected the existing BitBrowser default context')
             self.page = browser.contexts[0].new_page()
@@ -39,6 +40,11 @@ class BrowserSession:
             except Exception:
                 pass  # Cleanup must not hide the failed connection.
             raise
+
+    def retain_page(self):
+        if self.page is None or self.page.is_closed():
+            raise RuntimeError('publication editor is unavailable')
+        self._close_page_on_exit = False
 
     def close(self):
         runtime, self._runtime = self._runtime, None
@@ -66,7 +72,8 @@ class ProfileWindowOccupied(RuntimeError):
 
 class ProfileReadSession:
     """Read the Profile under the caller's operation lock and own only scenes opened here."""
-    def __init__(self, bitbrowser, profile_id, *, before_open=lambda: None, opened=lambda endpoint: None, api_first=False, reuse_existing=False, protect_owned=False):
+    def __init__(self, bitbrowser, profile_id, *, before_open=lambda: None, opened=lambda endpoint: None,
+                 api_first=False, reuse_existing=False, protect_owned=False, headless=False):
         self.bitbrowser = bitbrowser
         self.profile_id = profile_id
         self.closed = False
@@ -75,6 +82,7 @@ class ProfileReadSession:
         self._api_first = api_first
         self._reuse_existing = reuse_existing
         self._protect_owned = protect_owned
+        self._headless = headless
         self._before_open = before_open
         self._opened = opened
 
@@ -109,7 +117,8 @@ class ProfileReadSession:
             self._before_open()
             self._opening_attempted = True
             self.closed = False  # Invalidate even if the actual open reply is lost.
-        endpoint = self.bitbrowser.open_profile_for_check(self.profile_id, before_open=before_open)
+        options = {'headless': True} if self._headless else {}
+        endpoint = self.bitbrowser.open_profile_for_check(self.profile_id, before_open=before_open, **options)
         self.browser_used = True
         try:
             self._opened(endpoint)

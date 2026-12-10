@@ -70,6 +70,100 @@ class BrowserPublisherTests(unittest.TestCase):
         self.assertEqual(route.abort.call_count,2)
         with self.assertRaises(PlatformFormError):adapter.protect_scene(Mock())
 
+    def test_scheduled_post_requires_unique_exact_timer_and_form_encoding(self):
+        from unittest.mock import Mock
+        from wt_media_agent.platforms.publish import parse_scheduled_publish_at
+
+        adapter = BrowserPublisher()
+        adapter._description = 'confirmed'
+        adapter._scheduled_publish_at = parse_scheduled_publish_at('2026-12-08T08:50:00Z')
+        request = Mock(method='POST', url='https://baijiahao.baidu.com/pcui/article/publish?type=video')
+        request.headers = {'content-type': 'application/x-www-form-urlencoded;charset=UTF-8'}
+        request.post_data = 'title=confirmed&timer_time=1796719800&publish_statement='
+        self.assertTrue(adapter._matches_scheduled_post(request))
+        for body in (None, 'title=confirmed', 'title=confirmed&timer_time=0',
+                     'title=confirmed&timer_time=1796719860', 'title=confirmed&timer_time=1796719800000',
+                     'title=confirmed&timer_time=1796719800&timer_time=1796719800',
+                     'title=confirmed&timer_time=&timer_time=1796719800',
+                     'title=other&timer_time=1796719800'):
+            with self.subTest(body=body):
+                request.post_data = body
+                self.assertFalse(adapter._matches_scheduled_post(request))
+        request.headers = {'content-type': 'application/json'}
+        request.post_data = '{"title":"confirmed","timer_time":"1796719800"}'
+        self.assertFalse(adapter._matches_scheduled_post(request))
+
+    def test_scheduled_receipt_requires_numeric_timer_from_the_accepted_response(self):
+        import json
+        from wt_media_agent.platforms.baidu.publisher import accepted_receipt
+        from wt_media_agent.platforms.publish import parse_scheduled_publish_at
+
+        scheduled = parse_scheduled_publish_at('2026-12-08T08:50:00Z')
+        receipt = {'article_id': '1862233438702758904', 'timer_time': 1796719800,
+                   'publish_time': 1796716333}
+        capture = {'count': 1, 'title': 'confirmed', 'status': 200,
+                   'text': json.dumps({'errno': 0, 'ret': receipt})}
+        self.assertEqual(accepted_receipt(capture, 'confirmed', scheduled)['platform_work_id'],
+                         receipt['article_id'])
+        for value in (None, '1796719800', 1796719800000, 1796719860, 0):
+            with self.subTest(timer=value), self.assertRaises(PlatformFormError):
+                capture['text'] = json.dumps({'errno': 0, 'ret': dict(receipt, timer_time=value)})
+                accepted_receipt(capture, 'confirmed', scheduled)
+
+        capture['text'] = json.dumps({'errno': 0, 'ret': {'nid': '123', 'timer_time': 1796719800}})
+        with self.assertRaises(PlatformFormError):
+            accepted_receipt(capture, 'confirmed', scheduled)
+        self.assertEqual(accepted_receipt(capture, 'confirmed'), {'platform_work_id': '123'})
+
+    def test_stop_after_final_click_aborts_the_delayed_scheduled_post(self):
+        from unittest.mock import Mock
+        from wt_media_agent.platforms.publish import parse_scheduled_publish_at
+
+        adapter = BrowserPublisher()
+        page = Mock()
+        adapter.protect_scene(page)
+        _, guard = page.route.call_args.args
+        adapter._scheduled_publish_at = parse_scheduled_publish_at('2026-12-08T08:50:00Z')
+        adapter._description = 'confirmed'
+        adapter._submitted = True
+        adapter._stopped = lambda: True
+        route = Mock()
+        route.request.method = 'POST'
+        route.request.url = 'https://baijiahao.baidu.com/pcui/article/publish?type=video'
+        route.request.headers = {'content-type': 'application/x-www-form-urlencoded'}
+        route.request.post_data = 'title=confirmed&timer_time=1796719800'
+
+        guard(route)
+
+        route.abort.assert_called_once()
+        route.fallback.assert_not_called()
+        adapter._stopped = lambda: False
+        guard(route)
+        self.assertEqual(route.abort.call_count, 2)
+        route.fallback.assert_not_called()
+
+    def test_scheduled_rejection_aborts_retries_and_cannot_produce_receipt(self):
+        from unittest.mock import Mock
+        from wt_media_agent.platforms.publish import parse_scheduled_publish_at
+
+        adapter = BrowserPublisher()
+        page = Mock()
+        adapter.protect_scene(page)
+        pattern, guard = page.route.call_args.args
+        adapter._scheduled_publish_at = parse_scheduled_publish_at('2026-12-10T05:30:00Z')
+        adapter._submitted = True
+        route = Mock()
+        route.request.method = 'POST'
+        route.request.url = 'https://baijiahao.baidu.com/pcui/article/publish'
+        self.assertIsNotNone(pattern.fullmatch(route.request.url))
+        guard(route)
+        route.request.url += '?type=video'
+        guard(route)
+        self.assertEqual(route.abort.call_count, 2)
+        route.fallback.assert_not_called()
+        with self.assertRaisesRegex(PlatformFormError, '定时发布请求'):
+            adapter.read_receipt()
+
     def test_receipt_without_this_instance_submit_is_rejected(self):
         adapter=BrowserPublisher()
         with self.assertRaises(PlatformFormError):adapter.read_receipt()
@@ -90,7 +184,7 @@ class BrowserPublisherTests(unittest.TestCase):
                 adapter._wait(lambda:False,stage='cover_preview_replaced',cover_index=0)
         self.assertEqual(len(captured.output),2)
         self.assertIn('stage=cover_preview_replaced cover_index=0 outcome=started',captured.output[0])
-        self.assertIn('outcome=failed error_type=PlatformFormError',captured.output[1])
+        self.assertIn('outcome=failed error_type=_EditorWaitTimeout',captured.output[1])
         def private_failure():
             raise ValueError('private url token and publication text')
         with self.assertLogs('wt_media_agent.platforms.baidu.publisher',level='INFO') as captured:

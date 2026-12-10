@@ -5,10 +5,11 @@ import zlib
 from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import replace
 
 import test_baidu_publisher_browser as browser_harness
-from wt_media_agent.platforms.bilibili.publisher import BrowserPublisher, PlatformFormError
-from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublicationAccountActionRequired, PublishPayload
+from wt_media_agent.platforms.bilibili.publisher import BilibiliPublisher, BrowserPublisher, PlatformFormError
+from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublicationAccountActionRequired, PublishPayload, parse_scheduled_publish_at
 from wt_media_agent.services.browser.session import BrowserSession
 from wt_media_agent.clients.bilibili.cover import cover_upload_kind
 
@@ -71,6 +72,7 @@ class BilibiliPublisherBrowserTests(unittest.TestCase):
             else:
                 self.unexpected.append(url)
                 route.abort()
+        self.isolated_route = isolated
         self.page.route('**/*', isolated)
         self.adapter = FastPublisher(timeout=2)
 
@@ -495,6 +497,63 @@ self.addEventListener('message',e=>e.waitUntil(fetch('/preupload?name=video.mp4&
         with self.assertRaises(PlatformFormError):
             self.adapter.submit()
         self.assertEqual(self.sent, 0)
+
+    def test_scheduled_form_submits_exact_platform_timestamp(self):
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
+        self.fill()
+        self.assertEqual(self.page.locator('.date-picker-date .date-show').inner_text(), '2026-12-10')
+        self.assertEqual(self.page.locator('.date-picker-timer .date-show').inner_text(), '13:30')
+        self.adapter.submit()
+        self.assertEqual(self.adapter.read_receipt()['platform_work_id'], '123')
+        self.assertEqual(self.sent, 1)
+        self.assertEqual(self.unexpected, [])
+
+    def test_scheduled_form_rejects_request_with_different_timestamp(self):
+        self.payload = replace(self.payload, scheduled_publish_at=parse_scheduled_publish_at('2026-12-10T05:30:00Z'))
+        self.fill()
+        self.page.evaluate('window.fixture.mutateSchedule = true')
+        self.adapter.submit()
+        self.page.wait_for_timeout(200)
+        self.assertEqual(self.page.evaluate('window.fixture.submitted'), 1)
+        self.assertEqual(self.sent, 0)
+
+    def test_manual_observer_matches_uploaded_video_and_records_aid(self):
+        from wt_media_agent.platforms.publish import ManualPublishReceipt
+
+        def publisher(factory):
+            return BilibiliPublisher(self.endpoint, browser_session_factory=factory, browser_factory=FastPublisher,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': '456'})
+
+        def operator(editor):
+            self.assertEqual(editor.evaluate('window.fixture.submitted'), 0)
+            editor.get_by_role('button', name='立即投稿', exact=True).click()
+
+        self.assertEqual(browser_harness.BrowserPublisherBrowserTests.assert_manual_receipt_observed(
+            self, publisher, operator), [ManualPublishReceipt('123', 0)])
+        self.assertEqual(self.sent, 1)
+
+    def test_manual_handoff_retains_editor_after_disconnect(self):
+        def publisher(factory):
+            return BilibiliPublisher(self.endpoint, browser_session_factory=factory, browser_factory=FastPublisher,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': '456'})
+        browser_harness.BrowserPublisherBrowserTests.assert_manual_editor_retained(
+            self, publisher, '立即投稿', 'window.fixture.submitted', '演示说明', '.ql-editor')
+        self.assertEqual(self.sent, 1)
+        self.assertEqual(self.unexpected, [])
+
+    def test_manual_still_hands_off_when_partition_cannot_be_filled(self):
+        self.payload.content['bilibili']['partition_name'] = '已下线分区'
+
+        def publisher(factory):
+            return BilibiliPublisher(self.endpoint, browser_session_factory=factory, browser_factory=FastPublisher,
+                identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': '456'})
+
+        retained = browser_harness.BrowserPublisherBrowserTests.assert_manual_editor_retained(
+            self, publisher, '立即投稿', 'window.fixture.submitted', '演示说明', '.ql-editor',
+            expected_incomplete=('分区',))
+        self.assertEqual(retained.locator('.label-item-v2-content').all_text_contents(), ['游戏', '画中画'])
+        self.assertEqual(self.sent, 0)
+        self.assertEqual(self.unexpected, [])
 
     def test_full_form_covers_tags_and_one_accepted_receipt(self):
         self.fill()

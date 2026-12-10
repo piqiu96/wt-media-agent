@@ -57,6 +57,18 @@ import wt_media_agent.bootstrap.app
             with self.subTest(change=change), self.assertRaises(PlatformFormError):
                 self.validate({**self.body, **change})
 
+    def test_scheduled_post_requires_exact_timestamp(self):
+        from datetime import datetime, timezone
+        scheduled = datetime(2026, 12, 10, 5, 30, tzinfo=timezone.utc)
+        timestamp = int(scheduled.timestamp())
+        context = dict(cid=777, filename='uploaded-video', statement_id=7,
+                       cover_urls={key: self.body[key] for key in ('cover', 'cover43')},
+                       scheduled_publish_at=scheduled)
+        validate_submit_body({**self.body, 'dtime': timestamp}, self.content, **context)
+        for wrong in (None, 0, str(timestamp), timestamp + 60):
+            with self.subTest(wrong=wrong), self.assertRaises(PlatformFormError):
+                validate_submit_body({**self.body, 'dtime': wrong}, self.content, **context)
+
     def test_final_post_may_omit_only_confirmed_rejected_tags(self):
         content = copy.deepcopy(self.content)
         content['bilibili']['tags'] = ['游戏', 'rejected', '画中画']
@@ -259,7 +271,7 @@ import wt_media_agent.bootstrap.app
         page = MagicMock()
         adapter.protect_scene(page)
         guard = page.route.call_args.args[1]
-        adapter._payload = MagicMock(content=self.content)
+        adapter._payload = MagicMock(content=self.content, scheduled_publish_at=None)
         adapter._cid, adapter._filename, adapter._statement_id = 777, 'uploaded-video', 7
         adapter._cover_urls = {k: self.body[k] for k in ('cover', 'cover43')}
         import json

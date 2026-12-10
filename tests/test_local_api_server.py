@@ -15,6 +15,7 @@ import json
 import re
 import threading
 import unittest
+from unittest.mock import Mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import sys
@@ -192,6 +193,41 @@ class AgentTokenRouteTests(unittest.TestCase):
         self.assertEqual(payload["error"]["code"], "agent_token_unavailable")
 
 
+class PublicationManualRouteTest(unittest.TestCase):
+    def test_manual_route_requires_native_auth_and_returns_admitted_attempt(self):
+        token = AgentToken()
+        token.set('native-agent-token')
+        loop = Mock()
+        loop.start_manual.return_value = {'attempt_id': '5', 'status': 'preparing'}
+        api = LocalApiServer(LocalAgentState(), bitbrowser=UnusedBitBrowser(), publication_loop=loop,
+                             agent_token=token, auth_token='runtime-token')
+        with ThreadingHTTPServer(('127.0.0.1', 0), make_handler(api)) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for authorization, body, status in ((None, {'expected_revision': '7'}, 401),
+                        ('Bearer runtime-token', {'expected_revision': 7}, 400),
+                        ('Bearer runtime-token', {'expected_revision': '7'}, 202)):
+                    with self.subTest(status=status):
+                        headers = {'Content-Type': 'application/json', 'X-Publication-User-ID': '3'}
+                        if authorization:
+                            headers['Authorization'] = authorization
+                        connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=3)
+                        try:
+                            connection.request('POST', '/api/v1/publication-run/9/manual', json.dumps(body), headers)
+                            response = connection.getresponse()
+                            self.assertEqual(response.status, status)
+                            payload = json.loads(response.read())
+                            if status == 202:
+                                self.assertEqual(payload, {'data': loop.start_manual.return_value})
+                        finally:
+                            connection.close()
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=5)
+        loop.start_manual.assert_called_once_with('native-agent-token', '3', '9', '7')
+
+
 class StatusScanParameterTests(unittest.TestCase):
     """`?scan=reuse` is the only way to ask for a cached BitBrowser scan.
 
@@ -365,10 +401,9 @@ def _served_operations() -> set[tuple[str, str]]:
     stream that never returns, and a check that cannot include it would report a
     contract route as missing for the wrong reason.
 
-    Two shapes count as a branch: an exact `self.path == "/literal"` comparison,
-    and a `_path_id(route, "/prefix/", "/suffix")` lookup, which is how routes
-    with an id in the middle are matched. The latter is recorded with a
-    `{param}` placeholder so it can be compared against the contract template.
+    Exact path comparisons and `_path_id` / `_path_pair` lookups count as routes.
+    The matchers' literal segments form the contract template with `{param}`
+    placeholders for their IDs.
     """
     tree = ast.parse(
         (
@@ -387,16 +422,11 @@ def _served_operations() -> set[tuple[str, str]]:
                 if (
                     isinstance(node, ast.Call)
                     and isinstance(node.func, ast.Name)
-                    and node.func.id == "_path_id"
-                    and len(node.args) == 3
-                    and isinstance(node.args[1], ast.Constant)
-                    and isinstance(node.args[2], ast.Constant)
-                    and isinstance(node.args[1].value, str)
-                    and isinstance(node.args[2].value, str)
+                    and node.func.id in {"_path_id", "_path_pair"}
+                    and len(node.args) == (3 if node.func.id == "_path_id" else 4)
+                    and all(isinstance(arg, ast.Constant) and isinstance(arg.value, str) for arg in node.args[1:])
                 ):
-                    served.add(
-                        (http_method, f"{node.args[1].value}{{param}}{node.args[2].value}")
-                    )
+                    served.add((http_method, "{param}".join(arg.value for arg in node.args[1:])))
                 if not isinstance(node, ast.Compare) or len(node.ops) != 1:
                     continue
                 if not isinstance(node.ops[0], ast.Eq) or len(node.comparators) != 1:

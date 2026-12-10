@@ -27,12 +27,30 @@ class PublicationLoopTests(unittest.TestCase):
             if self.failure:raise self.failure
             value, self.claim = self.claim, None
             return value
-        def recover(t,u):self.calls.append(('recover',t,u))
+        def recover(t,u,**kwargs):self.calls.append(('recover',t,u))
         def run(t,c,i,*,current):self.calls.append(('run',t,c,i,current))
-        self.prep=SimpleNamespace(claim=claim)
-        self.job=SimpleNamespace(recover=recover,run=run)
+        self.prep=SimpleNamespace(claim=claim, recover_manual_claims=lambda *args, **kwargs: None)
+        self.job=SimpleNamespace(recover=recover, run=run, save_interrupted_manual_results=lambda *args: None)
         self.check=SimpleNamespace(tick=lambda t,u,**kw:self.calls.append(("check",t,u)) if kw["current"]() and not kw.get("recovery_only") else None)
         self.loop=PublicationLoop(self.holder,self.prep,self.job,self.check, window_count=lambda: 0, thread_factory=InlineThread)
+    def test_manual_start_routes_authenticated_owner_to_regular_worker(self):
+        value = token()
+        self.holder.set(value)
+        identity = SimpleNamespace(key='attempt-key', attempt_id='5')
+        self.prep.claim_manual = lambda t, user, task, revision: (
+            {'owner': user, 'task': task, 'revision': revision}, identity)
+        with self.assertRaises(AgentAuthError):
+            self.loop.start_manual(value, '4', '9', '7')
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.loop.start_manual(value, '3', '9', '7'),
+                         {'attempt_id': '5', 'status': 'preparing'})
+        operation, current_token, claim, received_id, current = self.calls.pop()
+        self.assertEqual((operation, current_token, claim, received_id),
+                         ('run', value, {'owner': '3', 'task': '9', 'revision': '7'}, identity))
+        self.assertTrue(current())
+        self.holder.set(token(user=4))
+        self.assertFalse(current())
+
     def test_absent_or_malformed_token_never_calls_cloud(self):
         self.loop.tick();self.assertEqual(self.calls,[])
         for value in ('opaque','v1.not-json.s',token(user=True),token(user=0),token(exp=1)):
@@ -54,7 +72,7 @@ class PublicationLoopTests(unittest.TestCase):
         self.holder.set(token(user=8));self.assertFalse(run[4]())
     def test_token_replaced_during_recovery_never_claims(self):
         t=token();self.holder.set(t)
-        self.job.recover=lambda t,u:self.holder.set(token(user=8))
+        self.job.recover=lambda t,u,**kwargs:self.holder.set(token(user=8))
         self.loop.tick();self.assertEqual(self.calls,[])
     def test_stop_disables_current_execution_and_new_polls(self):
         self.holder.set(token());self.claim=({},'i');self.loop.tick();current=next(call for call in self.calls if call[0]=='run')[4]

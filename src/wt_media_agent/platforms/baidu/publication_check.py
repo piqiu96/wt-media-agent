@@ -167,8 +167,12 @@ class BaiduPublicationChecker:
         log(f'百度单稿详情 article_id={reference.submission_id}，status={shown_status}，is_published={shown_published}')
         if (not isinstance(status, str) or not status or type(published) is not int or published not in (0, 1)
                 or (status == 'publish' and published != 1)
-                or (published == 1 and status not in ('publish', 'analyze', 'audit'))):
+                or (published == 1 and status not in ('publish', 'analyze', 'audit', 'pre_publish'))):
             raise BaiduPublicationApiError('submission publication status is incomplete or inconsistent')
+        if status == 'pre_publish':
+            return PublicWorkObservation('reviewing', '平台已排定发布时间，原稿待公开',
+                '原账号和投稿 ID 匹配，百度稿件详情显示预约待公开',
+                reference.submission_id, target, lookup_result='found')
         if status != 'publish':
             return PublicWorkObservation('reviewing', '平台尚未确认原稿已发布',
                 '原账号和投稿 ID 匹配，百度稿件详情尚未确认发布',

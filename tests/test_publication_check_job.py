@@ -176,6 +176,13 @@ class PublicCheckJobTests(unittest.TestCase):
         self.assertEqual(response['error']['code'], 'profile_operation_busy')
         self.assertIn('窗口', response['error']['message'])
         self.bit.close_profile.assert_not_called()
+    def test_due_scheduled_task_uses_original_read_only_check(self):
+        self.claim['task']['status'] = 'scheduled'
+        self.job.tick('token', '9', current=lambda: True)
+        self.reader.read.assert_called_once()
+        self.cloud.observe_publication.assert_called_once()
+        self.assertEqual(self.cloud.observe_publication.call_args.args[-1]['observation']['conclusion'], 'published')
+
     def test_initial_foreign_session_does_not_claim(self):
         self.job.tick('token','9',current=lambda:False)
         self.cloud.claim_publication_check.assert_not_called()

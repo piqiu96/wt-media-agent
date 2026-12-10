@@ -160,24 +160,30 @@ class BitBrowserClient:
         """
         self._post("/browser/open-url", {"id": profile_id, "url": url})
 
-    def open_profile_for_check(self, profile_id: str, *, before_open=lambda: None) -> str:
+    def open_profile_for_check(self, profile_id: str, *, headless: bool = False, before_open=lambda: None) -> str:
         """Open only a closed Profile; never adopt a manual or racing window."""
         ports = self._check_success(self._post('/browser/ports', {'ids': [profile_id]}))
         if ports.get(profile_id):
             raise BitBrowserResponseError('Profile is already open; read-only check deferred')
+        payload = {'id': profile_id}
+        if headless:
+            payload.update(args=['--headless'], ignoreDefaultUrls=True)
         # Persist possible-open only after this read-only preflight succeeds.
         before_open()
         # Unlike publication preparation, an already-opening response is a refusal.
-        data = self._check_success(self._post_with_timeout('/browser/open', {'id': profile_id}, self._mutation_timeout()))
+        data = self._check_success(self._post_with_timeout('/browser/open', payload, self._mutation_timeout()))
         endpoint = str(data.get('http') or '').strip()
         if not endpoint:
             raise BitBrowserResponseError('New check Profile returned no owned endpoint')
         return endpoint
 
-    def open_profile_for_publication(self, profile_id: str) -> str:
+    def open_profile_for_publication(self, profile_id: str, *, headless: bool = True, before_open=lambda: None) -> str:
         if not self.is_profile_closed(profile_id):
             raise BitBrowserResponseError('Publication Profile is already open')
-        payload = {'id': profile_id, 'args': ['--headless'], 'ignoreDefaultUrls': True}
+        payload = {'id': profile_id, 'ignoreDefaultUrls': True}
+        if headless:
+            payload['args'] = ['--headless']
+        before_open()
         try:
             data = self._check_success(self._post_with_timeout('/browser/open', payload, self._mutation_timeout()))
             endpoint = str(data.get('http') or '').strip()
@@ -267,6 +273,30 @@ class BitBrowserClient:
             if time.monotonic() >= deadline:
                 return False
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+
+    def publication_scene_is_closed(self, profile_id: str, endpoint: str | None) -> bool:
+        payload = {'ids': [profile_id]}
+        response = self._post('/browser/ports', payload)
+        ports = self._check_success(response)
+        if not isinstance(response.get('data'), dict):
+            return False
+        if endpoint is None:
+            # 启动应答丢失时，CDP 端口可能还没出现。必须同时确认没有原 Profile 进程。
+            if ports.get(profile_id):
+                return False
+            response = self._post('/browser/pids/alive', payload)
+            pids = self._check_success(response)
+            return isinstance(response.get('data'), dict) and not pids.get(profile_id)
+        parsed = urlsplit('http://' + endpoint)
+        if parsed.hostname not in ('127.0.0.1', 'localhost', '::1') or not parsed.port:
+            return False
+        if str(ports.get(profile_id) or '') == str(parsed.port):
+            return False
+        try:
+            with socket.create_connection((parsed.hostname, parsed.port), timeout=1.0):
+                return False
+        except OSError as error:
+            return error.errno == errno.ECONNREFUSED
 
     def _read_profile_runtime_fields(self, profile_id: str) -> dict[str, object]:
         """Read fields required by /browser/update from the local profile detail.

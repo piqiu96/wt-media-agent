@@ -13,12 +13,18 @@ from urllib import error as urlerror
 from urllib import request
 
 from wt_media_agent.runtime.constants import PUBLICATION_REPORT_OPERATIONS
-from wt_media_agent.clients.cloud.contract import supports_independent_profile_read, supports_window_free_checks
+from wt_media_agent.clients.cloud.contract import (
+    supports_independent_profile_read, supports_interaction, supports_manual_publication_receipt,
+    supports_scheduled_publication, supports_window_free_checks,
+)
 from wt_media_agent.clients.cloud.errors import (
     AgentAuthError,
+    CloudError,
     CloudUnavailableError,
     failure_from,
 )
+from wt_media_agent.clients.bilibili.metrics import decimal_id
+from wt_media_agent.clients.cloud.interaction import COMMENT_SYNC_PATH, INTERACTION_PATH, parse_claim
 from wt_media_agent.clients.cloud.transfer import (
     TransferIntegrityRejectedError,
     TransferLease,
@@ -57,25 +63,104 @@ class CloudAgentClient:
         # 所以单独用一个返回状态码的 transport。
         self._transfer_transport = transfer_transport or self._http_transfer_transport
 
-    def claim_work_metrics(self, token):
-        response = self._transport('POST', '/api/v1/cloud-agent/work-metrics/claim', {}, _bearer(token))
+    def claim_work_metrics(self, token, *, supported_platforms=('bilibili',)):
+        from wt_media_agent.clients.baidu.publication import is_submission_id
+
+        platforms = list(supported_platforms)
+        response = self._transport('POST', '/api/v1/cloud-agent/work-metrics/claim',
+                                   {'supported_platforms': platforms}, _bearer(token))
         _raise_on_failure(response)
         if 'data' not in response or (response['data'] is not None and not isinstance(response['data'], Mapping)):
             raise CloudUnavailableError('work metrics claim malformed')
         data = response['data']
         if data is not None:
-            from wt_media_agent.clients.bilibili.metrics import decimal_id
-            if (not all(decimal_id(data.get(k)) for k in ('work_id', 'platform_work_id', 'platform_account_uid'))
-                    or not isinstance(data.get('lease_token'), str) or len(data['lease_token']) != 64
-                    or any(c not in '0123456789abcdef' for c in data['lease_token'])):
+            platform = data.get('platform', 'bilibili')
+            lease = data.get('lease_token')
+            if (platform not in ('bilibili', 'baidu') or platform not in platforms
+                    or not decimal_id(data.get('work_id'))
+                    or not isinstance(lease, str) or len(lease) != 64
+                    or any(c not in '0123456789abcdef' for c in lease)):
                 raise CloudUnavailableError('work metrics identity malformed')
+            platform_id = is_submission_id if platform == 'baidu' else decimal_id
+            if not all(platform_id(data.get(k)) for k in ('platform_work_id', 'platform_account_uid')):
+                raise CloudUnavailableError('work metrics identity malformed')
+            if platform == 'baidu' and (
+                not is_submission_id(data.get('platform_submission_id'))
+                or not decimal_id(data.get('media_account_id'))
+                or not all(isinstance(data.get(k), str) and 0 < len(data[k]) <= 255
+                           and data[k].isprintable() and data[k] == data[k].strip()
+                           for k in ('bit_profile_id', 'bit_main_user_id'))
+            ):
+                raise CloudUnavailableError('work metrics binding malformed')
         return data
 
     def report_work_metrics(self, token, work_id, body):
-        from wt_media_agent.clients.bilibili.metrics import decimal_id
         if not decimal_id(work_id):
             raise ValueError('invalid work identity')
         return _expect_data(self._transport('POST', f'/api/v1/cloud-agent/work-metrics/{work_id}/report', body, _bearer(token)))
+
+    def _claim_interaction_work(self, token, path, supported_platforms, request_key):
+        body = {} if supported_platforms is None else {'supported_platforms': list(supported_platforms)}
+        if request_key is not None:
+            body['request_key'] = request_key
+        response = self._transport('POST', f'{path}/claim', body, _bearer(token))
+        _raise_on_failure(response)
+        if type(response.get('errcode')) is not int or 'data' not in response:
+            raise CloudUnavailableError('interaction claim missing Cloud envelope')
+        return parse_claim(response['data'], interaction=path == INTERACTION_PATH)
+
+    def claim_interaction(self, token, *, supported_platforms=None, request_key=None):
+        return self._claim_interaction_work(token, INTERACTION_PATH, supported_platforms, request_key)
+
+    def claim_comment_sync(self, token, *, supported_platforms=None, request_key=None):
+        return self._claim_interaction_work(token, COMMENT_SYNC_PATH, supported_platforms, request_key)
+
+    def supports_interaction(self):
+        response = self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {})
+        return supports_interaction(_expect_data(response))
+
+    def settle_unreceived_interaction(self, token, request_key, *, interaction):
+        path = INTERACTION_PATH if interaction else COMMENT_SYNC_PATH
+        data = _expect_data(self._transport('POST', f'{path}/claim',
+            {'request_key': request_key, 'settle_unreceived': True}, _bearer(token)))
+        if data.get('settled') is not True:
+            raise CloudUnavailableError('interaction claim settlement not confirmed')
+
+    def authorize_interaction_scene(self, token, claim, *, interaction):
+        if interaction:
+            task_id, item_id = claim['task_id'], claim['item_id']
+            if not decimal_id(task_id) or not decimal_id(item_id):
+                raise ValueError('invalid interaction item identity')
+            path = f'{INTERACTION_PATH}/{task_id}/items/{item_id}/open'
+        else:
+            work_id = claim['work_id']
+            if not decimal_id(work_id):
+                raise ValueError('invalid comment sync work identity')
+            path = f'{COMMENT_SYNC_PATH}/{work_id}/open'
+        data = _expect_data(self._transport('POST', path, {'lease_token': claim['lease_token']}, _bearer(token)))
+        return data.get('can_open') is True
+
+    def _report_interaction_work(self, token, path, body):
+        response = self._transport('POST', path, body, _bearer(token))
+        data = _expect_data(response)
+        if type(response.get('errcode')) is not int or data.get('accepted') is not True:
+            raise CloudUnavailableError('interaction report acknowledgement missing')
+        return data
+
+    def report_interaction(self, token, task_id, item_id, body):
+        if not decimal_id(task_id) or not decimal_id(item_id):
+            raise ValueError('invalid interaction item identity')
+        data = self._report_interaction_work(token, f'{INTERACTION_PATH}/{task_id}/items/{item_id}/report', body)
+        if 'can_execute' in data and type(data['can_execute']) is not bool:
+            raise CloudUnavailableError('interaction execution decision malformed')
+        if data.get('next') is not None:
+            return dict(data, next=parse_claim(data['next'], interaction=True))
+        return data
+
+    def report_comment_sync(self, token, work_id, body):
+        if not decimal_id(work_id):
+            raise ValueError('invalid comment sync work identity')
+        return self._report_interaction_work(token, f'{COMMENT_SYNC_PATH}/{work_id}/report', body)
 
     # ---- 准入与绑定 ----
 
@@ -102,6 +187,9 @@ class CloudAgentClient:
         if capacity is not None:
             body['capacity'] = _publication_capacity(capacity)
             body['supported_platforms'] = ['baidu', 'bilibili']
+            if self.supports_scheduled_publication():
+                body['supports_scheduled_publish'] = True
+                body['scheduled_publish_platforms'] = ['baidu', 'bilibili']
         response = self._transport('POST', '/api/v1/cloud-agent/publication-task/claim', body, _bearer(token))
         _raise_on_failure(response)
         if 'data' not in response:
@@ -113,12 +201,28 @@ class CloudAgentClient:
             raise CloudUnavailableError('publication response malformed')
         return dict(data)
 
-    def claim_publication_check(self, token: str, request_key=None, *, capacity=None, window_free=False):
+    def claim_manual_publication(self, token, task_id, revision, request_key, *, capacity, recovery_only=False):
+        if not _publication_identity(task_id) or not _publication_identity(revision):
+            raise ValueError('canonical publication identity required')
+        body = {'expected_revision': revision, 'request_key': request_key,
+                'capacity': _publication_capacity(capacity)}
+        if recovery_only:
+            body['recovery_only'] = True
+        response = self._transport('POST', f'/api/v1/cloud-agent/publication-task/{task_id}/manual-claim',
+                                   body, _bearer(token))
+        _raise_on_failure(response)
+        if recovery_only and 'data' in response and response['data'] is None:
+            return None
+        return dict(_expect_data(response))
+
+    def claim_publication_check(self, token: str, request_key=None, *, capacity=None, window_free=False, recovery_only=False):
         body = None
         if request_key is not None:
             body = {'request_key': request_key, 'capacity': _publication_capacity(capacity), 'supported_platforms': ['baidu', 'bilibili']}
             if window_free:
                 body['window_free_check'] = True
+            if not recovery_only and self.supports_scheduled_publication():
+                body['supports_scheduled_publish'] = True
         response = self._transport('POST', '/api/v1/cloud-agent/publication-task/check/claim',
                                    body, _bearer(token))
         _raise_on_failure(response)
@@ -152,6 +256,22 @@ class CloudAgentClient:
     def supports_independent_profile_read(self) -> bool:
         response = self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {})
         return supports_independent_profile_read(_expect_data(response))
+
+    def supports_scheduled_publication(self) -> bool:
+        try:
+            metadata = _expect_data(self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {}))
+        except (CloudError, CloudUnavailableError, OSError, TimeoutError):
+            return False
+        return supports_scheduled_publication(metadata)
+
+    def supports_manual_publication_receipt(self) -> bool:
+        if not getattr(self, '_manual_publication_receipt', False):
+            try:
+                metadata = _expect_data(self._transport('GET', '/api/v1/cloud-agent/compatibility', {}, {}))
+            except (CloudError, CloudUnavailableError, OSError, TimeoutError):
+                return False
+            self._manual_publication_receipt = supports_manual_publication_receipt(metadata)
+        return self._manual_publication_receipt
 
     def supports_window_free_checks(self) -> bool:
         if not getattr(self, '_window_free_checks', False):

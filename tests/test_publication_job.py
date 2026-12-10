@@ -6,17 +6,20 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from wt_media_agent.clients.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
+from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
 from wt_media_agent.storage.migration import apply_migrations
 from wt_media_agent.storage.database import Database
 from wt_media_agent.storage.publication import ExecutionIdentity, PublicationJournal, JournalConflict
 from test_publication_execution import identity, snapshot
 from wt_media_agent.runner.publication_job import PublicationJob
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
+from wt_media_agent.platforms.publish import ManualPublishReceipt
 
 
 class Cloud:
@@ -39,6 +42,9 @@ class Cloud:
         state=self.journal.get(self.ident)
         return {'attempt_id':attempt,'result_hash':self.stored_hash,'scene_resolved':self.resolved,'resolved_status':'failed' if self.resolved else ''}
 
+    def supports_manual_publication_receipt(self):
+        return True
+
 
 class Preparation:
     def __init__(self,journal,cloud,ident,root):
@@ -60,18 +66,21 @@ class Preparation:
 class Platform:
     def __init__(self,journal,ident): self.journal=journal;self.ident=ident;self.fills=0;self.clicks=0;self.fail_click=False
     def protect_scene(self,page): pass
-    def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
+    def fill_form(self,page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
         self.fills+=1
         self.replace_matching_draft=replace_matching_draft
         if on_activity is not None:
             on_activity('upload_video')
             on_activity('fill_form')
         assert not stopped()
+        return getattr(self, 'incomplete_fields', None)
     def submit(self):
         assert self.journal.get(self.ident)['phase']=='click_started'
         self.clicks+=1
         if self.fail_click:raise ConnectionError('lost click acknowledgement')
     def read_receipt(self):return {'platform_work_id':'1834567890123456789'}
+    def observe_manual_receipt(self, page, control, start):
+        start()
 
 
 class Session:
@@ -96,6 +105,295 @@ class PublicationJobTests(unittest.TestCase):
         s=snapshot();s.pop('platform')
         self.value={'task':{'id':self.i.task_id,'platform':'baidu'},'attempt':{'input_snapshot':dict(s,bit_profile_id=self.i.bit_profile_id)}}
     def run_job(self):return self.job.run('memory-only-token',self.value,self.i)
+
+    def prepare_manual_attempt(self):
+        self.i = ExecutionIdentity('dev', self.i.user_id, '10', '2', 'manual-profile')
+        self.j.register(self.i, dict(snapshot(), auto_submit=False))
+        self.value['task']['id'] = self.i.task_id
+        self.value['attempt']['input_snapshot'].update(auto_submit=False, bit_profile_id=self.i.bit_profile_id)
+        self.cloud.ident = self.prep.ident = self.platform.ident = self.i
+        prepare = self.prep.prepare
+
+        def open_manual(*args, **kwargs):
+            self.j.mark_manual_window(self.i)
+            prepared = prepare(*args, **kwargs)
+            self.j.mark_manual_window(self.i, endpoint=prepared.endpoint)
+            return prepared
+
+        self.prep.prepare = open_manual
+
+    def test_manual_handoff_waits_for_durable_cloud_ack_then_retains_original(self):
+        self.prepare_manual_attempt()
+        scheduled = (datetime.now(timezone.utc) + timedelta(minutes=50)).replace(second=0, microsecond=0)
+        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
+        self.platform.incomplete_fields = ['竖版封面', '预约时间']
+        self.job.task_logs = Mock()
+        self.session.page.bring_to_front = Mock()
+        self.session.retain_page = Mock()
+        self.bit.close_profile_verified = Mock(side_effect=AssertionError('retained scene must stay open'))
+        self.bit.publication_scene_is_closed = Mock(return_value=False)
+        report = self.cloud.report_publication
+
+        def manual_report(token, task, operation, packet):
+            reply = report(token, task, operation, packet)
+            if operation == 'report' and packet.get('stage') == 'submitting':
+                return {'stop_requested': False, 'allow_submit': False, 'allow_manual_handoff': True}
+            return reply
+
+        self.cloud.report_publication = manual_report
+        self.session.retain_page.side_effect = lambda: self.assertEqual(
+            self.j.get(self.i)['result_hash'], self.cloud.stored_hash)
+        result = self.run_job()
+        self.assertEqual(result['status'], 'uncertain')
+        self.assertEqual(result['error_code'], 'MANUAL_SUBMISSION_PENDING')
+        self.assertIn('请在原窗口处理竖版封面、预约时间', result['error_message'])
+        self.assertEqual(self.job.task_logs.append.call_args.args[-1], result['error_message'])
+        self.assertEqual(self.job.task_logs.append.call_args.kwargs['level'], 'WARN')
+        self.assertFalse(result['evidence']['scene_closed'])
+        self.assertEqual(self.platform.clicks, 0)
+        self.session.retain_page.assert_called_once()
+        self.bit.close_profile_verified.assert_not_called()
+
+        self.job.recover('token', self.i.user_id)
+        self.assertFalse(any(packet.get('scene_closed') for op, packet in self.cloud.reports if op == 'complete'))
+        with self.assertRaises(ProfileOperationBusy):
+            with self.j.profile_operations.acquire(self.i.bit_profile_id):
+                pass
+
+        self.bit.publication_scene_is_closed.return_value = True
+        self.job.recover('token', self.i.user_id)
+        original = next(packet for op, packet in self.cloud.reports if op == 'complete')
+        self.assertEqual(self.cloud.reports[-1], ('complete', dict(original, scene_closed=True)))
+        with self.j.profile_operations.acquire(self.i.bit_profile_id):
+            self.assertEqual(self.j.get(self.i)['phase'], 'result_saved')
+            self.assertEqual(self.j.get(self.i)['result_hash'], original['result_hash'])
+        self.cloud.resolved = True
+        self.job.recover('token', self.i.user_id)
+        self.assertFalse(self.j.profile_in_use(self.i.bit_profile_id))
+
+    def test_manual_receipt_survives_a_lost_report_and_preserves_the_original_packet(self):
+        self.prepare_manual_attempt()
+        self.session.page.bring_to_front = Mock()
+        self.session.retain_page = Mock()
+        self.bit.publication_scene_is_closed = Mock(return_value=False)
+        report = self.cloud.report_publication
+        delivered = []
+
+        def manual_report(token, task, operation, packet):
+            if operation == 'report' and packet.get('stage') == 'submitting':
+                return {'stop_requested': False, 'allow_submit': False, 'allow_manual_handoff': True}
+            feedback = report(token, task, operation, packet)
+            if 'manual_receipt' in packet:
+                delivered.append(copy.deepcopy(packet))
+                if len(delivered) == 1:
+                    raise ConnectionError('lost receipt acknowledgement')
+                return dict(feedback, task_status='reviewing', manual_receipt_id='123456')
+            return feedback
+
+        def observe(page, control, start):
+            start()
+            control.on_manual_receipt(ManualPublishReceipt('123456', 0))
+
+        self.cloud.report_publication = manual_report
+        self.platform.observe_manual_receipt = observe
+        result = self.run_job()
+        self.assertEqual(result['status'], 'uncertain')
+        self.assertEqual(self.j.get(self.i)['manual_receipt'], {'id': '123456', 'scheduled_unix': 0})
+        self.job.recover('token', self.i.user_id)
+        self.assertEqual(delivered, [])
+        self.bit.publication_scene_is_closed.return_value = True
+        self.job.recover('token', self.i.user_id, attempt_active=lambda _: True)
+        self.assertEqual(delivered, [])
+        restarted = PublicationJob(self.prep, self.bit, self.job.platform_factory)
+        with patch.object(self.cloud, 'supports_manual_publication_receipt', return_value=False):
+            restarted.recover('token', self.i.user_id)
+        self.assertEqual(delivered, [])
+        self.assertTrue(self.cloud.reports[-1][1]['scene_closed'])
+        restarted.recover('token', self.i.user_id)
+        self.assertEqual(self.j.get(self.i)['phase'], 'result_saved')
+        restarted.recover('token', self.i.user_id)
+        self.assertEqual(delivered[0], delivered[1])
+        self.assertEqual(delivered[1]['result'], result)
+        self.assertTrue(delivered[1]['scene_closed'])
+        self.assertEqual(self.j.get(self.i)['phase'], 'settled')
+        self.assertEqual(self.platform.clicks, 0)
+
+    def test_distinct_manual_receipts_clear_the_candidate(self):
+        self.prepare_manual_attempt()
+        self.j.save_result(self.i, {'status': 'uncertain', 'evidence': {}}, report_seq=1)
+        first = {'id': '123', 'scheduled_unix': 0}
+        self.assertTrue(self.j.observe_manual_receipt(self.i, first))
+        self.assertFalse(self.j.observe_manual_receipt(self.i, first))
+        self.assertFalse(self.j.observe_manual_receipt(self.i, {'id': '124', 'scheduled_unix': 0}))
+        self.assertTrue(self.j.get(self.i)['manual_receipt_conflict'])
+        self.assertNotIn('manual_receipt', self.j.get(self.i))
+        self.assertFalse(self.j.observe_manual_receipt(self.i, first))
+
+    def test_manual_baidu_attempt_parks_before_upload_then_hands_off(self):
+        self.prepare_manual_attempt()
+        entered, shown = Event(), Event()
+        results = []
+        self.session.page.bring_to_front = Mock()
+        self.session.retain_page = Mock()
+        self.bit.close_profile_verified = Mock()
+        self.bit.publication_scene_is_closed = Mock(return_value=False)
+        fill = self.platform.fill_form
+
+        def resolve_restored_draft(page, payload, **options):
+            self.assertTrue(options['manual'])
+            entered.set()
+            options['wait_for_human'](shown.set)
+            fill(page, payload, **options)
+
+        self.platform.fill_form = resolve_restored_draft
+        report = self.cloud.report_publication
+
+        def manual_report(token, task, operation, packet):
+            reply = report(token, task, operation, packet)
+            if operation == 'report' and packet.get('stage') == 'submitting':
+                return {'stop_requested': False, 'allow_submit': False, 'allow_manual_handoff': True}
+            return reply
+
+        self.cloud.report_publication = manual_report
+        self.cloud.publication_human = lambda token, task, attempt, revision, *, resume, capacity: {
+            'attempt_id': attempt, 'stop_requested': False, 'allow_submit': False,
+            'task_status': 'running' if resume else 'awaiting_human', 'scene_parked': not resume,
+        }
+        worker = Thread(target=lambda: results.append(self.run_job()), daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(2))
+        for _ in range(100):
+            try:
+                self.job.handle_human_action('memory-only-token', self.i.user_id, self.i.task_id, self.i.attempt_id, '5', resume=False)
+                break
+            except JournalConflict:
+                Event().wait(.01)
+        self.assertTrue(shown.wait(2))
+        self.assertEqual(self.platform.fills, 0)
+        self.bit.close_profile_verified.assert_not_called()
+        self.job.handle_human_action('memory-only-token', self.i.user_id, self.i.task_id, self.i.attempt_id, '5', resume=True)
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results[0]['error_code'], 'MANUAL_SUBMISSION_PENDING')
+        self.assertEqual((self.platform.fills, self.platform.clicks), (1, 0))
+        self.session.retain_page.assert_called_once()
+        self.bit.close_profile_verified.assert_not_called()
+
+    def test_manual_does_not_hand_off_when_completion_ack_is_lost(self):
+        self.prepare_manual_attempt()
+        self.session.page.bring_to_front = Mock()
+        self.session.retain_page = Mock()
+        self.bit.close_profile_verified = Mock(return_value=True)
+        report = self.cloud.report_publication
+
+        def fail_completion(token, task, operation, packet):
+            if operation == 'report' and packet.get('stage') == 'submitting':
+                return {'stop_requested': False, 'allow_submit': False, 'allow_manual_handoff': True}
+            return report(token, task, operation, packet)
+
+        self.cloud.report_publication = fail_completion
+        self.cloud.lose_result = True
+        self.assertEqual(self.run_job()['status'], 'uncertain')
+        self.assertEqual(self.platform.clicks, 0)
+        self.session.retain_page.assert_not_called()
+        self.bit.close_profile_verified.assert_called_once()
+        packets = [packet for op, packet in self.cloud.reports if op == 'complete']
+        self.assertEqual(packets, [packets[0], dict(packets[0], scene_closed=True)])
+        self.assertEqual(len(self.j.pending_attempts('dev', self.i.user_id)), 1)
+
+    def test_lost_manual_permission_persists_closed_ack_for_restart(self):
+        self.prepare_manual_attempt()
+        self.cloud.lose_permission = self.cloud.lose_result = True
+        self.bit.close_profile_verified = Mock(return_value=True)
+        self.session.retain_page = Mock()
+        result = self.run_job()
+        self.assertEqual(result['status'], 'uncertain')
+        self.assertFalse(result['evidence']['scene_closed'])
+        self.assertNotIn('not_submitted', result['evidence'])
+        self.session.retain_page.assert_not_called()
+        self.assertTrue(self.j.get(self.i)['manual_scene_closed'])
+        original = next(packet for op, packet in self.cloud.reports if op == 'complete')
+        self.assertTrue(original['scene_closed'])
+        self.cloud.lose_result = False
+        restarted = PublicationJob(self.prep, self.bit, self.job.platform_factory)
+        restarted.recover('token', self.i.user_id)
+        self.assertEqual(self.cloud.reports[-1], ('complete', original))
+        self.bit.close_profile_verified.assert_called_once()
+
+    def test_lost_manual_open_reply_reconciles_exact_profile_without_closing_it(self):
+        self.prepare_manual_attempt()
+
+        def lose_open(*args, **kwargs):
+            self.j.mark_manual_window(self.i)
+            raise BitBrowserProfileOpenUnconfirmed('open reply lost')
+
+        self.prep.prepare = lose_open
+        self.bit.close_profile_verified = Mock()
+        self.bit.publication_scene_is_closed = Mock(return_value=False)
+        self.assertEqual(self.run_job()['status'], 'uncertain')
+        original = next(packet for op, packet in self.cloud.reports if op == 'complete')
+        self.assertNotIn('scene_closed', original)
+        self.bit.publication_scene_is_closed.assert_called_once_with(self.i.bit_profile_id, None)
+        self.bit.publication_scene_is_closed.return_value = True
+        restarted = PublicationJob(self.prep, self.bit, self.job.platform_factory)
+        restarted.recover('token', self.i.user_id)
+        self.assertEqual(self.cloud.reports[-1], ('complete', dict(original, scene_closed=True)))
+        self.bit.close_profile_verified.assert_not_called()
+        self.assertTrue(self.j.get(self.i)['manual_scene_closed'])
+
+    def test_interrupted_manual_claim_is_failed_only_when_no_window_was_attempted(self):
+        manual_id = ExecutionIdentity('dev', self.i.user_id, '10', '2', 'manual-profile')
+        self.j.register(manual_id, dict(snapshot(), auto_submit=False), report_seq=4)
+        self.job.save_interrupted_manual_results(self.i.user_id, {manual_id.key})
+        self.assertIsNone(next(row['packet'] for row in self.j.unresolved_attempts('dev', self.i.user_id)
+                               if row['identity'] == manual_id))
+        self.job.save_interrupted_manual_results(self.i.user_id, set())
+        packet = next(row['packet'] for row in self.j.unresolved_attempts('dev', self.i.user_id)
+                      if row['identity'] == manual_id)
+        self.assertEqual(packet['report_seq'], 5)
+        self.assertEqual(packet['result']['status'], 'failed')
+        self.assertTrue(packet['result']['evidence']['not_submitted'])
+        self.assertTrue(packet['result']['evidence']['scene_closed'])
+
+    def test_interrupted_manual_open_never_claims_safe_failure(self):
+        manual_id = ExecutionIdentity('dev', self.i.user_id, '10', '2', 'manual-profile')
+        self.j.register(manual_id, dict(snapshot(), auto_submit=False))
+        self.j.mark_manual_window(manual_id)
+        self.job.save_interrupted_manual_results(self.i.user_id, set())
+        packet = next(row['packet'] for row in self.j.unresolved_attempts('dev', self.i.user_id)
+                      if row['identity'] == manual_id)
+        self.assertEqual(packet['result']['status'], 'uncertain')
+        self.assertFalse(packet['result']['evidence']['scene_closed'])
+
+    def test_accepted_scheduled_receipt_settles_when_window_is_already_closed(self):
+        scheduled = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(second=0, microsecond=0)
+        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
+        self.assertEqual(self.run_job()['status'], 'scheduled')
+        self.assertEqual(self.platform.clicks, 1)
+        self.assertEqual(self.j.get(self.i)['phase'], 'settled')
+
+    def test_automatic_baidu_schedule_too_soon_stops_before_download_and_browser_open(self):
+        scheduled = (datetime.now(timezone.utc) + timedelta(minutes=50)).replace(second=0, microsecond=0)
+        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
+        self.prep.prepare = Mock(side_effect=AssertionError('no time to prepare this appointment'))
+        self.bit.is_profile_closed = Mock(return_value=True)
+        result = self.run_job()
+        self.prep.prepare.assert_not_called()
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('至少提前 1 小时', result['error_message'])
+        self.assertTrue(result['evidence']['not_submitted'])
+        self.assertEqual(self.platform.clicks, 0)
+
+    def test_scheduled_receipt_is_saved_and_replayed_before_close(self):
+        scheduled = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(second=0, microsecond=0)
+        self.value['attempt']['input_snapshot']['scheduled_publish_at'] = scheduled.isoformat()
+        self.value['receipt_before_close'] = True
+        self.assertEqual(self.run_job()['status'], 'scheduled')
+        first, second = [packet for op, packet in self.cloud.reports if op == 'complete']
+        self.assertEqual(first['result']['status'], 'scheduled')
+        self.assertEqual(second, dict(first, scene_closed=True))
+        self.job.recover('token', self.i.user_id)
+        self.assertEqual(self.j.get(self.i)['phase'], 'settled')
 
     def test_headless_login_failure_closes_owned_scene_and_uses_existing_failure(self):
         self.prep.headless = True
@@ -155,7 +453,7 @@ class PublicationJobTests(unittest.TestCase):
     def test_human_scene_continues_same_stack_and_rechecks_cloud_without_refill(self):
         entered, shown, result = Event(), Event(), []
         original_fill = self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
+        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
             original_fill(page,payload,stopped=stopped,replace_matching_draft=replace_matching_draft)
             entered.set()
             wait_for_human(shown.set)
@@ -193,7 +491,7 @@ class PublicationJobTests(unittest.TestCase):
 
     def test_human_continuation_rechecks_changed_account_before_submit(self):
         original_fill=self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None):
+        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
             original_fill(page,payload,stopped=stopped)
             wait_for_human(lambda:None)
         self.platform.fill_form=fill
@@ -600,7 +898,7 @@ class PublicationJobTests(unittest.TestCase):
             return value
         self.cloud.report_publication = observed_report
         fill = self.platform.fill_form
-        def wait_for_keepalive(page, payload, *, stopped, replace_matching_draft=False,wait_for_human=None,on_activity=None):
+        def wait_for_keepalive(page, payload, *, stopped, replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
             fill(page, payload, stopped=stopped, on_activity=on_activity)
             self.assertTrue(pulsed.wait(2), 'upload did not receive a keepalive')
         self.platform.fill_form = wait_for_keepalive
@@ -717,6 +1015,14 @@ class PublicationJobTests(unittest.TestCase):
         self.platform.fill_form=fill
         self.assertEqual(self.run_job()['status'],'reviewing')
         self.assertTrue(self.platform.replace_matching_draft)
+
+    def test_failed_automatic_attempt_can_authorize_same_input_manual_draft_replacement(self):
+        from dataclasses import replace
+        self.platform.fill_form = Mock(side_effect=ValueError('fixture failed before submission'))
+        self.assertEqual(self.run_job()['status'], 'failed')
+        manual_identity = replace(self.i, attempt_id='2')
+        self.j.register(manual_identity, dict(snapshot(), auto_submit=False))
+        self.assertTrue(self.j.may_replace_previous_draft(manual_identity))
 
     def test_verified_old_failure_is_read_back_before_replacing_its_draft(self):
         from dataclasses import replace

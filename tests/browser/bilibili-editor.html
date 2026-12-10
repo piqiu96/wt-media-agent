@@ -18,6 +18,18 @@
   <div class="check-radio-v2-container"><span></span><span>仅自己可见</span></div>
  </article>
  <div class="video-recreate"><label class="bcc-checkbox"><input type="checkbox" checked>允许二创</label></div>
+ <div class="time-switch-wrp"><button class="switch-container">定时发布</button></div>
+ <div id="schedule" hidden>
+  <div class="date-picker-date"><button class="date-show">2026-12-08</button></div>
+  <div class="date-picker-container" hidden><div class="date-picker-nav-title">2026年12月</div>
+   <div class="date-wrp"><button class="date-picker-body-item">10</button></div>
+  </div>
+  <div class="date-picker-timer"><button class="date-show">08:00</button></div>
+  <div class="time-picker-container" hidden>
+   <div class="time-picker-panel-select-wrp"><button class="time-picker-panel-select-item">13</button></div>
+   <div class="time-picker-panel-select-wrp"><button class="time-picker-panel-select-item">30</button></div>
+  </div>
+ </div>
  <button id="submit">立即投稿</button>
 </main>
 <div class="cover-editor" hidden>
@@ -61,7 +73,22 @@ const statement=$('input[placeholder="请选择符合您视频内容的创作声
 statement.onclick=()=>$('#statements').hidden=!$('#statements').hidden;
 $('#statements').querySelectorAll(':scope>span').forEach(e=>e.onclick=()=>{statement.value=e.textContent;$('#statements').hidden=true;});
 $('.auth-content').onclick=()=>$('.option-text').classList.toggle('option-text-selected');
-$('input[placeholder="请输入稿件标题"]').onclick=()=>$('#statements').hidden=true;
+$('input[placeholder="请输入稿件标题"]').onclick=()=>{
+ $('#statements').hidden=true;$('.time-picker-container').hidden=true;
+};
+$('.switch-container').onclick=()=>{
+ const active=$('.switch-container').classList.toggle('active');$('#schedule').hidden=!active;
+ $('#submit').textContent=active?'定时投稿':'立即投稿';
+};
+$('.date-picker-date .date-show').onclick=()=>$('.date-picker-container').hidden=false;
+$('.date-picker-body-item').onclick=()=>{
+ $('.date-picker-date .date-show').textContent='2026-12-10';$('.date-picker-container').hidden=true;
+};
+$('.date-picker-timer .date-show').onclick=()=>$('.time-picker-container').hidden=false;
+document.querySelectorAll('.time-picker-panel-select-item').forEach((item,index)=>item.onclick=()=>{
+ const button=$('.date-picker-timer .date-show'),time=button.textContent.split(':');
+ time[index]=item.textContent;button.textContent=time.join(':');
+});
 $('.vu-only-self').querySelectorAll('.check-radio-v2-container').forEach(row=>row.onclick=()=>{
  $('.check-radio-v2-box-checked').className='';row.firstElementChild.className='check-radio-v2-box-checked';});
 $('.cover-module-main').onclick=()=>$('.cover-editor').hidden=false;
@@ -87,6 +114,10 @@ $('#submit').onclick=async()=>{
  creation_statement:{id:statement.value==='内容含营销信息'?7:-1},recreate:$('.video-recreate input').checked?1:-1,
  videos:[{cid:777,filename:'fixture-upload'}],cover:window.fixture.cover,
  cover43:window.fixture.cover43};
+ if($('.switch-container').classList.contains('active')){
+  const day=$('.date-picker-date .date-show').textContent,time=$('.date-picker-timer .date-show').textContent;
+  body.dtime=Date.parse(day+'T'+time+':00+08:00')/1000+(window.fixture.mutateSchedule?60:0);
+ }
  if(window.fixture.mutatePost)body.title='changed after permission';
  if(window.fixture.swapCovers)[body.cover,body.cover43]=[body.cover43,body.cover];
  if(window.fixture.staleCover)body.cover='https://i0.hdslb.com/bfs/archive/unrelated.jpg';

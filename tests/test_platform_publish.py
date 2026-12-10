@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from wt_media_agent.platforms.publish import PublishPayload, PublishControl, PublicationInputError
+from wt_media_agent.platforms.publish import PublishPayload, PublishControl, PublicationInputError, parse_scheduled_publish_at
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
 from wt_media_agent.runtime.constants import PublishMethod
 
@@ -29,11 +29,32 @@ class PlatformPublishTests(unittest.TestCase):
         self.control = PublishControl(stopped=lambda: not self.live,
             on_prepared=lambda: events.append('prepared'), before_submit=lambda: events.append('permission'))
 
+    def test_scheduled_timestamp_keeps_exact_minute_in_platform_timezone(self):
+        for timestamp in ('2026-12-10T05:30:00Z', '2026-12-10T13:30:00.000+08:00'):
+            self.assertEqual(parse_scheduled_publish_at(timestamp).isoformat(), '2026-12-10T13:30:00+08:00')
+        for timestamp in ('2026-12-10T05:30:01Z', '2026-12-10T05:30:00.0000001Z',
+                          '2026-12-10T05:30:00-05:60', '2026-12-10T05:30:00'):
+            with self.subTest(timestamp=timestamp), self.assertRaises(ValueError):
+                parse_scheduled_publish_at(timestamp)
+
     def test_default_browser_path_checks_identity_and_permission_before_one_submit(self):
         self.assertEqual(self.publisher.publish(self.payload, self.control), {'platform_work_id': '123'})
         self.assertEqual(self.events, ['identity', 'prepared', 'connect', 'fill', 'identity', 'permission', 'submit', 'receipt', 'disconnect'])
         with self.assertRaises(PublicationInputError): self.publisher.publish(self.payload, self.control)
         self.assertEqual(self.events.count('submit'), 1)
+
+    def test_manual_fill_hands_off_without_permission_or_submit(self):
+        self.session_factory.return_value.page = Mock()
+        self.session_factory.return_value.retain_page = Mock()
+        control = PublishControl(stopped=lambda: False, on_prepared=lambda: None,
+                                 before_submit=Mock(), auto_submit=False)
+        self.assertIsNone(self.publisher.publish(self.payload, control))
+        self.backend.fill_form.assert_called_once()
+        self.session_factory.return_value.retain_page.assert_called_once()
+        self.session_factory.return_value.page.bring_to_front.assert_called_once()
+        control.before_submit.assert_called_once()
+        self.backend.submit.assert_not_called()
+        self.backend.read_receipt.assert_not_called()
 
     def test_login_wait_keeps_owned_session_and_verifies_account_before_upload(self):
         page=Mock()

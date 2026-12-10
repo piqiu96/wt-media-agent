@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
+from wt_media_agent.clients.cloud.errors import CloudError
 from wt_media_agent.runner.publication import PublicationDelivery
 from pathlib import Path
 from threading import RLock
@@ -18,8 +19,15 @@ from wt_media_agent.runtime.constants import (
     PublicationStatus,
 )
 from wt_media_agent.storage.publication import ExecutionIdentity, JournalConflict, _environment, publication_content, publication_file_evidence
-from wt_media_agent.platforms.publish import PublicationInputError
+from wt_media_agent.platforms.publish import PublicationInputError, parse_scheduled_publish_at
 from wt_media_agent.services.files.verified_download import ResourceVerificationError, download_verified
+
+
+_MANUAL_ADMISSION_REFUSALS = frozenset({
+    'publication_admission_closed', 'publication_agent_upgrade_required', 'publication_batch_parent_blocked',
+    'publication_capacity_wait', 'publication_conflict', 'publication_invalid', 'publication_not_found',
+    'publication_profile_use_conflict',
+})
 
 
 class CloudExecutionStopped(PublicationInputError):
@@ -63,13 +71,68 @@ class PublicationPreparation:
         if value is None:
             self.claims.acknowledge(self.cloud_env,user_id,key)
             return None
+        return self._register_claim(value, user_id, key)
+
+    def claim_manual(self, token, user_id, task_id, revision):
+        scope = (task_id, revision)
+        key = self.claims.pending(self.cloud_env, user_id, manual_scope=scope)
+        try:
+            value = self.cloud.claim_manual_publication(token, task_id, revision, key, capacity=self.capacity)
+        except CloudError as error:
+            if error.code in _MANUAL_ADMISSION_REFUSALS:
+                self.claims.acknowledge(self.cloud_env, user_id, key, manual_scope=scope)
+            raise
+        return self._register_claim(value, user_id, key, manual_scope=scope)
+
+    def _register_claim(self, value, user_id, key, *, manual_scope=None):
+        identity, snapshot = self._claim_snapshot(value, user_id, manual_scope)
+        fresh = self.journal.register(identity, snapshot)
+        if manual_scope is None:
+            self.claims.acknowledge(self.cloud_env, user_id, key)
+        else:
+            self.claims.acknowledge(self.cloud_env, user_id, key, manual_scope=manual_scope)
+        task, attempt = value['task'], value['attempt']
+        if not fresh or value['replayed'] or task['status'] != PublicationStatus.RUNNING or attempt['status'] != PublicationStatus.RUNNING or attempt['stage'] != PublicationStage.CLAIMED:
+            raise JournalConflict('original attempt requires verification; browser re-entry forbidden')
+        self._fresh.add(identity.key)
+        return value, identity
+
+    def recover_manual_claims(self, token, user_id, *, current):
+        for scope, key in self.claims.pending_manual(self.cloud_env, user_id):
+            if not current():
+                return
+            value = self.cloud.claim_manual_publication(token, *scope, key, capacity=self.capacity, recovery_only=True)
+            # 空查询可能早于原请求提交，不能丢弃原键。
+            if value is None:
+                continue
+            identity, snapshot = self._claim_snapshot(value, user_id, scope)
+            if value['replayed'] is not True:
+                raise JournalConflict('manual reconciliation requires the original claim')
+            attempt = value['attempt']
+            if (value['task'].get('current_attempt_id') == identity.attempt_id
+                    and not attempt.get('result_hash') and not attempt.get('resolved_at')):
+                seq = attempt['report_seq']
+                if type(seq) is not int or seq < 0:
+                    raise JournalConflict('invalid recovered manual report sequence')
+                self.journal.register(identity, snapshot, report_seq=seq)
+            self.claims.acknowledge(self.cloud_env, user_id, key, manual_scope=scope)
+
+    def _claim_snapshot(self, value, user_id, manual_scope):
         # No browser access or request-key rotation until the response has been
         # checked and the original input is durable.
         try:
             task=value['task'];attempt=value['attempt'];source=attempt['input_snapshot']
-            if task['operator_id']!=user_id or attempt['executor_user_id']!=user_id or attempt['publication_id']!=task['id'] or task['current_attempt_id']!=attempt['id'] or type(value['replayed']) is not bool:
+            if (type(value['replayed']) is not bool or task['operator_id'] != user_id
+                    or attempt['executor_user_id'] != user_id or attempt['publication_id'] != task['id']
+                    or (not value['replayed'] and task['current_attempt_id'] != attempt['id'])):
                 raise ValueError('owner/attempt differs')
             identity=ExecutionIdentity(self.cloud_env,user_id,task['id'],attempt['id'],source['bit_profile_id'])
+            manual = manual_scope is not None
+            auto_submit = source.get('auto_submit', True)
+            if auto_submit is not (not manual) or (manual and identity.task_id != manual_scope[0]):
+                raise ValueError('frozen publication mode or task differs')
+            scheduled_value = source.get('scheduled_publish_at')
+            scheduled = parse_scheduled_publish_at(scheduled_value)
             platform = task['platform']
             if platform not in ('baidu', 'bilibili') or source.get('platform', 'baidu') != platform:
                 raise ValueError('frozen platform differs')
@@ -78,14 +141,13 @@ class PublicationPreparation:
                 raise ValueError('foreign secondary cover in Bilibili input')
             snapshot={k:source[k] for k in ('platform_uid','video_sha256','video_size','cover_sha256','cover_size',secondary+'_sha256',secondary+'_size')}
             snapshot['platform']=platform;snapshot['content']=publication_content(platform,source['content'])
-            fresh=self.journal.register(identity,snapshot)
-        except (KeyError,TypeError,ValueError):
+            if scheduled is not None:
+                snapshot['scheduled_publish_at'] = scheduled_value
+            if manual:
+                snapshot['auto_submit'] = False
+            return identity, snapshot
+        except (KeyError, TypeError, ValueError, OverflowError):
             raise PublicationInputError('invalid owner-bound claim input') from None
-        self.claims.acknowledge(self.cloud_env,user_id,key)
-        if not fresh or value['replayed'] or task['status']!=PublicationStatus.RUNNING or attempt['status']!=PublicationStatus.RUNNING or attempt['stage']!=PublicationStage.CLAIMED:
-            raise JournalConflict('original attempt requires verification; browser re-entry forbidden')
-        self._fresh.add(identity.key)
-        return value,identity
 
     def prepare(self, token: str, claim, identity: ExecutionIdentity, *, current=lambda: True, task_log=lambda message, level="INFO": None, on_activity=lambda _: None) -> PreparedPublication:
         if identity.key not in self._fresh:
@@ -147,16 +209,24 @@ class PublicationPreparation:
             task_log(f'{label}字节数和 SHA-256 校验通过，耗时 {time.monotonic() - started:.2f} 秒')
         on_activity('check_account')
         check_current()
+        headless = state['input'].get('auto_submit') is not False
         with self.journal.profile_operations.registration(identity.bit_profile_id):
             if not self.journal.profile_available(identity):
                 raise JournalConflict('Profile has another unresolved local holder')
             check_current()
-            task_log('以无头模式启动原账号窗口')
-            endpoint=self.bitbrowser.open_profile_for_publication(identity.bit_profile_id)
+            task_log('以无头模式启动原账号窗口' if headless else '以有头模式启动原账号窗口')
+            if headless:
+                endpoint = self.bitbrowser.open_profile_for_publication(identity.bit_profile_id)
+            else:
+                def before_open():
+                    self.journal.mark_manual_window(identity)
+                endpoint = self.bitbrowser.open_profile_for_publication(identity.bit_profile_id,
+                                                                        headless=False, before_open=before_open)
+                self.journal.mark_manual_window(identity, endpoint=endpoint)
         self._prepared.add(identity.key)
         return PreparedPublication(identity,video,cover,endpoint,
             portrait_cover=secondary_cover if secondary=='portrait_cover' else None,
-            space_cover=secondary_cover if secondary=='space_cover' else None)
+            space_cover=secondary_cover if secondary=='space_cover' else None, headless=headless)
 
     def mark_ready(self, token: str, identity: ExecutionIdentity):
         """The platform calls back only after initial live identity verification."""

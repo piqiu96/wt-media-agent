@@ -1,0 +1,493 @@
+"""Bounded Local polling under the publication Profile exclusion and SQLite journal."""
+import logging
+from secrets import token_hex
+import time
+from contextlib import ExitStack
+from threading import Event, Lock
+
+from wt_media_agent.clients.cloud.errors import AgentAuthError, StaleAttemptError
+from wt_media_agent.clients.cloud.interaction import identifier, work_url
+from wt_media_agent.runner.interaction_human import InteractionHumanScenes
+from wt_media_agent.runner.interaction_steps import (
+    action_arguments, comment_snapshot, completion, ordered_results, unsupported_steps, validate_steps,
+)
+from wt_media_agent.runtime.agent_token import routing_user_id
+from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
+from wt_media_agent.services.browser.session import BrowserSession
+from wt_media_agent.storage.profile_admission import COMMENT_SYNC, INTERACTION
+from wt_media_agent.storage.publication import JournalConflict
+from wt_media_agent.utils.time import utc_now_iso
+
+logger = logging.getLogger(__name__)
+_MAX_ITEMS_PER_SCENE = 32
+
+
+class _Lease:
+    def __init__(self, store, record):
+        self.store, self.record = store, record
+
+    @property
+    def state(self):
+        return self.record.state
+
+    def save(self, *, opening=False, **changes):
+        self.record = self.store.save(self.record, dict(self.state, **changes), opening=opening)
+
+    def finish(self, status, code=None):
+        if self.state['kind'] == INTERACTION:
+            outcome = dict(status=status, step_results=self.state['results'])
+        else:
+            outcome = dict(complete=False, comments=[])
+        if code:
+            outcome['failure_code'] = code
+        self.save(outcome=outcome)
+
+
+class InteractionLoop:
+    def __init__(self, cloud, agent_token, bitbrowser, profile_operations, store, adapter_factory, *,
+                 browser_session_factory=BrowserSession.for_publication, interval=10, human_timeout=600):
+        self.cloud, self.agent_token, self.bitbrowser = cloud, agent_token, bitbrowser
+        self.profile_operations, self.store, self.adapter_factory = profile_operations, store, adapter_factory
+        self.browser_session_factory, self.interval = browser_session_factory, interval
+        self.human_timeout = human_timeout
+        self.human_scenes = InteractionHumanScenes()
+        self._stop, self._poll = Event(), Lock()
+
+    def handle_human_action(self, token, user, task_id, item_id, scene_id=None):
+        if self.agent_token.get() != token or routing_user_id(token) != user:
+            raise AgentAuthError('AUTH_AGENT_TOKEN_INVALID', 'invalid local interaction identity')
+        return self.human_scenes.request((user, task_id, item_id), token, scene_id)
+
+    def start(self):
+        while not self._stop.is_set():
+            for kind in (INTERACTION, COMMENT_SYNC):
+                try:
+                    self.tick(kind)
+                except Exception as error:
+                    logger.warning('interaction polling deferred: kind=%s error_type=%s', kind, type(error).__name__)
+            self._stop.wait(self.interval)
+
+    def stop(self):
+        self._stop.set()
+
+    def tick(self, kind=None):
+        if kind is None:
+            self.tick(INTERACTION)
+            self.tick(COMMENT_SYNC)
+            return
+        if self._stop.is_set() or not self._poll.acquire(blocking=False):
+            return
+        try:
+            token = self.agent_token.get()
+            user = routing_user_id(token)
+            if user is None:
+                return
+
+            def current():
+                return not self._stop.is_set() and self.agent_token.get() == token and routing_user_id(token) == user
+
+            for record in self.store.pending(user, kind):
+                if not current():
+                    return
+                lease = _Lease(self.store, record)
+                self._recover(token, lease)
+                # 等待已有现场的关窗确认，再领取下一条任务。
+                if not lease.state['settled']:
+                    return
+            if not current():
+                return
+            claim, request = self._claim(token, user, kind)
+            if claim is None:
+                return
+            lease, fresh = self._accept(user, kind, claim, claim_record=request)
+            if not fresh:
+                return
+            if lease.state['outcome'] is None:
+                lease = self._run(user, lease, claim, token, current)
+            self._deliver(token, lease)
+        finally:
+            self._poll.release()
+
+    def _claim(self, token, user, kind):
+        if not self.cloud.supports_interaction():
+            return None, None
+        pending = self.store.pending_claim(user, kind)
+        if pending is not None and not pending.state['settled']:
+            self.cloud.settle_unreceived_interaction(token, pending.state['request_key'], interaction=kind == INTERACTION)
+            pending = self.store.save(pending, dict(pending.state, settled=True))
+        key = token_hex(32)
+        request = self.store.save_claim(user, kind, key, previous=pending)
+        read = self.cloud.claim_interaction if kind == INTERACTION else self.cloud.claim_comment_sync
+        claim = read(token, request_key=key)
+        if claim is None:
+            self.store.save(request, dict(request.state, settled=True))
+        return claim, request
+
+    def _accept(self, user, kind, claim, *, predecessor=None, claim_record=None):
+        interaction = kind == INTERACTION
+        key = claim['item_id'] if interaction else claim['work_id']
+        old = self.store.get(user, kind, key)
+        if old and old.state['lease_token'] == claim['lease_token']:
+            if claim_record is not None:
+                self.store.save(claim_record, dict(claim_record.state, settled=True))
+            return _Lease(self.store, old), False
+        if old and not old.state['settled']:
+            raise JournalConflict('previous interaction lease still needs reconciliation')
+        state = dict(kind=kind, work_id=claim['work_id'], profile=claim['bit_profile_id'],
+                     lease_token=claim['lease_token'], settled=False, scene_closed=True, endpoint=None,
+                     intent=None, results=[], running=None, outcome=None, terminal_ack=False)
+        if interaction:
+            state.update(task_id=claim['task_id'], item_id=claim['item_id'], signature=None, action_count=0)
+            self._prepare_steps(state, claim, old.state if old else None)
+        if state['outcome'] is None:
+            try:
+                work_url(claim)
+            except ValueError:
+                state['outcome'] = dict(failure_code='identity_mismatch', **(
+                    dict(status='failed', step_results=state['results']) if interaction else dict(complete=False, comments=[])
+                ))
+        if predecessor is None:
+            record = self.store.write(user, kind, key, state, previous=old, claim_record=claim_record)
+        else:
+            state.update(scene_closed=False, endpoint=predecessor.state['endpoint'])
+            record = self.store.handoff(predecessor.record, user, kind, key, state, previous=old)
+        return _Lease(self.store, record), True
+
+    @staticmethod
+    def _prepare_steps(state, claim, old):
+        if old:
+            state.update(signature=old['signature'], results=old['results'], action_count=old['action_count'])
+        try:
+            signature = validate_steps(claim)
+        except (ValueError, TypeError, UnicodeError):
+            state['outcome'] = dict(status='failed', step_results=[], failure_code='invalid_claim')
+            return
+        if state['signature'] is not None and state['signature'] != signature:
+            state['outcome'] = dict(status='uncertain', step_results=[], failure_code='claim_changed')
+            return
+        state.update(signature=signature, action_count=len(claim['actions']))
+        results = {step['step']: step for step in claim['step_results']}
+        for previous in state['results']:
+            current = results.get(previous['step'], {})
+            if previous['status'] == 'completed' and current.get('status') == 'completed':
+                if previous.get('platform_comment_id') != current.get('platform_comment_id'):
+                    state['outcome'] = dict(status='uncertain', step_results=state['results'], failure_code='receipt_conflict')
+                    return
+            elif previous['status'] == 'completed' or (previous['status'] == 'uncertain' and current.get('status') != 'completed'):
+                results[previous['step']] = previous
+        state['results'] = ordered_results(results)
+        if any(step['status'] == 'uncertain' for step in state['results']):
+            state['outcome'] = dict(status='uncertain', step_results=state['results'], failure_code='result_uncertain')
+        elif InteractionLoop._all_steps_completed(state):
+            state['outcome'] = dict(status='completed', step_results=state['results'])
+        elif unsupported_steps(claim, state['results']):
+            state['outcome'] = dict(status='failed', step_results=state['results'], failure_code='unsupported_action')
+
+    @staticmethod
+    def _all_steps_completed(state):
+        return (state['kind'] == INTERACTION and state['action_count'] > 0
+                and sum(step['status'] == 'completed' for step in state['results']) == state['action_count'])
+
+    def _send(self, token, state, packet):
+        body = dict(packet, lease_token=state['lease_token'])
+        if state['kind'] == INTERACTION:
+            return self.cloud.report_interaction(token, state['task_id'], state['item_id'], body)
+        return self.cloud.report_comment_sync(token, state['work_id'], body)
+
+    def _running(self, token, lease, results):
+        packet = dict(status='running', scene_closed=False, step_results=results)
+        lease.save(results=results, intent=None, running=packet)
+        ack = self._send(token, lease.state, packet)
+        lease.save(running=None)
+        return ack is not None and ack.get('can_execute') is True
+
+    def _deliver(self, token, lease):
+        state = lease.state
+        if state['terminal_ack'] or state['outcome'] is None:
+            return
+        try:
+            self._send(token, state, dict(state['outcome'], scene_closed=state['scene_closed']))
+        except StaleAttemptError:
+            if not state['scene_closed']:
+                raise
+        settled = state['scene_closed']
+        outcome = None if settled and state['kind'] == COMMENT_SYNC else state['outcome']
+        lease.save(terminal_ack=True, settled=settled, outcome=outcome)
+
+    def _recover(self, token, lease):
+        if not lease.state['scene_closed']:
+            profile = lease.state['profile']
+            try:
+                with self.profile_operations.registration(profile):
+                    self._close(lease)
+            except ProfileOperationBusy:
+                return
+        state = lease.state
+        if state['intent'] is not None:
+            self._step_failure(lease, state['intent'], 'result_uncertain', 'uncertain')
+        if state['running'] is not None:
+            try:
+                self._send(token, state, state['running'])
+            except StaleAttemptError:
+                pass  # A terminal report can still reconcile a retained scene.
+            lease.save(running=None)
+        if lease.state['outcome'] is None:
+            if self._all_steps_completed(lease.state):
+                lease.finish('completed')
+            else:
+                lease.finish('failed', 'agent_interrupted')
+        self._deliver(token, lease)
+
+    def _close(self, lease):
+        state = lease.state
+        if state['scene_closed']:
+            return
+        profile, endpoint = state['profile'], state['endpoint']
+        try:
+            closed = (self.bitbrowser.close_profile_verified(profile, endpoint, owned_only=True) if endpoint
+                      else self.bitbrowser.publication_scene_is_closed(profile, None))
+        except Exception as error:
+            logger.warning('interaction scene closure deferred: error_type=%s', type(error).__name__)
+            return
+        if closed is True:
+            lease.save(scene_closed=True, terminal_ack=False)
+
+    def _run(self, user, lease, claim, token, current):
+        profile = lease.state['profile']
+        try:
+            with self.profile_operations.acquire(profile):
+                try:
+                    with ExitStack() as stack:
+                        try:
+                            page = self._open(lease, claim, token, stack, current)
+                        except JournalConflict:
+                            raise
+                        except Exception as error:
+                            self._scene_failed(lease, error)
+                            return lease
+                        for handled in range(_MAX_ITEMS_PER_SCENE):
+                            self._run_in_scene(user, lease, claim, token, current, page)
+                            outcome = lease.state['outcome']
+                            if (handled + 1 == _MAX_ITEMS_PER_SCENE or not current()
+                                    or not outcome or outcome.get('status') != 'completed'):
+                                break
+                            deadline = time.monotonic() + claim['interval_seconds']
+                            next_claim = self._offer_next(token, lease, claim)
+                            if next_claim is None or not current():
+                                break
+                            successor, fresh = self._accept(user, INTERACTION, next_claim, predecessor=lease)
+                            if not fresh:
+                                break
+                            lease, claim = successor, next_claim
+                            self._cooldown(deadline, current)
+                            if not current():
+                                if lease.state['outcome'] is None:
+                                    lease.finish('failed', 'agent_interrupted')
+                                break
+                finally:
+                    self._close(lease)
+        except ProfileOperationBusy:
+            lease.finish('failed', 'profile_unavailable')
+        return lease
+
+    def _run_in_scene(self, user, lease, claim, token, current, page):
+        if lease.state['outcome'] is not None:
+            return
+        adapter, bound_url, deadline = None, None, None
+        interaction = lease.state['kind'] == INTERACTION
+        while True:
+            try:
+                if not current():
+                    raise _InteractionStopped()
+                self._verify_binding(claim)
+                if adapter is None:
+                    adapter = self.adapter_factory(claim['platform'])
+                if bound_url is None or bound_url != page.url:
+                    if not current():
+                        raise _InteractionStopped()
+                    adapter.open_work(page, work_url=work_url(claim), platform_work_id=claim['platform_work_id'],
+                                      platform_account_uid=claim['platform_account_uid'])
+                    bound_url = page.url
+            except Exception as error:
+                if interaction and self._human_required(error):
+                    self._park_human(lease)
+                else:
+                    if not self._human_pending(lease):
+                        self._scene_failed(lease, error)
+                    return
+            else:
+                if not interaction:
+                    self._sync(lease, current, page, adapter)
+                    return
+                if not self._execute(lease, claim, token, current, page, adapter):
+                    return
+            if deadline is None:
+                deadline = time.monotonic() + self.human_timeout
+            if not self._await_human(user, lease, claim, token, current, deadline, page):
+                return
+
+    @staticmethod
+    def _human_required(error):
+        return getattr(error, 'code', None) == 'awaiting_human' and getattr(error, 'result_uncertain', None) is False
+
+    @staticmethod
+    def _human_pending(lease):
+        return (lease.state['outcome'] or {}).get('status') == 'awaiting_human'
+
+    @staticmethod
+    def _park_human(lease):
+        results = [result for result in lease.state['results'] if result['status'] == 'completed']
+        outcome = dict(status='awaiting_human', step_results=results, failure_code='awaiting_human')
+        lease.save(intent=None, results=results, outcome=outcome, terminal_ack=False)
+
+    def _await_human(self, user, lease, claim, token, current, deadline, page):
+        self._deliver(token, lease)
+        if not current() or time.monotonic() >= deadline:
+            return False
+        # 登录在导航前失败时，给操作者留下可登录的原作品页。
+        if page.url == 'about:blank':
+            try:
+                page.goto(work_url(claim), wait_until='domcontentloaded', timeout=8000)
+            except Exception as error:
+                logger.warning('interaction human page navigation deferred: error_type=%s', type(error).__name__)
+        key = (user, claim['task_id'], claim['item_id'])
+        return self.human_scenes.wait(key, token, current, deadline, page)
+
+    def _cooldown(self, deadline, current):
+        while current():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._stop.wait(min(remaining, .5))
+
+    def _offer_next(self, token, lease, claim):
+        ack = self._send(token, lease.state, dict(lease.state['outcome'], scene_closed=False))
+        lease.save(terminal_ack=True)
+        next_claim = ack.get('next') if ack is not None else None
+        if next_claim is None:
+            return None
+        same_use = ('task_id', 'bit_profile_id', 'bit_main_user_id', 'platform', 'media_account_id', 'platform_account_uid')
+        if (all(next_claim.get(key) == claim[key] for key in same_use)
+                and next_claim['item_id'] != claim['item_id']
+                and next_claim['lease_token'] != claim['lease_token']):
+            return next_claim
+        logger.warning('interaction handoff identity differed from the retained scene')
+        return None
+
+    def _scene_failed(self, lease, error):
+        code = self._error_code(error, 'profile_unavailable')
+        lease.finish('failed', code)
+
+    def _verify_binding(self, claim):
+        profile = claim['bit_profile_id']
+        matches = [p for p in self.bitbrowser.scan_profiles().profiles if p.bit_profile_id == profile]
+        if len(matches) != 1 or matches[0].main_user_id != claim['bit_main_user_id']:
+            raise _InteractionIdentityMismatch()
+
+    def _open(self, lease, claim, token, stack, current):
+        if not current():
+            raise _InteractionStopped()
+        profile = lease.state['profile']
+        self._verify_binding(claim)
+        if self.bitbrowser.publication_scene_is_closed(profile, None) is not True:
+            raise ProfileOperationBusy('Profile is already open')
+
+        def before_open():
+            if not current():
+                raise _InteractionStopped()
+            lease.save(scene_closed=False, opening=True)
+            if not self.cloud.authorize_interaction_scene(token, claim, interaction=lease.state['kind'] == INTERACTION) or not current():
+                raise _InteractionStopped()
+
+        if lease.state['kind'] == INTERACTION:
+            endpoint = self.bitbrowser.open_profile_for_publication(profile, headless=False, before_open=before_open)
+        else:
+            endpoint = self.bitbrowser.open_profile_for_check(profile, before_open=before_open)
+        BrowserSession(endpoint)  # Reject a credential-bearing or non-local endpoint before persisting it.
+        lease.save(endpoint=endpoint)
+        return stack.enter_context(self.browser_session_factory(endpoint)).page
+
+    @staticmethod
+    def _error_code(error, fallback):
+        code = getattr(error, 'code', None)
+        return code if identifier(code) and len(code) <= 64 and code.isascii() and code.replace('_', '').isalnum() else fallback
+
+    def _execute(self, lease, claim, token, current, page, adapter):
+        receipts = lease.state['results']
+        resuming = self._human_pending(lease)
+        if not current():
+            if not resuming:
+                lease.finish('failed', 'agent_interrupted')
+            return
+        if resuming:
+            # 恢复授权没有新平台回执。未知应答仍用原暂停包关窗结算。
+            ack = self._send(token, lease.state, dict(status='running', scene_closed=False, step_results=receipts))
+            if not ack or ack.get('can_execute') is not True:
+                return
+            lease.save(outcome=None, terminal_ack=False)
+            allowed = True
+        else:
+            allowed = self._running(token, lease, receipts)
+        results = {step['step']: step for step in receipts}
+        for action in claim['actions']:
+            step = action['step']
+            if results.get(step, {}).get('status') == 'completed':
+                continue
+            if not allowed or not current():
+                lease.finish('failed', 'agent_interrupted')
+                return
+            try:
+                arguments = action_arguments(action, results)
+            except ValueError:
+                self._step_failure(lease, step, 'invalid_target', 'failed')
+                return
+            lease.save(intent=step)
+            if not current():
+                self._step_failure(lease, step, 'agent_interrupted', 'failed')
+                return
+            try:
+                receipt = adapter.execute_action(page, **arguments)
+            except Exception as error:
+                if self._human_required(error):
+                    self._park_human(lease)
+                    return True
+                if getattr(error, 'result_uncertain', None) is not False:
+                    self._step_failure(lease, step, 'result_uncertain', 'uncertain')
+                else:
+                    code = self._error_code(error, 'platform_action_failed')
+                    self._step_failure(lease, step, code, 'failed')
+                return
+            try:
+                results[step] = completion(action, receipt)
+            except ValueError:
+                self._step_failure(lease, step, 'result_uncertain', 'uncertain')
+                return
+            allowed = self._running(token, lease, ordered_results(results))
+        lease.finish('completed')
+
+    @staticmethod
+    def _step_failure(lease, step, code, status):
+        results = {item['step']: item for item in lease.state['results']}
+        results[step] = dict(step=step, status='uncertain' if status == 'uncertain' else 'failed',
+                             error_code=code, finished_at=utc_now_iso())
+        ordered = ordered_results(results)
+        lease.save(intent=None, results=ordered, outcome=dict(status=status, step_results=ordered, failure_code=code))
+
+    def _sync(self, lease, current, page, adapter):
+        if not current():
+            lease.finish('failed', 'agent_interrupted')
+            return
+        try:
+            snapshot = comment_snapshot(adapter.read_comments(page))
+        except Exception as error:
+            lease.finish('failed', self._error_code(error, 'invalid_response'))
+            return
+        lease.save(outcome=snapshot)
+
+
+class _InteractionStopped(RuntimeError):
+    code = 'agent_interrupted'
+
+
+class _InteractionIdentityMismatch(RuntimeError):
+    code = 'identity_mismatch'

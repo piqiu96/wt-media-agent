@@ -8,6 +8,8 @@ from threading import BoundedSemaphore, Event, Lock, RLock, Thread, current_thre
 
 from wt_media_agent.runtime.agent_token import routing_user_id
 from wt_media_agent.clients.cloud.errors import AgentAuthError, CloudError
+from wt_media_agent.platforms.publish import PublicationInputError
+from wt_media_agent.storage.publication import JournalConflict
 from wt_media_agent.runtime.constants import DEFAULT_PUBLICATION_POLL_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -159,6 +161,33 @@ class PublicationLoop:
             raise
         return True
 
+    def start_manual(self, token, user, task_id, revision):
+        def current():
+            return (not self._stop.is_set() and token != self._refused_token
+                    and self.agent_token.get() == token and routing_user_id(token) == user)
+
+        if not current():
+            raise AgentAuthError('AUTH_AGENT_TOKEN_INVALID', 'invalid local publication identity')
+        if not self._slots.acquire(blocking=False):
+            raise JournalConflict('publication window capacity is full')
+        reserved = True
+        try:
+            with self.admission_guard(automatic=False) as admitted:
+                if not admitted or not current():
+                    raise JournalConflict('publication window capacity or identity changed')
+                try:
+                    claim, identity = self.preparation.claim_manual(token, user, task_id, revision)
+                except PublicationInputError as error:
+                    raise JournalConflict('invalid manual publication claim') from error
+                reserved = False
+                if not self._spawn('run', lambda: self.job.run(token, claim, identity, current=current),
+                                   token, reserved=True, key=identity.key):
+                    raise JournalConflict('manual publication worker is unavailable')
+            return {'attempt_id': identity.attempt_id, 'status': 'preparing'}
+        finally:
+            if reserved:
+                self._slots.release()
+
     def tick(self):
         if self._stop.is_set() or not self._poll_lock.acquire(blocking=False):
             return
@@ -171,7 +200,21 @@ class PublicationLoop:
                                and self.agent_token.get() == token and routing_user_id(token) == user)
             # Recovery never waits for a human scene or consumes a browser slot.
             def recover():
-                self.job.recover(token, user)
+                def attempt_active(key):
+                    with self._state_lock:
+                        return key in self._active_keys
+                if current():
+                    with self._claim_lock:
+                        try:
+                            self.preparation.recover_manual_claims(token, user, current=current)
+                        except AgentAuthError:
+                            raise
+                        except Exception as error:
+                            logger.warning('manual claim reconciliation deferred: error_type=%s', type(error).__name__)
+                        with self._state_lock:
+                            active = frozenset(self._active_keys)
+                        self.job.save_interrupted_manual_results(user, active)
+                self.job.recover(token, user, attempt_active=attempt_active)
                 self.check_job.tick(token, user, current=current, recovery_only=True)
             self._spawn('recovery', recover, token)
             if self._maintenance and current() and (user != self._maintained_user or time.monotonic() >= self._next_maintenance):

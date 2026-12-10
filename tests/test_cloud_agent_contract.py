@@ -6,6 +6,7 @@ from wt_media_agent.clients.cloud.contract import (
     REQUIRED_CONTRACT_REVISION,
     is_cloud_agent_compatible,
     is_cloud_response_compatible,
+    supports_scheduled_publication,
 )
 
 
@@ -32,6 +33,14 @@ class CloudAgentContractCompatibilityTest(unittest.TestCase):
         metadata["contract_revision"] = REQUIRED_CONTRACT_REVISION
 
         self.assertTrue(is_cloud_agent_compatible(metadata))
+
+    def test_scheduled_publication_requires_provider_support(self) -> None:
+        metadata = current_metadata()
+        self.assertFalse(supports_scheduled_publication(metadata))
+        metadata["contract_revision"] = "2026.12.08.2"
+        self.assertTrue(supports_scheduled_publication(metadata))
+        metadata["contract_revision"] = "malformed"
+        self.assertFalse(supports_scheduled_publication(metadata))
 
     def test_wrong_major_is_incompatible(self) -> None:
         metadata = current_metadata()
