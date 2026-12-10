@@ -160,15 +160,18 @@ class BitBrowserClient:
         """
         self._post("/browser/open-url", {"id": profile_id, "url": url})
 
-    def open_profile_for_check(self, profile_id: str, *, before_open=lambda: None) -> str:
+    def open_profile_for_check(self, profile_id: str, *, headless: bool = False, before_open=lambda: None) -> str:
         """Open only a closed Profile; never adopt a manual or racing window."""
         ports = self._check_success(self._post('/browser/ports', {'ids': [profile_id]}))
         if ports.get(profile_id):
             raise BitBrowserResponseError('Profile is already open; read-only check deferred')
+        payload = {'id': profile_id}
+        if headless:
+            payload.update(args=['--headless'], ignoreDefaultUrls=True)
         # Persist possible-open only after this read-only preflight succeeds.
         before_open()
         # Unlike publication preparation, an already-opening response is a refusal.
-        data = self._check_success(self._post_with_timeout('/browser/open', {'id': profile_id}, self._mutation_timeout()))
+        data = self._check_success(self._post_with_timeout('/browser/open', payload, self._mutation_timeout()))
         endpoint = str(data.get('http') or '').strip()
         if not endpoint:
             raise BitBrowserResponseError('New check Profile returned no owned endpoint')

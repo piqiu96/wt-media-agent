@@ -55,6 +55,7 @@ from wt_media_agent.clients.baidu import identity as baidu_identity
 from wt_media_agent.clients.bilibili import identity as bilibili_identity
 from wt_media_agent.services.browser import cookies as browser_cookies
 from wt_media_agent.services.browser import account_cookie
+from wt_media_agent.services.browser.session import ProfileReadSession, ProfileWindowOccupied
 from wt_media_agent.services.net.proxy import parse_first_proxy_address
 from wt_media_agent.runtime.constants import BITBROWSER_SCAN_REUSE_SECONDS
 from wt_media_agent.runtime.environment import (
@@ -668,10 +669,18 @@ class LocalApiServer:
 
         if account_id and not authorized():
             return 409, {'error': {'code': 'account_check_scope_unconfirmed', 'message': '无法确认账号检查操作与当前窗口的绑定'}}
-        devtools = ""
+        nav_data = None
         try:
-            devtools = self.bitbrowser.open_profile_with_devtools(profile_id)
-            cookies = browser_cookies.read_account_cookies(self.bitbrowser, profile_id, devtools)
+            session = ProfileReadSession(self.bitbrowser, profile_id, api_first=True, reuse_existing=True,
+                                         protect_owned=True, headless=True)
+            with session.browser() as devtools:
+                cookies = browser_cookies.read_account_cookies(self.bitbrowser, profile_id, devtools)
+                if platform == "bilibili":
+                    nav_data = bilibili_identity.fetch_nav_via_cdp(devtools)
+            if not session.untouched and not session.closed:
+                raise BitBrowserResponseError("无法确认账号检查窗口已关闭")
+        except ProfileWindowOccupied:
+            return 409, {"error": {"code": "profile_operation_busy", "message": "窗口正在打开，请稍后重试"}}
         except BitBrowserIdentityError:
             return 409, {"error": {"code": "bitbrowser_identity_unverifiable"}}
         except BitBrowserUnavailableError:
@@ -681,10 +690,6 @@ class LocalApiServer:
 
         except browser_cookies.LiveCookieReadError as exc:
             return 502, {"error": {"code": "account_check_live_read_failed", "message": str(exc)}}
-
-        nav_data = None
-        if platform == "bilibili" and devtools:
-            nav_data = bilibili_identity.fetch_nav_via_cdp(devtools)
 
         if platform == "baidu":
             result = baidu_identity.identify_baidu(cookies)
