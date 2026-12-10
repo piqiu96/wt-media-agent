@@ -83,3 +83,31 @@ class BaiduBrowserIdentityTests(unittest.TestCase):
             _identity_request_only(route)
             self.assertEqual(route.fallback.call_count,int(allowed))
             self.assertEqual(route.abort.call_count,int(not allowed))
+
+    def test_creator_appinfo_parses_live_observed_shape_with_userid_and_protocol_relative_avatar(self):
+        # Shape verified via read-only probe against baijiahao.baidu.com/builder/app/appinfo
+        live_payload = {
+            'errno': 0,
+            'errmsg': 'success',
+            'data': {
+                'user': {
+                    'app_id': 1817205987310897,
+                    'userid': 4908760199,
+                    'name': '白变小灵',
+                    'username': '166******91',
+                    'avatar': '//pic.rmb.bdstatic.com/bjh/portrait/60a9deba25eb9c6a49785b96a6abaee0.jpeg',
+                    'status': 'audit',
+                }
+            },
+        }
+        result = parse_baidu_creator_identity(live_payload)
+        self.assertEqual(result['login_status'], 'normal')
+        self.assertEqual(result['platform_account_id'], '1817205987310897')
+        self.assertEqual(result['legacy_uid'], '4908760199')
+        self.assertEqual(result['creator_app_id'], '1817205987310897')
+        self.assertEqual(result['name'], '白变小灵')
+        self.assertEqual(
+            result['avatar_url'],
+            'https://pic.rmb.bdstatic.com/bjh/portrait/60a9deba25eb9c6a49785b96a6abaee0.jpeg',
+        )
+        self.assertEqual(result['creator_status'], 'audit')

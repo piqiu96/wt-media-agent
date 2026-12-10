@@ -131,7 +131,14 @@ def parse_baidu_creator_identity(payload: object) -> dict[str, object]:
         }
     user = data.get("user") if isinstance(data.get("user"), dict) else data
     creator_id = _valid_decimal_id(user.get("app_id") or data.get("app_id"))
-    legacy_uid = _valid_decimal_id(user.get("uid") or user.get("user_id") or data.get("uid") or data.get("user_id"))
+    legacy_uid = _valid_decimal_id(
+        user.get("userid")
+        or user.get("user_id")
+        or user.get("uid")
+        or data.get("userid")
+        or data.get("user_id")
+        or data.get("uid")
+    )
     primary_id = creator_id or legacy_uid
     if not primary_id:
         return {
@@ -143,6 +150,8 @@ def parse_baidu_creator_identity(payload: object) -> dict[str, object]:
         }
     name = str(user.get("name") or user.get("nickname") or user.get("user_name") or "").strip()
     avatar = str(user.get("avatar") or user.get("avatar_url") or "").strip()
+    if avatar.startswith("//"):
+        avatar = "https:" + avatar
     if not avatar:
         portrait = str(user.get("portrait") or "").strip()
         avatar = AVATAR_BASE_URL + portrait if portrait else ""
@@ -157,7 +166,19 @@ def parse_baidu_creator_identity(payload: object) -> dict[str, object]:
         result["legacy_uid"] = legacy_uid
     if creator_id:
         result["creator_app_id"] = creator_id
+    creator_status = str(user.get("status") or "").strip()
+    if creator_status:
+        result["creator_status"] = creator_status
     return result
+
+
+def matches_baidu_account(identity: object, expected_uid: str) -> bool:
+    """Match either primary creator app_id or redundant legacy Passport userid."""
+    if not isinstance(identity, dict) or not expected_uid:
+        return False
+    primary = str(identity.get("platform_account_id") or "")
+    legacy = str(identity.get("legacy_uid") or "")
+    return expected_uid == primary or (bool(legacy) and expected_uid == legacy)
 
 
 def is_submission_id(value: object) -> bool:

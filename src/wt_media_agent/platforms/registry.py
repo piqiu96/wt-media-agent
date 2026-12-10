@@ -5,6 +5,7 @@ from __future__ import annotations
 from wt_media_agent.drivers.browser.session import BrowserSession
 from wt_media_agent.platforms.baidu.adapter import BAIDU_ENTRY
 from wt_media_agent.platforms.baidu.api import BaiduPublicationClient
+from wt_media_agent.platforms.baidu.identity import verify_baidu_owner
 from wt_media_agent.platforms.bilibili.adapter import BILIBILI_ENTRY
 from wt_media_agent.platforms.bilibili.identity import fetch_nav_via_cdp, identify_bilibili
 from wt_media_agent.platforms.core.contracts import PlatformManifest
@@ -95,6 +96,9 @@ def capture_verified_session(bitbrowser, profile_id: str, platform: str, expecte
         with_identity = BaiduPublicationClient(environment)
         try:
             identity = with_identity.read_identity()
+            if verify_baidu_owner(identity, expected_uid, creator_fetcher=with_identity.read_creator_identity):
+                return cookies
+            return None
         finally:
             with_identity.close()
     else:

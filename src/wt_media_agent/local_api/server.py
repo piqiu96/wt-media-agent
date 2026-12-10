@@ -696,9 +696,13 @@ class LocalApiServer:
             return 502, {"error": {"code": "account_check_live_read_failed", "message": str(exc)}}
         if result.get("login_status") == "environment_error":
             return 502, {"error": {"code": "account_check_platform_unavailable", "message": result.get("message", "平台检查暂不可用")}}
-        if expected_id and result.get("platform_account_id") and result["platform_account_id"] != expected_id:
-            result["login_status"] = "account_mismatch"
-            result["message"] = "当前窗口登录账号与媒体账号台账不一致"
+        if expected_id and result.get("platform_account_id"):
+            matched = result["platform_account_id"] == expected_id or (
+                platform == "baidu" and str(result.get("legacy_uid") or "") == expected_id
+            )
+            if not matched:
+                result["login_status"] = "account_mismatch"
+                result["message"] = "当前窗口登录账号与媒体账号台账不一致"
         result["check_items"] = _build_account_check_items(result, bool(expected_id))
         if account_id and not authorized():
             return 409, {'error': {'code': 'account_check_scope_unconfirmed', 'message': '账号检查操作已变更，请重新检查'}}

@@ -261,10 +261,16 @@ def build_components(config: AgentConfig | None = None) -> Components:
         cloud_env=config.cloud_env, capacity=publication_capacity,
         session_cache=session_cache, task_logs=publication_logs,
     )
+    def api_interaction_driver(platform):
+        factory = registry.api_interaction_factory(platform)
+        return factory() if factory is not None else None
+
     interaction_store = InteractionStore(database, cloud_env=config.cloud_env, agent_id=config.agent_id)
     interactions = InteractionLoop(
         cloud, agent_token, bitbrowser, publication_journal.profile_operations, interaction_store,
         lambda platform: registry.interaction_factory(platform)(),
+        session_cache=session_cache,
+        api_driver_factory=api_interaction_driver,
     )
 
     # The checker already captured publication-only occupancy. Other Profile

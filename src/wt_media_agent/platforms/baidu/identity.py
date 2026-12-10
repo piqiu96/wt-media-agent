@@ -10,6 +10,7 @@ from wt_media_agent.platforms.baidu.rules import (
     APPINFO_URL,
     is_logininfo_url,
     logininfo_url,
+    matches_baidu_account,
     parse_baidu_creator_identity,
     parse_baidu_identity,
 )
@@ -153,10 +154,31 @@ def identify_baidu(
     }
 
 
+def verify_baidu_owner(identity: Mapping[str, object], expected_uid: str, *, creator_fetcher=None) -> bool:
+    """Confirm live Baidu identity matches expected_uid (supports both creator app_id and legacy userid)."""
+    if identity.get("login_status") != "normal":
+        return False
+    if matches_baidu_account(identity, expected_uid):
+        return True
+    if creator_fetcher is not None:
+        try:
+            creator = creator_fetcher()
+        except Exception:  # noqa: BLE001
+            return False
+        if isinstance(creator, dict) and creator.get("login_status") == "normal":
+            legacy = str(creator.get("legacy_uid") or "")
+            primary = str(identity.get("platform_account_id") or "")
+            if matches_baidu_account(creator, expected_uid) and (not legacy or not primary or legacy == primary):
+                return True
+    return False
+
+
 __all__ = [
     "fetch_baidu_identity_via_cdp",
     "identify_baidu",
+    "matches_baidu_account",
     "parse_baidu_creator_identity",
     "parse_baidu_identity",
     "read_baidu_identity",
+    "verify_baidu_owner",
 ]

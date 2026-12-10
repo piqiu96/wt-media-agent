@@ -54,6 +54,7 @@ class PlatformEntry:
     publisher_factory: Callable[..., Any] | None = None
     checker_factory: Callable[[], PublicationChecker] | None = None
     interaction_factory: Callable[[], InteractionProvider] | None = None
+    api_interaction_factory: Callable[[], Any] | None = None
     metrics_factory: Callable[..., MetricsCollector] | None = None
     api_client_factory: Callable[..., Any] | None = None
     identity_reader: Callable[..., dict[str, Any]] | None = None
@@ -104,6 +105,10 @@ class PlatformRegistry:
         if factory is None:
             raise ValueError("platform interaction adapter is not available")
         return factory
+
+    def api_interaction_factory(self, platform: str) -> Callable[[], Any] | None:
+        entry = self._entries.get(platform)
+        return entry.api_interaction_factory if entry else None
 
     def metrics_platforms(self) -> list[str]:
         return [pid for pid, entry in self._entries.items() if entry.metrics_factory is not None]

@@ -124,6 +124,7 @@ class DirectHttpTransport:
             session_factory = Session
         self.session = session_factory(trust_env=False)
 
+        self._cookies: dict[str, str] = {}
         if auth != AuthRequirement.ANONYMOUS:
             cookies = self._parse_cookies(environment)
             self._load_cookies(cookies)
@@ -160,6 +161,7 @@ class DirectHttpTransport:
             ):
                 continue
             if cookie.get("name") and isinstance(cookie.get("value"), str):
+                self._cookies[str(cookie["name"])] = cookie["value"]
                 self.session.cookies.set(
                     cookie["name"],
                     cookie["value"],
@@ -249,6 +251,9 @@ class DirectHttpTransport:
         timeout: float = 15.0,
     ) -> dict[str, Any]:
         return self._request("POST", url, headers=headers, json_body=payload, timeout=timeout)
+
+    def cookie_value(self, name: str) -> str:
+        return self._cookies.get(name, "")
 
     def close(self) -> None:
         self.session.close()
@@ -341,6 +346,16 @@ class BrowserPageTransport:
             return self._wrap(response)
         except PlaywrightError:
             raise PlatformApiError("browser request unavailable") from None
+
+    def cookie_value(self, name: str) -> str:
+        try:
+            cookies = self.page.context.cookies()
+        except Exception:  # noqa: BLE001
+            return ""
+        for item in cookies or ():
+            if isinstance(item, dict) and item.get("name") == name and isinstance(item.get("value"), str):
+                return item["value"]
+        return ""
 
     def close(self) -> None:
         # Page lifetime is owned by the caller's BrowserSession.

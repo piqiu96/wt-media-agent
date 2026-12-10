@@ -12,7 +12,7 @@ from wt_media_agent.platforms.baidu.api import (
     read_metrics_row,
     read_submission,
 )
-from wt_media_agent.platforms.baidu.identity import read_baidu_identity
+from wt_media_agent.platforms.baidu.identity import read_baidu_identity, verify_baidu_owner
 from wt_media_agent.platforms.baidu.rules import (
     BaiduPublicationApiError,
     BaiduPublicationRateLimited,
@@ -93,7 +93,7 @@ class BaiduMetricsCollector:
                 raise _DirectFallbackRequired("session expired")
             if status != "normal":
                 raise _DirectFallbackRequired("identity unavailable")
-            if identity.get("platform_account_id") != claim["platform_account_uid"]:
+            if not verify_baidu_owner(identity, claim["platform_account_uid"], creator_fetcher=getattr(client, "read_creator_identity", None)):
                 self.session_cache.discard(scope)
                 raise _DirectFallbackRequired("identity mismatch")
             self.session_cache.confirm(scope, snapshot)
@@ -180,7 +180,7 @@ class BaiduMetricsCollector:
                     raise MetricsError("rate_limited")
                 if identity.get("login_status") != "normal":
                     raise MetricsError("profile_unavailable")
-                if identity.get("platform_account_id") != claim["platform_account_uid"]:
+                if not verify_baidu_owner(identity, claim["platform_account_uid"]):
                     raise MetricsError("identity_mismatch")
                 if scope is not None and self.session_cache is not None and current():
                     try:
