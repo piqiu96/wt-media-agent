@@ -76,6 +76,16 @@ def read_baidu_identity(
         return _read_identity_tab(session.page, timeout_ms)
 
 
+def read_baidu_creator_identity_in_page(page, *, timeout_ms: int = 15000) -> dict[str, object]:
+    """Read Baijiahao creator /builder/app/appinfo using an owned Playwright page's request context."""
+    response = page.request.get(APPINFO_URL, max_redirects=0, timeout=timeout_ms)
+    try:
+        payload = response.json() if response.status == 200 else None
+    except ValueError:
+        payload = None
+    return read_creator_identity(lambda _url: {"status": response.status, "json": payload})
+
+
 def fetch_baidu_identity_via_cdp(devtools: str, *, creator_first: bool = True) -> dict[str, object]:
     """Fetch Baidu identity inside the owned Profile browser via CDP (BROWSER_API, inherits proxy/TLS)."""
     creator_result: dict[str, object] | None = None
@@ -179,6 +189,7 @@ __all__ = [
     "matches_baidu_account",
     "parse_baidu_creator_identity",
     "parse_baidu_identity",
+    "read_baidu_creator_identity_in_page",
     "read_baidu_identity",
     "verify_baidu_owner",
 ]

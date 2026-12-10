@@ -298,7 +298,9 @@ class ApiFirstInteractionLoopTests(unittest.TestCase):
         self.profile_operations = ProfileOperations()
         self.token = Mock()
         self.token.get.return_value = "token"
-        self.session_cache = Mock()
+        from wt_media_agent.storage.account_session import AccountSessionStore
+
+        self.session_cache = Mock(spec=AccountSessionStore)
         self.session_cache.scope.return_value = "scope-1"
         self.browser_page = Mock()
         self.browser_page.context.cookies.return_value = [
@@ -366,7 +368,7 @@ class ApiFirstInteractionLoopTests(unittest.TestCase):
         )
         loop.tick(COMMENT_SYNC)
         self.bit.open_profile_for_check.assert_not_called()
-        self.session_cache.confirm.assert_called_once_with("scope-1", snapshot)
+        self.session_cache.verify.assert_called_once_with("scope-1", snapshot)
         api.close.assert_called_once()
         reported = self.cloud.report_comment_sync.call_args.args[2]
         self.assertTrue(reported["complete"])

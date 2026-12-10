@@ -224,3 +224,31 @@ class BrowserPublisherTests(unittest.TestCase):
                 adapter.fill_form(page,payload,stopped=lambda:False)
             self.assertIs(captured.exception,error)
             self.assertEqual((Path(folder)/'editor-failure.png').read_bytes(),b'failed navigation image')
+
+    def test_publisher_verify_identity_accepts_creator_app_id_and_legacy_uid(self):
+        from unittest.mock import Mock, patch
+        from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
+        from wt_media_agent.platforms.publish import PublicationInputError
+
+        publisher = BaiduPublisher('127.0.0.1:9222')
+        page = Mock()
+        with patch(
+            'wt_media_agent.platforms.baidu.publisher.read_baidu_identity',
+            return_value={'login_status': 'normal', 'platform_account_id': '4908760199'},
+        ), patch(
+            'wt_media_agent.platforms.baidu.publisher.read_baidu_creator_identity_in_page',
+            return_value={
+                'login_status': 'normal',
+                'platform_account_id': '1817205987310897',
+                'legacy_uid': '4908760199',
+            },
+        ) as creator_reader:
+            # Legacy passport UID matches immediately without extra appinfo call
+            publisher._verify_identity('4908760199', page=page)
+            creator_reader.assert_not_called()
+            # New creator app_id lazily verifies via appinfo in the same browser page
+            publisher._verify_identity('1817205987310897', page=page)
+            creator_reader.assert_called_once_with(page)
+            # Foreign UID is still strictly rejected
+            with self.assertRaises(PublicationInputError):
+                publisher._verify_identity('999999999', page=page)

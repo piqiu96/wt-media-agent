@@ -15,7 +15,11 @@ from wt_media_agent.platforms.baidu.rules import (
     is_submission_id,
     observed_target,
 )
-from wt_media_agent.platforms.baidu.identity import read_baidu_identity, verify_baidu_owner
+from wt_media_agent.platforms.baidu.identity import (
+    read_baidu_creator_identity_in_page,
+    read_baidu_identity,
+    verify_baidu_owner,
+)
 from wt_media_agent.platforms.publication_check import (
     PublicationCheckControl, PublicationCheckError, PublicationReference, PublicWorkObservation,
 )
@@ -145,7 +149,10 @@ class BaiduPublicationChecker:
                 self._require_current(current)
                 identity = (self.identity_reader(endpoint) if self.identity_reader else
                             read_baidu_identity(endpoint, browser_context=page.context))
-                blocked = self._verify_owner(reference, identity)
+                creator_fetcher = (
+                    None if self.identity_reader else (lambda: read_baidu_creator_identity_in_page(page))
+                )
+                blocked = self._verify_owner(reference, identity, creator_fetcher=creator_fetcher)
                 if blocked:
                     return blocked
                 if control.load_session is not None:

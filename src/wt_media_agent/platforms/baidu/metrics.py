@@ -12,7 +12,11 @@ from wt_media_agent.platforms.baidu.api import (
     read_metrics_row,
     read_submission,
 )
-from wt_media_agent.platforms.baidu.identity import read_baidu_identity, verify_baidu_owner
+from wt_media_agent.platforms.baidu.identity import (
+    read_baidu_creator_identity_in_page,
+    read_baidu_identity,
+    verify_baidu_owner,
+)
 from wt_media_agent.platforms.baidu.rules import (
     BaiduPublicationApiError,
     BaiduPublicationRateLimited,
@@ -96,7 +100,7 @@ class BaiduMetricsCollector:
             if not verify_baidu_owner(identity, claim["platform_account_uid"], creator_fetcher=getattr(client, "read_creator_identity", None)):
                 self.session_cache.discard(scope)
                 raise _DirectFallbackRequired("identity mismatch")
-            self.session_cache.confirm(scope, snapshot)
+            self.session_cache.verify(scope, snapshot)
             require_current()
 
             def fetch(url: str) -> dict[str, Any]:
@@ -180,7 +184,12 @@ class BaiduMetricsCollector:
                     raise MetricsError("rate_limited")
                 if identity.get("login_status") != "normal":
                     raise MetricsError("profile_unavailable")
-                if not verify_baidu_owner(identity, claim["platform_account_uid"]):
+                creator_fetcher = (
+                    (lambda: read_baidu_creator_identity_in_page(page, timeout_ms=_request_timeout(deadline, 15000)))
+                    if self.identity_reader is read_baidu_identity
+                    else None
+                )
+                if not verify_baidu_owner(identity, claim["platform_account_uid"], creator_fetcher=creator_fetcher):
                     raise MetricsError("identity_mismatch")
                 if scope is not None and self.session_cache is not None and current():
                     try:

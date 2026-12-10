@@ -64,7 +64,7 @@ class AccountSessionStore:
         self.clock = clock
 
     def scope(self, user, platform, account, profile):
-        if (platform not in ('baidu', 'bilibili', 'douyin') or not all(isinstance(x, str) and x.isascii() and x.isdecimal()
+        if (platform not in ('baidu', 'bilibili', 'douyin', 'xhs') or not all(isinstance(x, str) and x.isascii() and x.isdecimal()
                 and 0 < len(x) <= 20 and x[0] != '0' for x in (user, account))
                 or not isinstance(profile, str) or not profile or len(profile) > 255):
             raise ValueError('invalid account session scope')

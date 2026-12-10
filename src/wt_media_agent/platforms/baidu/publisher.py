@@ -10,7 +10,12 @@ from wt_media_agent.platforms.baidu.dom.publish_page import (
     publication_description,
     validate_schedule_window,
 )
-from wt_media_agent.platforms.baidu.identity import read_baidu_identity
+from wt_media_agent.platforms.baidu.identity import (
+    fetch_baidu_identity_via_cdp,
+    read_baidu_creator_identity_in_page,
+    read_baidu_identity,
+    verify_baidu_owner,
+)
 from wt_media_agent.platforms.publish import (
     PublicationAccountActionRequired,
     PublicationInputError,
@@ -43,12 +48,20 @@ class BaiduPublisher:
             return read_baidu_identity(self.endpoint)
         return read_baidu_identity(self.endpoint, browser_context=page.context)
 
+    def _owner_matches(self, observed, expected_uid, *, page=None) -> bool:
+        creator_fetcher = None
+        if self.identity_reader is None:
+            if page is not None:
+                creator_fetcher = lambda: read_baidu_creator_identity_in_page(page)
+            elif self.endpoint:
+                creator_fetcher = lambda: fetch_baidu_identity_via_cdp(self.endpoint, creator_first=True)
+        return verify_baidu_owner(observed, expected_uid, creator_fetcher=creator_fetcher)
+
     def _verify_identity(self, expected_uid, *, page=None):
         observed = self._read_identity(page)
         if observed.get('login_status') in ('not_logged_in', 'expired'):
             raise PublicationAccountActionRequired()
-        if (observed.get('login_status') != 'normal'
-                or observed.get('platform_account_id') != expected_uid):
+        if not self._owner_matches(observed, expected_uid, page=page):
             raise PublicationInputError('live platform UID differs or login unavailable')
 
     def publish(self, payload: PublishPayload, control: PublishControl, *,
@@ -65,7 +78,7 @@ class BaiduPublisher:
         observed = self._read_identity()
         initially_ready = observed.get('login_status') == 'normal'
         if initially_ready:
-            if observed.get('platform_account_id') != payload.platform_uid:
+            if not self._owner_matches(observed, payload.platform_uid):
                 raise PublicationInputError('live platform UID differs')
             control.on_prepared()
             control.check_stopped()
@@ -89,7 +102,7 @@ class BaiduPublisher:
                 control.wait_for_human(session.page.bring_to_front)
                 control.check_stopped()
                 observed = self._read_identity(session.page)
-            if observed.get('platform_account_id') != payload.platform_uid:
+            if not self._owner_matches(observed, payload.platform_uid, page=session.page):
                 raise PublicationInputError('live platform UID differs')
             if not initially_ready:
                 control.on_prepared()

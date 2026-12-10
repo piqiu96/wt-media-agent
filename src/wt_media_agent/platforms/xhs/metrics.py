@@ -65,7 +65,7 @@ class XhsMetricsCollector:
                     with self.api_factory(env) as api:
                         identity = api.read_identity()
                         if identity.get("login_status") == "normal" and identity.get("platform_account_id") == expected_uid:
-                            self.session_cache.confirm(scope, snapshot)
+                            self.session_cache.verify(scope, snapshot)
                             return api.read_note_metrics(note_id)
                         if identity.get("login_status") in {"not_logged_in", "expired"}:
                             self.session_cache.discard(scope)

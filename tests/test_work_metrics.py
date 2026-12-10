@@ -314,8 +314,9 @@ class BaiduMetricsTest(unittest.TestCase):
 
     def test_baidu_direct_api_cache_hit_never_opens_browser_window(self):
         from time import monotonic
+        from wt_media_agent.storage.account_session import AccountSessionStore
 
-        session_cache = Mock()
+        session_cache = Mock(spec=AccountSessionStore)
         snapshot = SimpleNamespace(cookies=[{'name': 'BDUSS', 'value': 'secret', 'domain': '.baidu.com'}])
         session_cache.scope.return_value = 'scope-1'
         session_cache.load.return_value = snapshot
@@ -341,7 +342,7 @@ class BaiduMetricsTest(unittest.TestCase):
         counts = collector(self.claim, current=lambda: True, deadline=monotonic() + 65)
         self.assertEqual(counts, {'view': 0, 'like': 2, 'favorite': 1, 'reply': 3})
         self.bit.open_profile_for_check.assert_not_called()
-        session_cache.confirm.assert_called_once_with('scope-1', snapshot)
+        session_cache.verify.assert_called_once_with('scope-1', snapshot)
         client.close.assert_called_once()
 
     def test_baidu_expired_cache_discards_and_refreshes_via_headless_browser(self):

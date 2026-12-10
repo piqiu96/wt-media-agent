@@ -381,7 +381,7 @@ class InteractionLoop:
                 if code in {'awaiting_human', 'account_mismatch'}:
                     self.session_cache.discard(scope)
                 return True
-            self.session_cache.confirm(scope, snapshot)
+            self.session_cache.verify(scope, snapshot)
             if not current():
                 lease.finish('failed', 'agent_interrupted')
                 return False
