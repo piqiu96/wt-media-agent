@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from wt_media_agent.local_api.state import LocalAgentState
 from wt_media_agent.local_api.server import LocalApiServer
-from wt_media_agent.clients.bitbrowser import BitBrowserClient, BitBrowserResponseError
+from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient, BitBrowserResponseError
 
 
 class CookieClient:
@@ -56,10 +56,10 @@ class LocalAccountCheckTests(unittest.TestCase):
     def setUp(self):
         self.live = mock.patch("wt_media_agent.services.browser.cdp.read_live_cookies", return_value=[]).start()
         self.addCleanup(mock.patch.stopall)
-        self.nav = mock.patch("wt_media_agent.clients.bilibili.identity.fetch_nav_via_cdp", return_value={"code":0,"data":{"mid":293793435,"uname":"测试用户","face":"http://avatar","isLogin":True}}).start()
+        self.nav = mock.patch("wt_media_agent.platforms.bilibili.identity.fetch_nav_via_cdp", return_value={"code":0,"data":{"mid":293793435,"uname":"测试用户","face":"http://avatar","isLogin":True}}).start()
 
     def test_bilibili_nav_data_fills_name_and_avatar(self) -> None:
-        from wt_media_agent.clients.bilibili.identity import identify_bilibili
+        from wt_media_agent.platforms.bilibili.identity import identify_bilibili
 
         cookies = [
             {"name": "DedeUserID", "value": "293793435"},
@@ -76,7 +76,7 @@ class LocalAccountCheckTests(unittest.TestCase):
         self.assertNotIn("secret-session", str(result))
 
     def test_saved_cookie_alone_never_proves_login(self):
-        from wt_media_agent.clients.bilibili.identity import identify_bilibili
+        from wt_media_agent.platforms.bilibili.identity import identify_bilibili
         result=identify_bilibili([{"name":"DedeUserID","value":"37069716"}], None)
         self.assertEqual(result["login_status"],"environment_error")
         self.assertEqual(result["platform_account_id"],"")
@@ -161,19 +161,49 @@ class LocalAccountCheckTests(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertEqual(payload["error"]["code"], "account_check_platform_unavailable")
 
-    def test_baidu_identifies_via_logininfo_api(self) -> None:
-        import json as _json
-        from unittest import mock
+    def test_baidu_identifies_via_creator_appinfo_with_legacy_uid(self) -> None:
+        server = LocalApiServer(LocalAgentState(), bitbrowser=CookieClient([{"name": "BDUSS", "value": "real-bduss"}]))
+        self.live.return_value = [{"name": "BDUSS", "value": "real-bduss"}]
+        appinfo_resp = {
+            "status": 200,
+            "json": {
+                "errno": 0,
+                "data": {
+                    "user": {
+                        "app_id": "1847291038471234",
+                        "user_id": "6572476037",
+                        "name": "阿邱科技",
+                        "avatar": "https://pic.rmb.bdstatic.com/creator.jpg",
+                    }
+                },
+            },
+        }
+        with mock.patch("wt_media_agent.platforms.baidu.identity.cdp.eval_fetch_json", return_value=appinfo_resp) as cdp_fetch:
+            status, payload = server.account_check_response({"profile_id": "profile-1", "platform": "baidu"})
 
-        fake_body = _json.dumps({
-            "status": {"code": 0, "msg": ""},
-            "data": {"user": {"user_id": 6572476037, "user_name": "你阿邱爷", "portrait": "abc123", "is_login": 1}},
-        })
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"]["platform_account_id"], "1847291038471234")
+        self.assertEqual(payload["data"]["legacy_uid"], "6572476037")
+        self.assertEqual(payload["data"]["name"], "阿邱科技")
+        self.assertEqual(payload["data"]["avatar_url"], "https://pic.rmb.bdstatic.com/creator.jpg")
+        self.assertEqual(payload["data"]["login_status"], "normal")
+        cdp_fetch.assert_called_once()
+
+    def test_baidu_identifies_via_logininfo_fallback_when_appinfo_unavailable(self) -> None:
+        logininfo_resp = {
+            "status": 200,
+            "json": {
+                "status": {"code": 0, "msg": ""},
+                "data": {"user": {"user_id": 6572476037, "user_name": "你阿邱爷", "portrait": "abc123", "is_login": 1}},
+            },
+        }
         server = LocalApiServer(LocalAgentState(), bitbrowser=CookieClient([{"name": "BDUSS", "value": "real-bduss"}]))
 
-        self.live.return_value=[{"name":"BDUSS","value":"real-bduss"}]
-        with mock.patch("wt_media_agent.local_api.server.urlrequest.urlopen") as urlopen:
-            urlopen.return_value.read.return_value = fake_body.encode()
+        self.live.return_value = [{"name": "BDUSS", "value": "real-bduss"}]
+        with mock.patch(
+            "wt_media_agent.platforms.baidu.identity.cdp.eval_fetch_json",
+            side_effect=[{"status": 500, "json": None}, logininfo_resp],
+        ):
             status, payload = server.account_check_response({"profile_id": "profile-1", "platform": "baidu"})
 
         self.assertEqual(status, 200)
@@ -184,12 +214,11 @@ class LocalAccountCheckTests(unittest.TestCase):
 
     def test_baidu_without_bduss_is_not_logged_in(self) -> None:
         server = LocalApiServer(LocalAgentState(), bitbrowser=CookieClient([{"name": "PSTM", "value": "17"}]))
-        from unittest import mock
-        with mock.patch("wt_media_agent.local_api.server.urlrequest.urlopen") as urlopen:
+        with mock.patch("wt_media_agent.platforms.baidu.identity.cdp.eval_fetch_json") as cdp_fetch:
             status, payload = server.account_check_response({"profile_id": "profile-1", "platform": "baidu"})
         self.assertEqual(status, 200)
         self.assertEqual(payload["data"]["login_status"], "not_logged_in")
-        urlopen.assert_not_called()
+        cdp_fetch.assert_not_called()
 
     def test_bitbrowser_failure_is_mapped_without_cookie_payload(self) -> None:
         server = LocalApiServer(LocalAgentState(), bitbrowser=ErrorClient([]))

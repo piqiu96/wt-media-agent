@@ -2,9 +2,18 @@
 from datetime import datetime, timedelta, timezone
 import logging
 
-from wt_media_agent.clients.baidu.publication import (
-    BaiduPublicationApiError, BaiduPublicationClient, BaiduPublicationRateLimited, is_exact_target_url,
-    is_submission_id, observed_target, read_submission, read_work_url,
+from wt_media_agent.platforms.baidu.api import (
+    BaiduPublicationClient,
+    read_submission,
+    read_work_url,
+)
+from wt_media_agent.platforms.baidu.rules import (
+    BaiduPublicationApiError,
+    BaiduPublicationRateLimited,
+    CREATOR_REFERER,
+    is_exact_target_url,
+    is_submission_id,
+    observed_target,
 )
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.publication_check import (
@@ -12,12 +21,11 @@ from wt_media_agent.platforms.publication_check import (
 )
 from wt_media_agent.services.browser.account_cookie import scoped
 from wt_media_agent.services.browser.http import ProfileHttpError
-from wt_media_agent.services.browser.session import BrowserSession
+from wt_media_agent.drivers.browser.session import BrowserSession
 
 
 logger = logging.getLogger(__name__)
 BAIDU_TIMEZONE = timezone(timedelta(hours=8))
-CREATOR_REFERER = 'https://baijiahao.baidu.com/builder/rc/content'
 
 
 class _BrowserReadRequired(RuntimeError):

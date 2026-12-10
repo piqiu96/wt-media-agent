@@ -1,13 +1,33 @@
 """The Local Agent's leased interaction and comment sync wire types."""
+
+from __future__ import annotations
+
 from collections.abc import Mapping
 
-from wt_media_agent.clients.baidu.publication import is_submission_id
-from wt_media_agent.clients.bilibili.metrics import decimal_id
-from wt_media_agent.clients.bilibili.publication import work_url as bilibili_work_url
 from wt_media_agent.clients.cloud.errors import CloudUnavailableError
 
 INTERACTION_PATH = '/api/v1/cloud-agent/interaction-task'
 COMMENT_SYNC_PATH = '/api/v1/cloud-agent/comment-sync'
+
+
+def decimal_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdecimal()
+        and 0 < len(value) <= 20
+        and value[0] != '0'
+    )
+
+
+def is_submission_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdecimal()
+        and 0 < len(value) <= 32
+        and value[0] != '0'
+    )
 
 
 def identifier(value):
@@ -38,7 +58,9 @@ def parse_claim(data, *, interaction):
 def work_url(claim):
     work_id = claim['platform_work_id']
     if claim['platform'] == 'bilibili':
-        canonical = bilibili_work_url(work_id)
+        if not decimal_id(work_id):
+            raise ValueError('invalid original aid')
+        canonical = 'https://www.bilibili.com/video/av' + work_id
         allowed = (canonical, canonical + '/')
     else:
         canonical = 'https://mbd.baidu.com/newspage/data/videolanding?nid=sv_' + work_id

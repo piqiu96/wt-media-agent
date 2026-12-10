@@ -23,8 +23,13 @@ from wt_media_agent.clients.cloud.errors import (
     CloudUnavailableError,
     failure_from,
 )
-from wt_media_agent.clients.bilibili.metrics import decimal_id
-from wt_media_agent.clients.cloud.interaction import COMMENT_SYNC_PATH, INTERACTION_PATH, parse_claim
+from wt_media_agent.clients.cloud.interaction import (
+    COMMENT_SYNC_PATH,
+    INTERACTION_PATH,
+    decimal_id,
+    is_submission_id,
+    parse_claim,
+)
 from wt_media_agent.clients.cloud.transfer import (
     TransferIntegrityRejectedError,
     TransferLease,
@@ -64,8 +69,6 @@ class CloudAgentClient:
         self._transfer_transport = transfer_transport or self._http_transfer_transport
 
     def claim_work_metrics(self, token, *, supported_platforms=('bilibili',)):
-        from wt_media_agent.clients.baidu.publication import is_submission_id
-
         platforms = list(supported_platforms)
         response = self._transport('POST', '/api/v1/cloud-agent/work-metrics/claim',
                                    {'supported_platforms': platforms}, _bearer(token))

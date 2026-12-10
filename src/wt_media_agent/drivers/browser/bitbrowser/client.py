@@ -12,16 +12,21 @@ from typing import Callable
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
-from wt_media_agent.clients.bitbrowser.errors import (
+from wt_media_agent.drivers.browser.bitbrowser.errors import (
     BitBrowserIdentityError,
     BitBrowserProfileOpenUnconfirmed,
     BitBrowserResponseError,
     BitBrowserRejectedError,
     BitBrowserUnavailableError,
 )
-from wt_media_agent.clients.bitbrowser.timeouts import (
+from wt_media_agent.drivers.browser.bitbrowser.timeouts import (
     DEFAULT_OPERATION_TIMEOUT,
     effective_timeout,
+)
+from wt_media_agent.drivers.browser.protocol import (
+    DriverType,
+    EnvironmentProfile,
+    IsolationLevel,
 )
 
 
@@ -69,6 +74,8 @@ PROXY_PROBE_URL = "http://detect.ocsp.intra"
 class BitBrowserClient:
     """Reads every Profile through the documented zero-based list API."""
 
+    driver_type: DriverType = DriverType.BITBROWSER
+    isolation_level: IsolationLevel = IsolationLevel.ISOLATED_FINGERPRINT
     PAGE_SIZE = 100
     DEFAULT_CREATE_TIMEOUT = DEFAULT_OPERATION_TIMEOUT
     DEFAULT_MUTATION_TIMEOUT = DEFAULT_OPERATION_TIMEOUT
@@ -327,6 +334,17 @@ class BitBrowserClient:
         data = self._read_profile_runtime_fields(profile_id)
         keys = ('proxyType', 'proxyMethod', 'host', 'port', 'proxyUserName', 'proxyPassword', 'browserFingerPrint', 'cookie')
         return {key: data.get(key) for key in keys}
+
+    def read_environment_profile(self, profile_id: str, *, require_cookies: bool = False) -> EnvironmentProfile:
+        """Return a driver-agnostic EnvironmentProfile for this BitBrowser profile."""
+        raw = self.read_request_environment(profile_id)
+        return EnvironmentProfile.from_raw(
+            profile_id,
+            raw,
+            driver_type=self.driver_type,
+            isolation_level=self.isolation_level,
+            require_cookies=require_cookies,
+        )
 
     def is_profile_closed(self, profile_id: str) -> bool:
         ports = self._check_success(self._post('/browser/ports', {'ids': [profile_id]}))

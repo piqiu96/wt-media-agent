@@ -28,7 +28,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from wt_media_agent.clients.bitbrowser import BitBrowserClient, bitbrowser_from_config
+from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient, bitbrowser_from_config
 from wt_media_agent.clients.cloud import CloudAgentClient
 from wt_media_agent.executors.material_download import MaterialDownloadExecutor
 from wt_media_agent.local_api.state import LocalAgentState
@@ -52,17 +52,13 @@ from wt_media_agent.runner.publication_preparation import PublicationPreparation
 from wt_media_agent.runner.publication_cache import PublicationCacheCleanup
 from wt_media_agent.runner.publication_job import PublicationJob
 from wt_media_agent.runner.publication_check import PublicationCheckJob
-from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChecker
-from wt_media_agent.runner.publication_loop import PublicationLoop
+from wt_media_agent.platforms.registry import default_registry
 from wt_media_agent.platforms.baidu.metrics import BaiduMetricsCollector
+from wt_media_agent.platforms.bilibili.metrics import BilibiliMetricsCollector
+from wt_media_agent.runner.publication_loop import PublicationLoop
 from wt_media_agent.runner.work_metrics import WorkMetricsLoop
 from wt_media_agent.runner.interaction import InteractionLoop
 from wt_media_agent.storage.interaction import InteractionStore
-from wt_media_agent.platforms.baidu.interaction import BaiduInteractionAdapter
-from wt_media_agent.platforms.bilibili.interaction import BilibiliInteractionAdapter
-from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
-from wt_media_agent.platforms.bilibili.publisher import BilibiliPublisher
-from wt_media_agent.platforms.bilibili.publication_check import BilibiliPublicationChecker
 
 
 @dataclass(frozen=True)
@@ -226,17 +222,13 @@ def build_components(config: AgentConfig | None = None) -> Components:
     # 11. Observable state for the local API surface.
     state = LocalAgentState(agent_id=config.agent_id)
 
+    registry = default_registry()
+
     def publisher_factory(platform):
-        publishers = {'baidu': BaiduPublisher, 'bilibili': BilibiliPublisher}
-        if platform not in publishers:
-            raise ValueError('platform publisher is not available')
-        return publishers[platform]
+        return registry.publisher_factory(platform)
 
     def publication_checker_factory(platform):
-        checkers = {'baidu': BaiduPublicationChecker, 'bilibili': BilibiliPublicationChecker}
-        if platform not in checkers:
-            raise ValueError('platform public checker is not available')
-        return checkers[platform]
+        return registry.checker_factory(platform)
 
     session_cache = AccountSessionStore(database, config.cloud_env)
     log_root = Path(config.log_file).expanduser().parent if config.log_file else config.paths.logs_dir
@@ -270,10 +262,9 @@ def build_components(config: AgentConfig | None = None) -> Components:
         session_cache=session_cache, task_logs=publication_logs,
     )
     interaction_store = InteractionStore(database, cloud_env=config.cloud_env, agent_id=config.agent_id)
-    interaction_adapters = {'baidu': BaiduInteractionAdapter, 'bilibili': BilibiliInteractionAdapter}
     interactions = InteractionLoop(
         cloud, agent_token, bitbrowser, publication_journal.profile_operations, interaction_store,
-        lambda platform: interaction_adapters[platform](),
+        lambda platform: registry.interaction_factory(platform)(),
     )
 
     # The checker already captured publication-only occupancy. Other Profile
@@ -318,7 +309,17 @@ def build_components(config: AgentConfig | None = None) -> Components:
         publication_logs=publication_logs,
         publications=publications,
         work_metrics=WorkMetricsLoop(
-            cloud, agent_token, baidu_collect=BaiduMetricsCollector(bitbrowser, publication_journal.profile_operations),
+            cloud,
+            agent_token,
+            collectors={
+                'bilibili': BilibiliMetricsCollector(driver=bitbrowser),
+                'baidu': BaiduMetricsCollector(
+                    bitbrowser,
+                    publication_journal.profile_operations,
+                    session_cache=session_cache,
+                    user_id=lambda: routing_user_id(agent_token.get()),
+                ),
+            },
         ),
         interactions=interactions,
         publication_preparation=publication_preparation,

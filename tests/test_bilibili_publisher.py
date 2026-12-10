@@ -93,7 +93,7 @@ import wt_media_agent.bootstrap.app
             clock[0] += .1
         adapter._check = MagicMock(side_effect=check)
         adapter.page.wait_for_timeout.side_effect = wait
-        with patch('wt_media_agent.platforms.bilibili.publisher.time.monotonic', side_effect=lambda: clock[0]):
+        with patch('wt_media_agent.platforms.bilibili.dom.publish_page.time.monotonic', side_effect=lambda: clock[0]):
             with self.assertRaises(PlatformFormError):
                 adapter._wait(lambda: False)
         self.assertEqual(adapter._check.call_count, 1)
@@ -113,7 +113,7 @@ import wt_media_agent.bootstrap.app
         adapter._check = check
         adapter.page.wait_for_timeout.side_effect = wait
         conditions = iter([False, False, True])
-        with patch('wt_media_agent.platforms.bilibili.publisher.time.monotonic', side_effect=lambda: clock[0]):
+        with patch('wt_media_agent.platforms.bilibili.dom.publish_page.time.monotonic', side_effect=lambda: clock[0]):
             self.assertTrue(adapter._wait(lambda: next(conditions)))
 
     def test_upload_proof_uses_original_request_not_response_location(self):

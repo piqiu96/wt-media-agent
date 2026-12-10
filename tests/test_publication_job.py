@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from wt_media_agent.clients.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
+from wt_media_agent.drivers.browser.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
 from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
 from wt_media_agent.storage.migration import apply_migrations
 from wt_media_agent.storage.database import Database

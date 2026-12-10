@@ -20,11 +20,11 @@ from wt_media_agent.runtime.constants import (
     PublicationStatus,
     PublishMethod,
 )
-from wt_media_agent.clients.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
+from wt_media_agent.drivers.browser.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
 from wt_media_agent.clients.cloud.errors import CloudError, CloudUnavailableError
 from wt_media_agent.runner.publication_preparation import CloudExecutionStopped
-from wt_media_agent.services.browser.publication_session import capture_verified_session
-from wt_media_agent.services.browser.session import BrowserSession
+from wt_media_agent.platforms.registry import capture_verified_session
+from wt_media_agent.drivers.browser.session import BrowserSession
 from wt_media_agent.services.files.verified_download import ResourceVerificationError
 from wt_media_agent.storage.publication import JournalConflict, publication_file_evidence
 from wt_media_agent.platforms.baidu.publisher import validate_schedule_window as validate_baidu_schedule_window

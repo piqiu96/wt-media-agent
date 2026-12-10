@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Mapping
 from wt_media_agent.platforms.publication_check import PublicationCheckError, PublicationReference, PublicWorkObservation, PublicationCheckControl
-from wt_media_agent.services.browser.session import BrowserSession, ProfileReadSession, ProfileWindowOccupied
+from wt_media_agent.drivers.browser.session import BrowserSession, ProfileReadSession, ProfileWindowOccupied
 from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
 from wt_media_agent.storage.publication_check import PublicationCheckStore
 from wt_media_agent.storage.publication import publication_content

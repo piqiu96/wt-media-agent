@@ -12,8 +12,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from wt_media_agent.local_api.state import LocalAgentState
 from wt_media_agent.local_api.server import LocalApiServer
-from wt_media_agent.clients.bitbrowser import BitBrowserClient
-from wt_media_agent.clients.bitbrowser.client import _post_json
+from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient
+from wt_media_agent.drivers.browser.bitbrowser.client import _post_json
 
 
 class ProfileOperationClient:
@@ -54,7 +54,7 @@ class ProfileOperationClient:
 
 class LenientOpenClient(ProfileOperationClient):
     def open_profile(self, profile_id: str) -> None:
-        from wt_media_agent.clients.bitbrowser import BitBrowserResponseError
+        from wt_media_agent.drivers.browser.bitbrowser import BitBrowserResponseError
 
         raise BitBrowserResponseError("BitBrowser request failed: 浏览器正在打开中")
 
@@ -74,7 +74,7 @@ class LocalProfileOperationTests(unittest.TestCase):
         )
 
         with patch(
-            "wt_media_agent.clients.bitbrowser.client.urlrequest.urlopen",
+            "wt_media_agent.drivers.browser.bitbrowser.client.urlrequest.urlopen",
             side_effect=URLError(ConnectionRefusedError("connection refused")),
         ):
             for action in actions:

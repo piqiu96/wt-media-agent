@@ -1,1 +1,1 @@
-"""Baidu business capabilities; direct API clients remain under clients.baidu."""
+"""Baidu (Baijiahao) autonomous platform package (manifest, rules, api, identity, metrics, dom, adapter)."""

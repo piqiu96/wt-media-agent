@@ -38,7 +38,7 @@ import socket
 from typing import Callable, Optional, Protocol
 from urllib.parse import urlsplit
 
-from wt_media_agent.clients.bitbrowser import BitBrowserError
+from wt_media_agent.drivers.browser.bitbrowser import BitBrowserError
 from wt_media_agent.local_api.state import LocalAgentState
 # The one normalization `/api/v1/status` applies to the same string, imported by
 # its underscore name as `local_api/reporting.py`'s helpers already are, so the

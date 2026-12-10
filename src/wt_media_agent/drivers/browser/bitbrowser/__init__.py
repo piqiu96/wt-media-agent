@@ -8,20 +8,20 @@ itself is where the factory belongs. `tests/test_dependency_boundaries.py` R5
 holds the line.
 """
 
-from wt_media_agent.clients.bitbrowser.client import (
+from wt_media_agent.drivers.browser.bitbrowser.client import (
     PROXY_PROBE_URL,
     BitBrowserClient,
     BitProfile,
     ProfileSnapshot,
     Transport,
 )
-from wt_media_agent.clients.bitbrowser.errors import (
+from wt_media_agent.drivers.browser.bitbrowser.errors import (
     BitBrowserError,
     BitBrowserIdentityError,
     BitBrowserResponseError,
     BitBrowserUnavailableError,
 )
-from wt_media_agent.clients.bitbrowser.factory import bitbrowser_from_config
+from wt_media_agent.drivers.browser.bitbrowser.factory import bitbrowser_from_config
 
 __all__ = [
     "PROXY_PROBE_URL",

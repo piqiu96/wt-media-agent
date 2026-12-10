@@ -1,28 +1,19 @@
 """Verify the exact original submission through Bilibili's creator detail."""
 from datetime import datetime, timezone
-import re
 
-from wt_media_agent.clients.bilibili.publication import (
-    BilibiliPublicationClient, BilibiliPublicationError, CREATOR_ORIGIN,
-    read_submission, submission_id, work_url,
+from wt_media_agent.platforms.bilibili.api import BilibiliPublicationClient, read_submission
+from wt_media_agent.platforms.bilibili.rules import (
+    BilibiliPublicationError,
+    CREATOR_ORIGIN,
+    public_cover_url,
+    submission_id,
+    work_url,
 )
 from wt_media_agent.platforms.bilibili.identity import read_bilibili_identity
 from wt_media_agent.platforms.publication_check import PublicationCheckError, PublicWorkObservation
 from wt_media_agent.services.browser.account_cookie import scoped
 from wt_media_agent.services.browser.http import ProfileHttpError
-from wt_media_agent.services.browser.session import BrowserSession
-
-
-def public_cover_url(value):
-    if not isinstance(value, str) or len(value) > 2048:
-        return ''
-    if value.startswith('//'):
-        value = 'https:' + value
-    elif value.startswith('http://'):
-        value = 'https://' + value[len('http://'):]
-    if not re.fullmatch(r'https://i[012]\.hdslb\.com/bfs/archive/[A-Za-z0-9_.-]+', value) or '..' in value:
-        return ''
-    return value
+from wt_media_agent.drivers.browser.session import BrowserSession
 
 
 def _browser_fetch(page, url):

@@ -4,7 +4,12 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-from wt_media_agent.clients.bilibili.metrics import MetricsError, read_metrics
+from wt_media_agent.platforms.bilibili.metrics import (
+    BilibiliMetricsCollector,
+    fetch_public,
+    read_metrics,
+)
+from wt_media_agent.platforms.core.errors import MetricsError
 from wt_media_agent.clients.cloud import CloudAgentClient, CloudUnavailableError
 from wt_media_agent.platforms.baidu.metrics import BaiduMetricsCollector
 from wt_media_agent.runner.work_metrics import WorkMetricsLoop
@@ -108,8 +113,9 @@ class BaiduMetricsTest(unittest.TestCase):
                                          'page': {'currentPage': 1, 'totalPage': 1}}}
         self.page.request.get.side_effect = (lambda url, **_: self.stats if '/article/lists?' in url else self.response)
 
-    def open_profile(self, profile_id, *, before_open):
+    def open_profile(self, profile_id, *, before_open, headless=False):
         self.assertEqual(profile_id, 'profile-a')
+        self.assertTrue(headless)
         before_open()
         return '127.0.0.1:9222'
 
@@ -305,3 +311,113 @@ class BaiduMetricsTest(unittest.TestCase):
         body = cloud.report_work_metrics.call_args.args[2]
         self.assertEqual(body, {'lease_token': 'a' * 64, 'platform_work_id': '456',
                                 'platform_account_uid': '9', 'error': 'profile_unavailable'})
+
+    def test_baidu_direct_api_cache_hit_never_opens_browser_window(self):
+        from time import monotonic
+
+        session_cache = Mock()
+        snapshot = SimpleNamespace(cookies=[{'name': 'BDUSS', 'value': 'secret', 'domain': '.baidu.com'}])
+        session_cache.scope.return_value = 'scope-1'
+        session_cache.load.return_value = snapshot
+        self.bit.read_request_environment.return_value = {'proxyType': 'noproxy'}
+
+        client = Mock()
+        client.read_identity.return_value = {'login_status': 'normal', 'platform_account_id': '9'}
+        client.session.get_json.side_effect = (
+            lambda url: {'status': 200, 'json': {'errno': 0, 'data': {'list': [self.list_row], 'page': {'currentPage': 1, 'totalPage': 1}}}}
+            if '/article/lists?' in url
+            else {'status': 200, 'json': {'errno': 0, 'data': self.row}}
+        )
+
+        collector = BaiduMetricsCollector(
+            self.bit,
+            self.guard,
+            browser_session_factory=self.browser,
+            identity_reader=self.identity,
+            client_factory=lambda env: client,
+            session_cache=session_cache,
+            user_id=lambda: '9',
+        )
+        counts = collector(self.claim, current=lambda: True, deadline=monotonic() + 65)
+        self.assertEqual(counts, {'view': 0, 'like': 2, 'favorite': 1, 'reply': 3})
+        self.bit.open_profile_for_check.assert_not_called()
+        session_cache.confirm.assert_called_once_with('scope-1', snapshot)
+        client.close.assert_called_once()
+
+    def test_baidu_expired_cache_discards_and_refreshes_via_headless_browser(self):
+        from time import monotonic
+
+        session_cache = Mock()
+        snapshot = SimpleNamespace(cookies=[{'name': 'BDUSS', 'value': 'stale', 'domain': '.baidu.com'}])
+        session_cache.scope.return_value = 'scope-1'
+        session_cache.load.return_value = snapshot
+        self.bit.read_request_environment.return_value = {'proxyType': 'noproxy'}
+
+        expired_client = Mock()
+        expired_client.read_identity.return_value = {'login_status': 'expired', 'platform_account_id': ''}
+        self.page.context.cookies.return_value = [
+            {'name': 'BDUSS', 'value': 'fresh', 'domain': '.baidu.com'},
+            {'name': 'other', 'value': 'ignored', 'domain': '.bilibili.com'},
+        ]
+
+        collector = BaiduMetricsCollector(
+            self.bit,
+            self.guard,
+            browser_session_factory=self.browser,
+            identity_reader=self.identity,
+            client_factory=lambda env: expired_client,
+            session_cache=session_cache,
+            user_id=lambda: '9',
+        )
+        counts = collector(self.claim, current=lambda: True, deadline=monotonic() + 65)
+        self.assertEqual(counts, {'view': 0, 'like': 2, 'favorite': 1, 'reply': 3})
+        session_cache.discard.assert_called_once_with('scope-1')
+        self.bit.open_profile_for_check.assert_called_once()
+        session_cache.save.assert_called_once_with(
+            'scope-1', [{'name': 'BDUSS', 'value': 'fresh', 'domain': '.baidu.com'}]
+        )
+
+    def test_bilibili_collector_borrows_profile_proxy_without_login_cookies(self):
+        driver = Mock()
+        driver.read_request_environment.return_value = {
+            'proxyType': 'http',
+            'host': '127.0.0.1',
+            'port': 8080,
+            'cookie': [{'name': 'SESSDATA', 'value': 'must-be-stripped', 'domain': '.bilibili.com'}],
+        }
+        seen_envs = []
+
+        def fake_fetch(aid, *, environment=None, jitter_range=(2.0, 5.0)):
+            seen_envs.append(environment)
+            return payload()
+
+        collector = BilibiliMetricsCollector(driver=driver, jitter_range=(0.0, 0.0))
+        with patch('wt_media_agent.platforms.bilibili.metrics.fetch_public', side_effect=fake_fetch):
+            counts = collector(
+                {'platform': 'bilibili', 'platform_work_id': '123', 'platform_account_uid': '456', 'bit_profile_id': 'p-1'},
+                current=lambda: True,
+                deadline=9999999999.0,
+            )
+        self.assertEqual(counts['view'], 7)
+        self.assertEqual(len(seen_envs), 1)
+        self.assertEqual(seen_envs[0]['host'], '127.0.0.1')
+        self.assertNotIn('cookie', seen_envs[0])
+
+    @patch('wt_media_agent.runner.work_metrics.routing_user_id', return_value='9')
+    def test_loop_dispatches_via_collectors_registry(self, _):
+        cloud = Mock()
+        cloud.claim_work_metrics.return_value = self.claim
+        token = Mock()
+        token.get.return_value = 'token'
+        bili_collector = Mock()
+        baidu_collector = Mock(return_value={'view': 11})
+        loop = WorkMetricsLoop(cloud, token, collectors={'bilibili': bili_collector, 'baidu': baidu_collector})
+        loop.tick()
+        bili_collector.assert_not_called()
+        baidu_collector.assert_called_once()
+        cloud.report_work_metrics.assert_called_once_with('token', '16', {
+            'lease_token': 'a' * 64,
+            'platform_work_id': '456',
+            'platform_account_uid': '9',
+            'counts': {'view': 11},
+        })

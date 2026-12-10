@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from wt_media_agent.local_api.state import LocalAgentState
 from wt_media_agent.local_api.server import LocalApiServer
-from wt_media_agent.clients.bitbrowser import (
+from wt_media_agent.drivers.browser.bitbrowser import (
     BitBrowserIdentityError,
     BitBrowserResponseError,
     BitProfile,

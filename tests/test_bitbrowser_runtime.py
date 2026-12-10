@@ -9,7 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from wt_media_agent.clients.bitbrowser import (
+from wt_media_agent.drivers.browser.bitbrowser import (
     BitBrowserClient,
     BitBrowserIdentityError,
     BitBrowserResponseError,
@@ -317,14 +317,14 @@ if __name__ == "__main__":
 
 class ReadOnlyProfileAdmissionTests(unittest.TestCase):
     def test_manual_window_is_never_adopted_for_periodic_check(self):
-        from wt_media_agent.clients.bitbrowser.errors import BitBrowserResponseError
+        from wt_media_agent.drivers.browser.bitbrowser.errors import BitBrowserResponseError
         transport=FakeTransport([{'success':True,'data':{'original':9222}}])
         client=BitBrowserClient('http://127.0.0.1:54345',transport=transport)
         with self.assertRaises(BitBrowserResponseError):client.open_profile_for_check('original')
         self.assertEqual(len(transport.calls),1)
         self.assertTrue(transport.calls[0][0].endswith('/browser/ports'))
     def test_closed_profile_opens_once_and_racing_manual_open_does_not_fall_back(self):
-        from wt_media_agent.clients.bitbrowser.errors import BitBrowserResponseError
+        from wt_media_agent.drivers.browser.bitbrowser.errors import BitBrowserResponseError
         transport=FakeTransport([{'success':True,'data':{}},{'success':True,'data':{'http':'127.0.0.1:9222'}}])
         client=BitBrowserClient('http://127.0.0.1:54345',transport=transport)
         self.assertEqual(client.open_profile_for_check('original'),'127.0.0.1:9222')
@@ -356,7 +356,7 @@ class ManualPublicationClosureTests(unittest.TestCase):
             with self.subTest(port=port, socket_error=socket_error):
                 transport = FakeTransport([{'success': True, 'data': {'profile': port}}])
                 client = BitBrowserClient('http://127.0.0.1:54345', transport=transport)
-                with patch('wt_media_agent.clients.bitbrowser.client.socket.create_connection',
+                with patch('wt_media_agent.drivers.browser.bitbrowser.client.socket.create_connection',
                            side_effect=OSError(socket_error, 'fixture')) as connect:
                     self.assertIs(client.publication_scene_is_closed('profile', '127.0.0.1:9222'), closed)
                     self.assertEqual(connect.call_count, int(port != 9222))

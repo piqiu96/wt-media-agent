@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from wt_media_agent.clients.bitbrowser.client import BitBrowserClient, Transport
+from wt_media_agent.drivers.browser.bitbrowser.client import BitBrowserClient, Transport
 
 if TYPE_CHECKING:
     from wt_media_agent.runtime.config import AgentConfig

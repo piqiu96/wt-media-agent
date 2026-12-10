@@ -1,7 +1,8 @@
 import unittest
 from unittest.mock import Mock
 from wt_media_agent.services.browser.http import ProfileHttpSession, ProfileHttpError, profile_proxy
-from wt_media_agent.clients.baidu.publication import BaiduPublicationClient, read_submission, BaiduPublicationApiError
+from wt_media_agent.platforms.baidu.api import BaiduPublicationClient, read_submission
+from wt_media_agent.platforms.baidu.rules import BaiduPublicationApiError
 
 class PublicationApiTests(unittest.TestCase):
  def test_profile_http_accepts_explicit_non_baidu_scope(self):

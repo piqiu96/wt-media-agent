@@ -40,7 +40,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from support import isolated_paths
 
-from wt_media_agent.clients.bitbrowser import BitBrowserResponseError
+from wt_media_agent.drivers.browser.bitbrowser import BitBrowserResponseError
 from wt_media_agent.local_api.health import (
     ABNORMAL,
     NORMAL,

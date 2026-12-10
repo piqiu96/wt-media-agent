@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 from wt_media_agent.services.browser.import_window import prepare_window as _prepare_window
-from wt_media_agent.clients.bitbrowser.errors import BitBrowserRejectedError
+from wt_media_agent.drivers.browser.bitbrowser.errors import BitBrowserRejectedError
 
 def prepare_window(b,body):return _prepare_window(b,body,lambda e:isinstance(e,BitBrowserRejectedError))
 

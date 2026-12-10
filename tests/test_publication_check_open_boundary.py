@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import Mock
 import test_publication_check_job as fixtures
-from wt_media_agent.clients.bitbrowser.client import BitBrowserClient
+from wt_media_agent.drivers.browser.bitbrowser.client import BitBrowserClient
 
 class CheckOpenBoundaryTests(unittest.TestCase):
     setUp=fixtures.PublicCheckJobTests.setUp

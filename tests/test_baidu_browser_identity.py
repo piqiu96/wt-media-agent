@@ -3,9 +3,13 @@ import unittest
 import json
 from unittest.mock import MagicMock, patch
 
-from wt_media_agent.platforms.baidu.identity import read_baidu_identity, _identity_request_only
-from wt_media_agent.clients.baidu.identity import identify_baidu
-from wt_media_agent.clients.baidu.publication import BaiduPublicationClient
+from wt_media_agent.platforms.baidu.api import BaiduPublicationClient
+from wt_media_agent.platforms.baidu.identity import (
+    _identity_request_only,
+    identify_baidu,
+    parse_baidu_creator_identity,
+    read_baidu_identity,
+)
 
 
 class BaiduBrowserIdentityTests(unittest.TestCase):
@@ -32,10 +36,16 @@ class BaiduBrowserIdentityTests(unittest.TestCase):
                 client = BaiduPublicationClient({}, session_factory=lambda config, **policy: session)
                 native = client.read_identity()
                 client.close()
-                with patch('wt_media_agent.clients.baidu.identity.urlrequest.urlopen') as request:
-                    request.return_value.read.return_value = json.dumps(body).encode()
-                    legacy = identify_baidu([{'name': 'BDUSS', 'value': 'fixture-secret'}])
-                for result in (browser, native, legacy):
+                with patch('wt_media_agent.platforms.baidu.identity.cdp.eval_fetch_json') as cdp_fetch:
+                    cdp_fetch.side_effect = [
+                        {'status': 500, 'json': None},
+                        {'status': 200, 'json': body},
+                    ]
+                    via_cdp = identify_baidu(
+                        [{'name': 'BDUSS', 'value': 'fixture-secret'}],
+                        devtools='127.0.0.1:9999',
+                    )
+                for result in (browser, native, via_cdp):
                     self.assertEqual(result['login_status'], expected)
                     self.assertEqual(result['platform_account_id'], '6572476037' if expected == 'normal' else '')
 

@@ -1,6 +1,6 @@
 """The construction recipe for `BitBrowserClient` (CHG-056 T-03).
 
-`clients/bitbrowser/factory.py` exists so that exactly one place decides which
+`drivers/browser/bitbrowser/factory.py` exists so that exactly one place decides which
 configuration key supplies which constructor parameter. Every test here drives
 the real `load_config` and then observes the *request* the resulting client
 makes, so a broken recipe fails on the wire rather than on an attribute name.
@@ -20,8 +20,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from wt_media_agent.clients.bitbrowser import bitbrowser_from_config
-from wt_media_agent.clients.bitbrowser.timeouts import DEFAULT_OPERATION_TIMEOUT
+from wt_media_agent.drivers.browser.bitbrowser import bitbrowser_from_config
+from wt_media_agent.drivers.browser.bitbrowser.timeouts import DEFAULT_OPERATION_TIMEOUT
 from wt_media_agent.runtime.config import load_config
 
 #: The environment this recipe genuinely reads. Cleared for each test so the
@@ -168,7 +168,7 @@ class NoLateEnvironmentReadsTest(FactoryTestCase):
         self.assertEqual(transport.calls[0][2], DEFAULT_OPERATION_TIMEOUT)
 
     def test_the_module_does_not_import_os(self):
-        from wt_media_agent.clients.bitbrowser import client as client_module
+        from wt_media_agent.drivers.browser.bitbrowser import client as client_module
 
         self.assertFalse(hasattr(client_module, "os"))
 
