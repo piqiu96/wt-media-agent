@@ -1,8 +1,12 @@
 import unittest
 
-from wt_media_agent.clients.bilibili.publication import (
-    BilibiliPublicationError, accepted_receipt, read_submission,
-    matching_partition, submission_id, work_url,
+from wt_media_agent.platforms.bilibili.api import read_submission
+from wt_media_agent.platforms.bilibili.rules import (
+    BilibiliPublicationError,
+    accepted_receipt,
+    matching_partition,
+    submission_id,
+    work_url,
 )
 
 

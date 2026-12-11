@@ -1,7 +1,7 @@
 """Public-work proof checks use fixtures, never claim platform acceptance."""
 import unittest
-from wt_media_agent.clients.baidu.publication import is_exact_target_url, read_public_work_id
-from wt_media_agent.clients.baidu.publication import BaiduPublicationApiError, read_work_url
+from wt_media_agent.platforms.baidu.api import read_work_url
+from wt_media_agent.platforms.baidu.rules import BaiduPublicationApiError, is_exact_target_url, read_public_work_id
 
 TARGET='https://baijiahao.baidu.com/builder/preview/s?id=1882371730190912814'
 PUBLIC='https://mbd.baidu.com/newspage/data/videolanding?nid=sv_7000395122085014122'

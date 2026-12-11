@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from wt_media_agent.runtime.constants import PLATFORM_COOKIE_DOMAINS
 from . import cdp
 
-DOMAINS = {'bilibili': ('bilibili.com', 'biliapi.net', 'biliapi.com'), 'baidu': ('baidu.com',), 'douyin': ('douyin.com',)}
+DOMAINS = dict(PLATFORM_COOKIE_DOMAINS)
 FIELDS = ('name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite', 'priority', 'sameParty', 'sourceScheme', 'sourcePort', 'partitionKey')
 
 def belongs(cookie, platform):

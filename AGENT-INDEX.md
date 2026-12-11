@@ -17,9 +17,10 @@
 
 - **统一装配**：`bootstrap/app.py` 统一初始化配置、日志、存储与证书信任链，按 Local、Cloud、Sidecar 运行模式装配服务。冻结二进制默认启用内置 `certs/ca-bundle.pem`，保持 TLS 证书与主机名校验开启。
 - **执行与平台分层**：
-  - `runner/` 负责任务租约、互斥、检查点与上报编排；`executors/` 负责具体传输执行；底层 `clients/`、`services/`、`storage/` 不反向依赖上层执行器。
-  - 平台业务能力收敛在 `platforms/`（按能力定义外部协议、按平台组织完整实现，内部可组合 API 与浏览器，不依赖任务存储或 Cloud 任务客户端）；底层平台 HTTP 客户端放 `clients/<platform>/`，公共会话/CDP/Cookie 归 `services/browser/`。
-  - 发布默认采用 `PublishMethod.BROWSER`，通过执行控制衔接停止信号、准备阶段与提交许可；桌面端短耗时控制走 `local_api/` 回环同步接口。
+  - `runner/` 负责任务租约、互斥、检查点与上报编排；`executors/` 负责具体传输执行；底层 `drivers/`、`clients/`、`services/`、`storage/` 不反向依赖上层执行器。
+  - 浏览器引擎驱动统一抽象在 `drivers/browser/`（`BrowserRuntimeDriver` 协议、`bitbrowser/` 适配、完整可用的 `local_chromium.py` 与公共 `BrowserSession` / `ProfileReadSession`，经 `browser.driver` 配置切换）；`clients/` 仅保留第一方基础设施客户端（`cloud/` 与 `transfer/`）。
+  - 第三方平台能力对称收敛在 `platforms/`（`core/` 为 `BasePlatformApiClient`/`ProfileProxyResolver`/`AnonymousPoolProxyResolver`/`DomOperator`/`PlatformRegistry` 公共底座，各平台包 `platforms/{baidu,bilibili,xhs}/` 独立持有 `manifest`/`rules`/`api`/`identity`/`metrics`/`publisher`/`publication_check`/`interaction`/`adapter` 与集中隔离的 `dom/` 目录；禁止跨平台导入、禁止裸 `urllib` 调平台、禁止在 `dom/` 外编写 Playwright 选择器；不依赖任务存储或 Cloud 任务客户端）。
+  - 发布默认采用 `PublishMethod.BROWSER`，`BROWSER_API` 与自动 `BROWSER_UI` 恒无头；有头仅由用户显式手动触发（`manual-fill` 与人工开窗）；桌面端短耗时控制走 `local_api/` 回环同步接口。
 - **配置与安全**：运行期只读 `config/`，`config_online/` 仅作打包覆盖源；TOML 加载器自动忽略敏感键名（凭据只从环境变量或运行桥注入）。日志由 Agent 自行落盘（严禁打印凭据、签名 URL 或隐私路径），Desktop 不全量转存。
 - **外部副作用底线**：所有外部写操作须绑定有效授权；高风险动作结果未知时上报 `result_uncertain`，禁止盲目自动重试。
 

@@ -8,11 +8,10 @@
 | :--- | :--- | :--- | :--- |
 | `src/wt_media_agent/bootstrap/` | 统一资源装配与各模式进程入口 | Local / Cloud / Sidecar | 启动顺序、服务注册 |
 | `src/wt_media_agent/runtime/` | 配置解析、路径、日志、内置 CA 选择与版本信息 | 共用 | 配置项、日志与冻结包环境 |
-| `src/wt_media_agent/clients/cloud/` | Cloud 协议客户端与版本兼容握手 | 共用 | Agent Token、文件传输与发布/指标租约 |
-| `src/wt_media_agent/clients/bitbrowser/` | BitBrowser 本地 API 客户端 | Local | Profile 扫描、窗口开关与配置读写 |
-| `src/wt_media_agent/clients/` | 各平台基础 HTTP 客户端与身份查询 | 主要为 Local | 平台接口调用与响应解析 |
-| `src/wt_media_agent/platforms/` | 平台级发布、原稿核验与公开指标采集实现 | 主要为 Local | 百度/B 站等浏览器与 API 组合能力 |
-| `src/wt_media_agent/services/` | 浏览器会话/CDP、Cookie、代理与本地文件校验（`files/`） | Local / 共用 | 浏览器控制细节与文件摘要校验 |
+| `src/wt_media_agent/clients/` | 第一方基础设施客户端（`cloud/` 协议客户端与 `transfer/` 文件传输） | 共用 | Agent Token、文件传输与发布/指标租约 |
+| `src/wt_media_agent/drivers/browser/` | 浏览器引擎抽象层（`BrowserRuntimeDriver`、`bitbrowser/`、`local_chromium.py` 本地 Chromium 驱动与 `session.py`） | Local | Profile 扫描、窗口开关、CDP 会话与隔离环境读取 |
+| `src/wt_media_agent/platforms/` | 第三方平台统一执行引擎（`core/` 底座、`registry.py` 与对称自治的 `baidu/`、`bilibili/`、`xhs/` 及各自 `dom/` 集中区） | 主要为 Local | 平台原子 API、账号身份校验、发布（含 B 站 UPOS 直传）、原稿核验、公开/无窗指标采集与互动 |
+| `src/wt_media_agent/services/` | 底层 CDP、Cookie 读写、代理与本地文件校验（`files/`） | Local / 共用 | 浏览器底层协议细节与文件摘要校验 |
 | `src/wt_media_agent/runner/`、`executors/` | 任务租约循环、恢复编排与文件下载执行 | 共用 | 租约续期、断点恢复与结果结算 |
 | `src/wt_media_agent/storage/` | 本地 SQLite 状态存储与迁移 | 共用 | 检查点、发布草稿与本地幂等记录 |
 | `src/wt_media_agent/local_api/` | 供 Desktop Rust 层代理的回环 HTTP 控制接口 | Local | 本机状态、Profile/Cookie/代理操作、草稿 |

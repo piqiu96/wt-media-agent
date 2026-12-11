@@ -13,7 +13,9 @@ from wt_media_agent.runner.interaction_steps import (
 )
 from wt_media_agent.runtime.agent_token import routing_user_id
 from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
-from wt_media_agent.services.browser.session import BrowserSession
+from wt_media_agent.drivers.browser.session import BrowserSession
+from wt_media_agent.services.browser.account_cookie import scoped
+from wt_media_agent.platforms.core.errors import ProfileHttpError
 from wt_media_agent.storage.profile_admission import COMMENT_SYNC, INTERACTION
 from wt_media_agent.storage.publication import JournalConflict
 from wt_media_agent.utils.time import utc_now_iso
@@ -45,11 +47,14 @@ class _Lease:
 
 class InteractionLoop:
     def __init__(self, cloud, agent_token, bitbrowser, profile_operations, store, adapter_factory, *,
-                 browser_session_factory=BrowserSession.for_publication, interval=10, human_timeout=600):
+                 browser_session_factory=BrowserSession.for_publication, interval=10, human_timeout=600,
+                 session_cache=None, api_driver_factory=None):
         self.cloud, self.agent_token, self.bitbrowser = cloud, agent_token, bitbrowser
         self.profile_operations, self.store, self.adapter_factory = profile_operations, store, adapter_factory
         self.browser_session_factory, self.interval = browser_session_factory, interval
         self.human_timeout = human_timeout
+        self.session_cache = session_cache
+        self.api_driver_factory = api_driver_factory
         self.human_scenes = InteractionHumanScenes()
         self._stop, self._poll = Event(), Lock()
 
@@ -254,6 +259,9 @@ class InteractionLoop:
 
     def _run(self, user, lease, claim, token, current):
         profile = lease.state['profile']
+        driver = self.api_driver_factory(claim['platform']) if self.api_driver_factory is not None else None
+        if driver is not None:
+            return self._run_api_first(user, lease, claim, token, current, driver)
         try:
             with self.profile_operations.acquire(profile):
                 try:
@@ -289,6 +297,198 @@ class InteractionLoop:
         except ProfileOperationBusy:
             lease.finish('failed', 'profile_unavailable')
         return lease
+
+    def _session_scope(self, user, claim):
+        if self.session_cache is None or not user or not claim.get('media_account_id'):
+            return None
+        return self.session_cache.scope(user, claim['platform'], str(claim['media_account_id']), claim['bit_profile_id'])
+
+    def _run_api_first(self, user, lease, claim, token, current, driver):
+        """Mode A (DIRECT_API zero-window) -> Mode B1 (headless BROWSER_API + cache refresh). Never pops headed UI."""
+        profile = lease.state['profile']
+        interaction = lease.state['kind'] == INTERACTION
+        scope = self._session_scope(user, claim)
+        try:
+            with self.profile_operations.acquire(profile):
+                if not current():
+                    lease.finish('failed', 'agent_interrupted')
+                    return lease
+                try:
+                    self._verify_binding(claim)
+                except Exception as error:
+                    self._scene_failed(lease, error)
+                    return lease
+
+                # 1. Try window-free DIRECT_API when a cached session snapshot is available.
+                fallback_to_browser_api = True
+                if scope is not None:
+                    snapshot = self.session_cache.load(scope)
+                    if snapshot is not None:
+                        fallback_to_browser_api = self._try_direct_api(
+                            lease, claim, token, current, driver, scope, snapshot, interaction=interaction
+                        )
+                if not fallback_to_browser_api or lease.state['outcome'] is not None:
+                    return lease
+
+                # 2. Fall back to headless BROWSER_API (always headless=True; refreshes AccountSessionStore).
+                try:
+                    with ExitStack() as stack:
+                        try:
+                            page = self._open_headless_api(lease, claim, token, stack, current)
+                        except JournalConflict:
+                            raise
+                        except Exception as error:
+                            self._scene_failed(lease, error)
+                            return lease
+                        api = driver.from_page(page)
+                        try:
+                            driver.verify_owner(api, claim['platform_account_uid'])
+                            if scope is not None and current():
+                                try:
+                                    fresh_cookies = scoped(page.context.cookies(), claim['platform'])
+                                    if fresh_cookies and current():
+                                        self.session_cache.save(scope, fresh_cookies)
+                                except Exception as cache_err:
+                                    logger.warning('interaction session cache refresh skipped: error_type=%s', type(cache_err).__name__)
+                            if not interaction:
+                                self._sync_api(lease, claim, current, driver, api)
+                            else:
+                                self._execute_api_steps(lease, claim, token, current, driver, api, allow_fallback=False)
+                        except Exception as error:
+                            if interaction and self._human_required(error):
+                                self._park_human(lease)
+                            else:
+                                self._scene_failed(lease, error)
+                finally:
+                    self._close(lease)
+        except ProfileOperationBusy:
+            lease.finish('failed', 'profile_unavailable')
+        return lease
+
+    def _try_direct_api(self, lease, claim, token, current, driver, scope, snapshot, *, interaction):
+        """Return True to fall back to headless BROWSER_API, False if settled/terminal."""
+        profile = lease.state['profile']
+        try:
+            environment = dict(self.bitbrowser.read_request_environment(profile), cookie=snapshot.cookies)
+            api = driver.from_environment(environment)
+        except Exception:
+            return True
+        try:
+            try:
+                driver.verify_owner(api, claim['platform_account_uid'])
+            except Exception as error:
+                code = getattr(error, 'code', None)
+                if code in {'awaiting_human', 'account_mismatch'}:
+                    self.session_cache.discard(scope)
+                return True
+            self.session_cache.verify(scope, snapshot)
+            if not current():
+                lease.finish('failed', 'agent_interrupted')
+                return False
+            if not interaction:
+                try:
+                    self._sync_api(lease, claim, current, driver, api, reraise_fallback=True)
+                    return False
+                except _BrowserApiFallback:
+                    return True
+            if not self.cloud.authorize_interaction_scene(token, claim, interaction=True) or not current():
+                lease.finish('failed', 'agent_interrupted')
+                return False
+            fallback = self._execute_api_steps(lease, claim, token, current, driver, api, allow_fallback=True)
+            if fallback:
+                self.session_cache.discard(scope)
+            return fallback
+        except ProfileHttpError:
+            return True
+        finally:
+            api.close()
+
+    def _open_headless_api(self, lease, claim, token, stack, current):
+        if not current():
+            raise _InteractionStopped()
+        profile = lease.state['profile']
+        self._verify_binding(claim)
+        if self.bitbrowser.publication_scene_is_closed(profile, None) is not True:
+            raise ProfileOperationBusy('Profile is already open')
+
+        def before_open():
+            if not current():
+                raise _InteractionStopped()
+            lease.save(scene_closed=False, opening=True)
+            if not self.cloud.authorize_interaction_scene(token, claim, interaction=lease.state['kind'] == INTERACTION) or not current():
+                raise _InteractionStopped()
+
+        endpoint = self.bitbrowser.open_profile_for_check(profile, headless=True, before_open=before_open)
+        BrowserSession(endpoint)
+        lease.save(endpoint=endpoint)
+        return stack.enter_context(self.browser_session_factory(endpoint)).page
+
+    def _sync_api(self, lease, claim, current, driver, api, *, reraise_fallback=False):
+        if not current():
+            lease.finish('failed', 'agent_interrupted')
+            return
+        try:
+            snapshot = comment_snapshot(driver.read_comments(api, claim))
+        except Exception as error:
+            code = getattr(error, 'code', None)
+            if reraise_fallback and (
+                code == 'page_not_ready'
+                or (code == 'awaiting_human' and getattr(error, 'auth_refreshable', False) is True)
+            ):
+                raise _BrowserApiFallback() from error
+            lease.finish('failed', self._error_code(error, 'invalid_response'))
+            return
+        lease.save(outcome=snapshot)
+
+    def _execute_api_steps(self, lease, claim, token, current, driver, api, *, allow_fallback):
+        """Execute remaining interaction steps via API. Returns True if caller should fall back to BROWSER_API."""
+        receipts = lease.state['results']
+        if not current():
+            lease.finish('failed', 'agent_interrupted')
+            return False
+        allowed = self._running(token, lease, receipts)
+        results = {step['step']: step for step in receipts}
+        for action in claim['actions']:
+            step = action['step']
+            if results.get(step, {}).get('status') == 'completed':
+                continue
+            if not allowed or not current():
+                lease.finish('failed', 'agent_interrupted')
+                return False
+            try:
+                arguments = action_arguments(action, results)
+            except ValueError:
+                self._step_failure(lease, step, 'invalid_target', 'failed')
+                return False
+            lease.save(intent=step)
+            if not current():
+                self._step_failure(lease, step, 'agent_interrupted', 'failed')
+                return False
+            try:
+                receipt = driver.execute_action(api, claim, **arguments)
+            except Exception as error:
+                if self._human_required(error):
+                    if allow_fallback and getattr(error, 'auth_refreshable', False) is True:
+                        # Only pre-write/auth-expiry errors may refresh session via headless BROWSER_API.
+                        # Risk/rate-limit/duplicate codes MUST halt immediately without retrying the write.
+                        lease.save(intent=None)
+                        return True
+                    self._park_human(lease)
+                    return False
+                if getattr(error, 'result_uncertain', None) is not False:
+                    self._step_failure(lease, step, 'result_uncertain', 'uncertain')
+                else:
+                    code = self._error_code(error, 'platform_action_failed')
+                    self._step_failure(lease, step, code, 'failed')
+                return False
+            try:
+                results[step] = completion(action, receipt)
+            except ValueError:
+                self._step_failure(lease, step, 'result_uncertain', 'uncertain')
+                return False
+            allowed = self._running(token, lease, ordered_results(results))
+        lease.finish('completed')
+        return False
 
     def _run_in_scene(self, user, lease, claim, token, current, page):
         if lease.state['outcome'] is not None:
@@ -491,3 +691,7 @@ class _InteractionStopped(RuntimeError):
 
 class _InteractionIdentityMismatch(RuntimeError):
     code = 'identity_mismatch'
+
+
+class _BrowserApiFallback(RuntimeError):
+    pass

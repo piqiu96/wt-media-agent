@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from wt_media_agent.runtime.publication_logs import PublicationLogs
-from wt_media_agent.services.browser.session import BrowserSession, ProfileReadSession
+from wt_media_agent.drivers.browser.session import BrowserSession, ProfileReadSession
 from wt_media_agent.storage.account_session import AccountSessionStore, RETENTION_NS, SystemSessionCipher
 from wt_media_agent.storage.database import Database
 from wt_media_agent.storage.migration import apply_migrations

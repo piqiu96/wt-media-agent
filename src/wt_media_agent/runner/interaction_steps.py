@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from wt_media_agent.clients.cloud.interaction import identifier
+from wt_media_agent.runtime.constants import PlatformId
 from wt_media_agent.utils.time import utc_now_iso
 
 _POSTS = {'first_comment', 'supplement_comment', 'reply'}
@@ -71,7 +72,7 @@ def validate_steps(claim):
 
 def unsupported_steps(claim, results):
     done = {entry['step'] for entry in results if entry['status'] == 'completed'}
-    blocked = {'favorite'} if claim['platform'] == 'bilibili' else _REACTIONS
+    blocked = {'favorite'} if claim['platform'] == PlatformId.BILIBILI else _REACTIONS
     return any(step['step'] not in done and step['action'] in blocked for step in claim['actions'])
 
 

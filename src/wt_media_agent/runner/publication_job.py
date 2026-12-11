@@ -18,13 +18,14 @@ from wt_media_agent.runtime.constants import (
     PublicationReport,
     PublicationStage,
     PublicationStatus,
+    PlatformId,
     PublishMethod,
 )
-from wt_media_agent.clients.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
+from wt_media_agent.drivers.browser.bitbrowser.errors import BitBrowserProfileOpenUnconfirmed
 from wt_media_agent.clients.cloud.errors import CloudError, CloudUnavailableError
 from wt_media_agent.runner.publication_preparation import CloudExecutionStopped
-from wt_media_agent.services.browser.publication_session import capture_verified_session
-from wt_media_agent.services.browser.session import BrowserSession
+from wt_media_agent.platforms.registry import capture_verified_session
+from wt_media_agent.drivers.browser.session import BrowserSession
 from wt_media_agent.services.files.verified_download import ResourceVerificationError
 from wt_media_agent.storage.publication import JournalConflict, publication_file_evidence
 from wt_media_agent.platforms.baidu.publisher import validate_schedule_window as validate_baidu_schedule_window
@@ -193,7 +194,7 @@ class PublicationJob:
         def on_prepared():
             nonlocal stop_reason
             task_log('发布账号校验通过')
-            if not manual and claim['task']['platform'] == 'baidu':
+            if not manual and claim['task']['platform'] == PlatformId.BAIDU:
                 validate_baidu_schedule_window(scheduled)
             feedback = self.preparation.mark_ready(token, identity)
             if feedback.get('stop_reason') == PUBLICATION_INPUT_CHANGED:
@@ -307,7 +308,7 @@ class PublicationJob:
             scheduled = parse_scheduled_publish_at(source.get('scheduled_publish_at'))
             if scheduled is not None:
                 receipt_status = PublicationStatus.SCHEDULED
-                if not manual and claim['task']['platform'] == 'baidu':
+                if not manual and claim['task']['platform'] == PlatformId.BAIDU:
                     validate_baidu_schedule_window(scheduled)
             # Reject unsupported platforms before resource preparation opens a Profile.
             publisher_factory = self.platform_factory(claim['task']['platform'])
@@ -334,7 +335,7 @@ class PublicationJob:
                     scheduled_publish_at=scheduled),
                 PublishControl(stopped=should_stop, on_prepared=on_prepared, before_submit=before_submit,
                     replace_matching_draft=replace_draft,
-                    wait_for_human=None if prepared.headless or (manual and claim['task']['platform'] != 'baidu') else wait_for_human,
+                    wait_for_human=None if prepared.headless or (manual and claim['task']['platform'] != PlatformId.BAIDU) else wait_for_human,
                     on_tag_skipped=tag_skipped, on_activity=report_activity, auto_submit=not manual,
                     on_field_incomplete=incomplete_fields.append,
                     on_manual_receipt=observe_manual_receipt if manual else None,

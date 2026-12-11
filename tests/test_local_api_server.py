@@ -30,7 +30,7 @@ from wt_media_agent.local_api import server as server_module
 from wt_media_agent.local_api.server import LocalApiServer, make_handler
 from wt_media_agent.local_api.state import LocalAgentState
 from wt_media_agent.runtime.agent_token import AgentToken
-from wt_media_agent.clients.bitbrowser import BitBrowserIdentityError, BitProfile, ProfileSnapshot
+from wt_media_agent.drivers.browser.bitbrowser import BitBrowserIdentityError, BitProfile, ProfileSnapshot
 
 
 class IdentityErrorClient:

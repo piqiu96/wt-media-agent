@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from wt_media_agent.local_api.state import LocalAgentState
 from wt_media_agent.local_api.server import LocalApiServer, make_handler
-from wt_media_agent.clients.bitbrowser import BitProfile, ProfileSnapshot
+from wt_media_agent.drivers.browser.bitbrowser import BitProfile, ProfileSnapshot
 
 
 class MutationClient:
@@ -108,7 +108,7 @@ class ProxyAssignmentAckTests(unittest.TestCase):
         self.assertNotIn("secret", str(payload))
 
     def test_explicit_rejection_and_unknown_outcome_are_distinct(self) -> None:
-        from wt_media_agent.clients.bitbrowser.errors import BitBrowserRejectedError, BitBrowserUnavailableError
+        from wt_media_agent.drivers.browser.bitbrowser.errors import BitBrowserRejectedError, BitBrowserUnavailableError
         for error, status, code in [(BitBrowserRejectedError("no"), 409, "proxy_assignment_rejected"),
                                     (BitBrowserUnavailableError("timeout"), 503, "proxy_assignment_unconfirmed")]:
             with self.subTest(status=status):
@@ -123,7 +123,7 @@ class ProxyAssignmentAckTests(unittest.TestCase):
 
 class ProxyAssignmentAdapterTests(unittest.TestCase):
     def test_metadata_edit_preserves_existing_proxy_fields(self) -> None:
-        from wt_media_agent.clients.bitbrowser import BitBrowserClient
+        from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient
         sent = []
         def transport(url, payload, timeout):
             if url.endswith('/browser/detail'):
@@ -144,7 +144,7 @@ class ProxyAssignmentAdapterTests(unittest.TestCase):
         self.assertEqual(sent[0]['proxyPassword'], 'kept-password')
 
     def test_bitbrowser_ack_uses_prewrite_identity_read_but_no_postwrite_scan(self) -> None:
-        from wt_media_agent.clients.bitbrowser import BitBrowserClient
+        from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient
         calls = []
         def transport(url, payload, timeout):
             calls.append(url.rsplit('/', 2)[-1])
@@ -160,7 +160,7 @@ class ProxyAssignmentAdapterTests(unittest.TestCase):
         self.assertEqual(calls, ['detail', 'update'])
 
     def test_explicit_bitbrowser_rejection_does_not_echo_sensitive_message(self) -> None:
-        from wt_media_agent.clients.bitbrowser import BitBrowserClient
+        from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient
         def transport(url, payload, timeout):
             if url.endswith('/browser/detail'):
                 return {'success': True, 'data': {'browserFingerPrint': {}, 'proxyMethod': 2}}
@@ -172,7 +172,7 @@ class ProxyAssignmentAdapterTests(unittest.TestCase):
         self.assertNotIn('private-provider-error', str(result))
 
     def test_missing_success_flag_is_not_treated_as_rejection_or_success(self) -> None:
-        from wt_media_agent.clients.bitbrowser import BitBrowserClient
+        from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient
         def transport(url, payload, timeout):
             if url.endswith('/browser/detail'):
                 return {'success': True, 'data': {'browserFingerPrint': {}, 'proxyMethod': 2}}
@@ -196,7 +196,7 @@ class ProxyRecoveryTests(unittest.TestCase):
             self.assertEqual((status, payload), (200, {"data": {"accepted": True}}))
 
     def test_local_compare_includes_auth_and_never_returns_secrets(self):
-        from wt_media_agent.clients.bitbrowser import BitBrowserClient
+        from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient
         expected = {"proxyType": "http", "host": "127.0.0.1", "port": 8080, "proxyUserName": "user", "proxyPassword": "secret"}
         for mutation, outcome in (({}, "matches"), ({"proxyPassword": "other"}, "different"), ({"proxyPassword": None}, "unverifiable"), ({"proxyPassword": "******"}, "unverifiable"), ({"proxyType": "noproxy", "proxyPassword": None}, "different"), ({"host": "different-host", "proxyPassword": None}, "different")):
             data = {**expected, **mutation}

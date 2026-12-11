@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import RLock
 from contextlib import contextmanager
 from wt_media_agent.runtime.constants import (
+    PlatformId,
     PublicationPhase,
     PublicationReport,
     PublicationStage,
@@ -134,10 +135,10 @@ class PublicationPreparation:
             scheduled_value = source.get('scheduled_publish_at')
             scheduled = parse_scheduled_publish_at(scheduled_value)
             platform = task['platform']
-            if platform not in ('baidu', 'bilibili') or source.get('platform', 'baidu') != platform:
+            if platform not in (PlatformId.BAIDU, PlatformId.BILIBILI) or source.get('platform', PlatformId.BAIDU) != platform:
                 raise ValueError('frozen platform differs')
-            secondary = 'space_cover' if platform == 'bilibili' else 'portrait_cover'
-            if platform == 'bilibili' and (source.get('portrait_cover_sha256', '') != '' or source.get('portrait_cover_size', 0) != 0):
+            secondary = 'space_cover' if platform == PlatformId.BILIBILI else 'portrait_cover'
+            if platform == PlatformId.BILIBILI and (source.get('portrait_cover_sha256', '') != '' or source.get('portrait_cover_size', 0) != 0):
                 raise ValueError('foreign secondary cover in Bilibili input')
             snapshot={k:source[k] for k in ('platform_uid','video_sha256','video_size','cover_sha256','cover_size',secondary+'_sha256',secondary+'_size')}
             snapshot['platform']=platform;snapshot['content']=publication_content(platform,source['content'])
@@ -166,7 +167,7 @@ class PublicationPreparation:
         if profile is None or profile.main_user_id!=i['bit_main_user_id']:
             raise PublicationInputError('BitBrowser owner or Profile differs')
         grants=claim.get('files',{})
-        secondary = 'space_cover' if task['platform'] == 'bilibili' else 'portrait_cover'
+        secondary = 'space_cover' if task['platform'] == PlatformId.BILIBILI else 'portrait_cover'
         labels = {'video': '成片', 'cover': '发布封面', 'portrait_cover': '竖版封面', 'space_cover': '空间封面'}
         for name in ('video', 'cover', secondary):
             grant = grants.get(name)

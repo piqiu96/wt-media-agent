@@ -1,7 +1,7 @@
 """Closing a Profile is measured, never inferred from an HTTP acknowledgement."""
 import socket
 import unittest
-from wt_media_agent.clients.bitbrowser import BitBrowserClient
+from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient
 
 
 class PublicationCloseTests(unittest.TestCase):

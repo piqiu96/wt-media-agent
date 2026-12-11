@@ -2,7 +2,7 @@ import base64
 import struct
 import unittest
 
-from wt_media_agent.clients.bilibili.cover import cover_upload_kind, cover_upload_url
+from wt_media_agent.platforms.bilibili.rules import cover_upload_kind, cover_upload_url
 
 
 class CoverExportTests(unittest.TestCase):

@@ -59,7 +59,7 @@ sys.path.insert(0, str(ROOT / "src"))
 SOURCE_ROOT = ROOT / "src" / "wt_media_agent"
 PACKAGE = "wt_media_agent"
 
-#: ADR-0016 layers plus ADR-0034's independent platform capabilities.
+#: ADR-0016 layers plus ADR-0034's independent platform capabilities and ADR-0001 drivers layer.
 KNOWN_LAYERS = frozenset(
     {
         "bootstrap",
@@ -67,6 +67,7 @@ KNOWN_LAYERS = frozenset(
         "runner",
         "executors",
         "platforms",
+        "drivers",
         "clients",
         "services",
         "storage",
@@ -99,12 +100,13 @@ ROOT_MODULES = frozenset(
 #: package's outside face and their edges are frozen by R10.
 DOWNWARD_EDGES: dict[str, frozenset[str]] = {
     "bootstrap": KNOWN_LAYERS,
-    "runner": frozenset({"executors", "platforms", "clients", "services", "storage", "runtime", "utils"}),
-    "platforms": frozenset({"clients", "services", "runtime", "utils"}),
-    "executors": frozenset({"clients", "services", "storage", "runtime", "utils"}),
-    "local_api": frozenset({"clients", "services", "storage", "runtime", "utils"}),
+    "runner": frozenset({"executors", "platforms", "drivers", "clients", "services", "storage", "runtime", "utils"}),
+    "platforms": frozenset({"drivers", "services", "runtime", "utils"}),
+    "executors": frozenset({"clients", "drivers", "services", "storage", "runtime", "utils"}),
+    "local_api": frozenset({"platforms", "drivers", "clients", "services", "storage", "runtime", "utils"}),
+    "drivers": frozenset({"services", "runtime", "utils"}),
     "clients": frozenset({"services", "storage", "runtime", "utils"}),
-    "services": frozenset({"clients", "storage", "runtime", "utils"}),
+    "services": frozenset({"clients", "drivers", "storage", "runtime", "utils"}),
     "storage": frozenset({"runtime", "utils"}),
     "utils": frozenset(),
     "runtime": frozenset(),
@@ -112,9 +114,9 @@ DOWNWARD_EDGES: dict[str, frozenset[str]] = {
 
 #: The two edges that cross the descent order, each narrowed to one file (D-06).
 #: A target is allowed if it is the named module or below it -- importing
-#: `clients.bitbrowser.errors` is the same fact as importing the package.
+#: `drivers.browser.bitbrowser.errors` is the same fact as importing the package.
 SINGLE_FILE_EXCEPTIONS: dict[str, tuple[str, ...]] = {
-    f"{PACKAGE}/runtime/environment.py": (f"{PACKAGE}.clients.bitbrowser",),
+    f"{PACKAGE}/runtime/environment.py": (f"{PACKAGE}.drivers.browser.bitbrowser",),
     f"{PACKAGE}/local_api/server.py": (f"{PACKAGE}.bootstrap.app",),
 }
 
@@ -125,7 +127,7 @@ FORBIDDEN_BY_ADR_3: dict[tuple[str, str], str] = {
     ("services", "executors"): "services -> executors",
 }
 BUSINESS_LAYERS = frozenset(
-    {"bootstrap", "runner", "executors", "platforms", "clients", "services", "storage", "local_api"}
+    {"bootstrap", "runner", "executors", "platforms", "drivers", "clients", "services", "storage", "local_api"}
 )
 
 #: ADR-0016 §3: executors get external access from clients/services/storage.
@@ -137,7 +139,7 @@ EXECUTOR_DENIED_MODULES = frozenset(
 #: The only places a client may be constructed. `clients/` owns the factory;
 #: `bootstrap/app.py` is the one production assembly site (ADR-0016 §2).
 CLIENT_CONSTRUCTION_ALLOWED = {
-    "BitBrowserClient": (f"{PACKAGE}/clients/bitbrowser/",),
+    "BitBrowserClient": (f"{PACKAGE}/drivers/browser/bitbrowser/",),
     "CloudAgentClient": (f"{PACKAGE}/clients/cloud/",),
 }
 CONSTRUCTION_ALLOWED_ANYWHERE = (f"{PACKAGE}/bootstrap/app.py",)
@@ -176,11 +178,8 @@ FROZEN_LAYER_EDGES = frozenset(
     {
         ("<package>", "runtime"),
         ("bootstrap", "clients"),
-        # `bootstrap` sits above `executors` in ADR-0016 §1. The registry cannot
-        # build the download executor for itself -- it is assembled from the
-        # credential this process is bound with, the operator's save directory
-        # and the transfer loop's record writer, none of which the registry has
-        # or should have -- so the factory closure is built here and handed in.
+        ("bootstrap", "drivers"),
+        # `bootstrap` sits above `executors` in ADR-0016 §1.
         ("bootstrap", "executors"),
         ("bootstrap", "local_api"),
         ("bootstrap", "runner"),
@@ -188,34 +187,32 @@ FROZEN_LAYER_EDGES = frozenset(
         ("bootstrap", "runtime"),
         ("bootstrap", "storage"),
         ("clients", "runtime"),
-        ("clients", "services"),
         ("cloud_main", "bootstrap"),
+        ("drivers", "runtime"),
         ("executors", "clients"),
-        # The download executor writes its bytes through
-        # `storage/download_sink.py`, one of the three ways ADR-0016 §3 allows an
-        # executor to reach the world ("executor 访问外部与存储必须经 clients /
-        # services / storage"). This table is a ratchet in both directions: an
-        # edge arriving without being declared here is a failure, and so is one
-        # declared here that nothing uses.
         ("executors", "storage"),
         ("local_api", "bootstrap"),
         ("local_api", "clients"),
+        ("local_api", "drivers"),
+        ("local_api", "platforms"),
         ("local_api", "runtime"),
         ("local_api", "services"),
         ("local_api", "storage"),
         ("local_main", "bootstrap"),
         ("runner", "clients"),
+        ("runner", "drivers"),
         ("runner", "executors"),
         ("runner", "platforms"),
         ("runner", "services"),
         ("runner", "runtime"),
         ("runner", "storage"),
         ("runner", "utils"),
-        ("runtime", "clients"),
-        ("platforms", "clients"),
+        ("runtime", "drivers"),
+        ("platforms", "drivers"),
         ("platforms", "services"),
         ("platforms", "runtime"),
         ("services", "clients"),
+        ("services", "runtime"),
         ("sidecar_main", "bootstrap"),
         ("sidecar_main", "local_api"),
         ("storage", "runtime"),
@@ -526,13 +523,13 @@ def r5_executor_seams(files: dict[str, str]) -> list[str]:
                     "method of another layer (T-05: clients expose open_url)"
                 )
     for relpath in sorted(files):
-        if relpath.startswith(f"{PACKAGE}/clients/bitbrowser/"):
+        if relpath.startswith(f"{PACKAGE}/drivers/browser/bitbrowser/"):
             continue
         for lineno, name, _ in calls_in(files[relpath]):
             if name == "_post":
                 violations.append(
                     f"R5 {relpath}:{lineno}: calls BitBrowserClient._post outside "
-                    "clients/bitbrowser/ (T-05)"
+                    "drivers/browser/bitbrowser/ (T-05)"
                 )
     return violations
 
@@ -719,6 +716,99 @@ def r12_platform_boundary(files: dict[str, str]) -> list[str]:
     return violations
 
 
+DOM_SELECTOR_CALLS = frozenset(
+    {
+        "locator",
+        "get_by_text",
+        "get_by_role",
+        "get_by_placeholder",
+        "get_by_label",
+        "get_by_test_id",
+        "query_selector",
+        "query_selector_all",
+    }
+)
+
+
+def r13_no_cross_platform_imports(files: dict[str, str]) -> list[str]:
+    """ADR-0001: concrete platform packages under platforms/<name>/ must never import each other."""
+    violations: list[str] = []
+    concrete_platforms: set[str] = set()
+    for relpath in files:
+        parts = Path(relpath).parts
+        if len(parts) >= 4 and parts[1] == "platforms" and parts[2] != "core":
+            concrete_platforms.add(parts[2])
+    for relpath in sorted(files):
+        parts = Path(relpath).parts
+        if len(parts) < 4 or parts[1] != "platforms" or parts[2] not in concrete_platforms:
+            continue
+        owner = parts[2]
+        for edge in imports_of(relpath, files[relpath]):
+            target_parts = edge.target.split(".")
+            if len(target_parts) >= 3 and target_parts[1] == "platforms":
+                target_pkg = target_parts[2]
+                if target_pkg in concrete_platforms and target_pkg != owner:
+                    violations.append(
+                        f"R13 {relpath}:{edge.lineno}: cross-platform import platforms.{owner} -> platforms.{target_pkg}"
+                    )
+    return violations
+
+
+def r14_dom_selectors_isolated_in_dom_package(files: dict[str, str]) -> list[str]:
+    """ADR-0001: Playwright selector operations inside platforms/<name>/ must live under platforms/<name>/dom/."""
+    violations: list[str] = []
+    for relpath in sorted(files):
+        parts = Path(relpath).parts
+        if len(parts) < 4 or parts[1] != "platforms" or parts[2] == "core":
+            continue
+        if len(parts) >= 5 and parts[3] == "dom":
+            continue
+        for lineno, name, receiver in calls_in(files[relpath]):
+            if name in DOM_SELECTOR_CALLS and receiver:
+                violations.append(
+                    f"R14 {relpath}:{lineno}: Playwright DOM call {receiver}.{name}() outside platforms/{parts[2]}/dom/"
+                )
+    return violations
+
+
+_POSIX_ONLY_OS_CALLS = frozenset({"fchmod", "fork"})
+_POSIX_ONLY_MODULES = frozenset({"fcntl"})
+_HARDCODED_OS_PATH_PREFIXES = ("/Applications/", "/usr/bin/", "/tmp/", "C:\\", "C:/")
+_PRIVATE_IO_ALLOWED = frozenset({f"{PACKAGE}/runtime/fs.py"})
+_OS_PATHS_ALLOWED = frozenset(
+    {
+        f"{PACKAGE}/runtime/paths.py",
+        f"{PACKAGE}/drivers/browser/local_chromium.py",
+    }
+)
+
+
+def r15_cross_platform_guardrails(files: dict[str, str]) -> list[str]:
+    """Prevent non-portable POSIX calls and hardcoded OS paths outside designated adapter modules."""
+    violations: list[str] = []
+    for relpath in sorted(files):
+        source = files[relpath]
+        if relpath not in _PRIVATE_IO_ALLOWED:
+            for lineno, root in imported_roots(source):
+                if root in _POSIX_ONLY_MODULES:
+                    violations.append(
+                        f"R15 {relpath}:{lineno}: POSIX-only module {root!r} outside runtime/fs.py"
+                    )
+            for lineno, name, _ in calls_in(source):
+                if name in _POSIX_ONLY_OS_CALLS:
+                    violations.append(
+                        f"R15 {relpath}:{lineno}: direct {name}() call outside runtime/fs.py "
+                        "(use runtime.fs.write_private_file)"
+                    )
+        if relpath not in _OS_PATHS_ALLOWED:
+            for lineno, value in string_constants(source):
+                if value.startswith(_HARDCODED_OS_PATH_PREFIXES):
+                    violations.append(
+                        f"R15 {relpath}:{lineno}: hardcoded OS path {value!r} outside cross-platform adapters"
+                    )
+    return violations
+
+
 class BoundaryScanTests(unittest.TestCase):
     """The real tree. Each rule is one assertion so a failure names its rule."""
 
@@ -777,6 +867,15 @@ class BoundaryScanTests(unittest.TestCase):
     def test_r12_platforms_are_independent_of_task_authority_and_raw_network(self):
         self.assertEqual(r12_platform_boundary(self.files), [])
 
+    def test_r13_concrete_platforms_have_no_cross_platform_imports(self):
+        self.assertEqual(r13_no_cross_platform_imports(self.files), [])
+
+    def test_r14_platform_dom_selectors_live_only_under_dom_package(self):
+        self.assertEqual(r14_dom_selectors_isolated_in_dom_package(self.files), [])
+
+    def test_r15_cross_platform_guardrails_hold(self):
+        self.assertEqual(r15_cross_platform_guardrails(self.files), [])
+
 
 class BoundaryRuleControls(unittest.TestCase):
     """Controls: each rule is shown rejecting a source that breaks it.
@@ -805,10 +904,39 @@ class BoundaryRuleControls(unittest.TestCase):
     def test_platforms_cannot_reach_task_storage_or_be_imported_by_clients(self):
         for path, addition in (
             (f"{PACKAGE}/platforms/baidu/publisher.py", f"\nfrom {PACKAGE}.storage import publication\n"),
-            (f"{PACKAGE}/clients/baidu/identity.py", f"\nfrom {PACKAGE}.platforms import publish\n"),
+            (f"{PACKAGE}/clients/cloud/client.py", f"\nfrom {PACKAGE}.platforms import publish\n"),
         ):
             with self.subTest(path=path):
                 self.assertTrue(r2_wrong_direction(self.plant(path, addition)))
+
+    def test_r13_rejects_cross_platform_imports(self):
+        files = self.plant(
+            f"{PACKAGE}/platforms/baidu/interaction.py",
+            f"\nfrom {PACKAGE}.platforms.bilibili.interaction import BilibiliInteractionAdapter\n",
+        )
+        violations = r13_no_cross_platform_imports(files)
+        self.assertTrue(any("platforms.baidu -> platforms.bilibili" in v for v in violations), violations)
+
+    def test_r14_rejects_dom_selector_calls_outside_dom_package(self):
+        files = self.plant(
+            f"{PACKAGE}/platforms/baidu/publisher.py",
+            "\ndef leak(page):\n    return page.locator('#submit')\n",
+        )
+        violations = r14_dom_selectors_isolated_in_dom_package(files)
+        self.assertTrue(any("platforms/baidu/publisher.py" in v and "locator" in v for v in violations), violations)
+
+    def test_r15_rejects_non_portable_calls_and_hardcoded_os_paths(self):
+        fchmod_files = self.plant(
+            f"{PACKAGE}/platforms/core/dom_operator.py",
+            "\nimport os\ndef bad(fd):\n    os.fchmod(fd, 0o600)\n",
+        )
+        self.assertTrue(any("fchmod" in v for v in r15_cross_platform_guardrails(fchmod_files)))
+
+        path_files = self.plant(
+            f"{PACKAGE}/platforms/baidu/rules.py",
+            '\nCHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"\n',
+        )
+        self.assertTrue(any("/Applications/" in v for v in r15_cross_platform_guardrails(path_files)))
 
     def test_r12_rejects_cloud_authority_raw_http_and_database_imports(self):
         for addition in (
@@ -838,13 +966,13 @@ class BoundaryRuleControls(unittest.TestCase):
         """D-06 allows one file per exception, not the whole layer.
 
         Two controls: another `runtime/` module may not reach `clients/` at all,
-        and `runtime/environment.py` may reach `clients.bitbrowser` but not a
+        and `runtime/environment.py` may reach `drivers.browser.bitbrowser` but not a
         neighbouring client module. Without these, widening an exception to a
         whole layer would look exactly like the frozen state.
         """
-        neighbour = self.plant(f"{PACKAGE}/runtime/paths.py", f"\nfrom {PACKAGE}.clients import bitbrowser\n")
+        neighbour = self.plant(f"{PACKAGE}/runtime/paths.py", f"\nfrom {PACKAGE}.drivers.browser import bitbrowser\n")
         violations = r2_wrong_direction(neighbour)
-        self.assertTrue(any("runtime/paths.py" in v and "runtime -> clients" in v for v in violations), violations)
+        self.assertTrue(any("runtime/paths.py" in v and "runtime -> drivers" in v for v in violations), violations)
 
         other_client = self.plant(f"{PACKAGE}/runtime/environment.py", f"\nfrom {PACKAGE}.clients import cloud\n")
         violations = r2_wrong_direction(other_client)
@@ -857,11 +985,11 @@ class BoundaryRuleControls(unittest.TestCase):
 
         The rule cannot tell which submodule was bound, so it reports the
         parent. For the D-06 exceptions that means the narrow form
-        (`from ...clients.bitbrowser import X`) is what stays allowed, which the
+        (`from ...drivers.browser.bitbrowser import X`) is what stays allowed, which the
         real tree uses; the wide form fails rather than passing unnoticed.
         """
         real = self.files[f"{PACKAGE}/runtime/environment.py"]
-        self.assertIn(f"from {PACKAGE}.clients.bitbrowser import", real)
+        self.assertIn(f"from {PACKAGE}.drivers.browser.bitbrowser import", real)
 
     def test_r3_control(self):
         files = self.plant(f"{PACKAGE}/clients/cloud/client.py", f"\nfrom {PACKAGE}.executors import noop\n")
@@ -869,7 +997,7 @@ class BoundaryRuleControls(unittest.TestCase):
         self.assertTrue(any("clients -> executors" in v for v in violations), violations)
 
     def test_r3_control_for_a_utils_helper(self):
-        files = self.plant(f"{PACKAGE}/utils/time.py", f"\nfrom {PACKAGE}.clients import platform_urls\n")
+        files = self.plant(f"{PACKAGE}/utils/time.py", f"\nfrom {PACKAGE}.clients import cloud\n")
         violations = r3_adr_forbidden(files)
         self.assertTrue(any("utils -> clients" in v for v in violations), violations)
 
@@ -880,7 +1008,7 @@ class BoundaryRuleControls(unittest.TestCase):
     def test_r5_control_for_a_self_built_client(self):
         files = self.plant(
             f"{PACKAGE}/executors/material_download.py",
-            f"\nfrom {PACKAGE}.clients.bitbrowser import BitBrowserClient\n"
+            f"\nfrom {PACKAGE}.drivers.browser.bitbrowser import BitBrowserClient\n"
             "\n\ndef build():\n    return BitBrowserClient('http://127.0.0.1:54345')\n",
         )
         violations = r5_executor_seams(files)
@@ -926,7 +1054,7 @@ class BoundaryRuleControls(unittest.TestCase):
         self.assertTrue(any("executors/material_download.py" in v for v in r9_url_literals(files)))
 
     def test_r10_control(self):
-        files = self.plant(f"{PACKAGE}/storage/database.py", f"\nfrom {PACKAGE}.clients import platform_urls\n")
+        files = self.plant(f"{PACKAGE}/storage/database.py", f"\nfrom {PACKAGE}.clients import cloud\n")
         self.assertTrue(any("storage -> clients" in v for v in r10_layer_edges(files)))
 
     def test_r1_control(self):

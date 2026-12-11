@@ -1,1 +1,1 @@
-"""Bilibili publication and original-submission checking capabilities."""
+"""Bilibili autonomous platform package (manifest, rules, api, identity, metrics, dom, adapter)."""

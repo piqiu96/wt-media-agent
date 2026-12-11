@@ -1,7 +1,7 @@
 """Controlled read resources never reuse absence evidence after an open attempt."""
 import unittest
 from unittest.mock import Mock
-from wt_media_agent.services.browser import session
+from wt_media_agent.drivers.browser import session
 
 
 class ProfileReadSessionTests(unittest.TestCase):

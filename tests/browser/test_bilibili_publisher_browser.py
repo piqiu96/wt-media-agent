@@ -10,8 +10,8 @@ from dataclasses import replace
 import test_baidu_publisher_browser as browser_harness
 from wt_media_agent.platforms.bilibili.publisher import BilibiliPublisher, BrowserPublisher, PlatformFormError
 from wt_media_agent.platforms.publish import ExistingPublicationDraft, PublicationAccountActionRequired, PublishPayload, parse_scheduled_publish_at
-from wt_media_agent.services.browser.session import BrowserSession
-from wt_media_agent.clients.bilibili.cover import cover_upload_kind
+from wt_media_agent.drivers.browser.session import BrowserSession
+from wt_media_agent.platforms.bilibili.rules import cover_upload_kind
 
 FIXTURE = Path(__file__).with_name('bilibili-editor.html').read_text()
 

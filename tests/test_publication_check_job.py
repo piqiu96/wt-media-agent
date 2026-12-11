@@ -13,7 +13,7 @@ from unittest.mock import Mock
 from wt_media_agent.platforms.publication_check import PublicWorkObservation
 from wt_media_agent.runner.publication_check import PublicationCheckJob
 from wt_media_agent.platforms.baidu.publication_check import BaiduPublicationChecker
-from wt_media_agent.clients.baidu.publication import BaiduPublicationApiError
+from wt_media_agent.platforms.baidu.rules import BaiduPublicationApiError
 from wt_media_agent.runtime.profile_operation import ProfileOperations
 from wt_media_agent.local_api.server import LocalApiServer
 from wt_media_agent.local_api.state import LocalAgentState

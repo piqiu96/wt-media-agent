@@ -12,7 +12,7 @@ from typing import Callable, Mapping, Optional
 from urllib import error as urlerror
 from urllib import request
 
-from wt_media_agent.runtime.constants import PUBLICATION_REPORT_OPERATIONS
+from wt_media_agent.runtime.constants import PUBLICATION_REPORT_OPERATIONS, PlatformId
 from wt_media_agent.clients.cloud.contract import (
     supports_independent_profile_read, supports_interaction, supports_manual_publication_receipt,
     supports_scheduled_publication, supports_window_free_checks,
@@ -23,8 +23,13 @@ from wt_media_agent.clients.cloud.errors import (
     CloudUnavailableError,
     failure_from,
 )
-from wt_media_agent.clients.bilibili.metrics import decimal_id
-from wt_media_agent.clients.cloud.interaction import COMMENT_SYNC_PATH, INTERACTION_PATH, parse_claim
+from wt_media_agent.clients.cloud.interaction import (
+    COMMENT_SYNC_PATH,
+    INTERACTION_PATH,
+    decimal_id,
+    is_submission_id,
+    parse_claim,
+)
 from wt_media_agent.clients.cloud.transfer import (
     TransferIntegrityRejectedError,
     TransferLease,
@@ -63,9 +68,31 @@ class CloudAgentClient:
         # 所以单独用一个返回状态码的 transport。
         self._transfer_transport = transfer_transport or self._http_transfer_transport
 
-    def claim_work_metrics(self, token, *, supported_platforms=('bilibili',)):
-        from wt_media_agent.clients.baidu.publication import is_submission_id
+    def fetch_anonymous_proxies(self, token: str) -> list[dict[str, object]]:
+        """Fetch team-scoped anonymous_pool proxies from Cloud (never returns profile_bound proxies)."""
+        response = self._transport('GET', '/api/v1/cloud-agent/anonymous-proxies', {}, _bearer(token))
+        _raise_on_failure(response)
+        data = response.get('data')
+        if not isinstance(data, list):
+            return []
+        result: list[dict[str, object]] = []
+        for item in data:
+            if not isinstance(item, Mapping):
+                continue
+            protocol = str(item.get('protocol') or '').strip().lower()
+            host = str(item.get('host') or '').strip()
+            port = item.get('port')
+            if protocol in {'http', 'https', 'socks5'} and host and type(port) is int and 1 <= port <= 65535:
+                result.append({
+                    'proxyType': protocol,
+                    'host': host,
+                    'port': port,
+                    'proxyUserName': str(item.get('username') or ''),
+                    'proxyPassword': str(item.get('password') or ''),
+                })
+        return result
 
+    def claim_work_metrics(self, token, *, supported_platforms=(PlatformId.BILIBILI,)):
         platforms = list(supported_platforms)
         response = self._transport('POST', '/api/v1/cloud-agent/work-metrics/claim',
                                    {'supported_platforms': platforms}, _bearer(token))
@@ -74,17 +101,17 @@ class CloudAgentClient:
             raise CloudUnavailableError('work metrics claim malformed')
         data = response['data']
         if data is not None:
-            platform = data.get('platform', 'bilibili')
+            platform = data.get('platform', PlatformId.BILIBILI)
             lease = data.get('lease_token')
-            if (platform not in ('bilibili', 'baidu') or platform not in platforms
+            if (platform not in (PlatformId.BILIBILI, PlatformId.BAIDU) or platform not in platforms
                     or not decimal_id(data.get('work_id'))
                     or not isinstance(lease, str) or len(lease) != 64
                     or any(c not in '0123456789abcdef' for c in lease)):
                 raise CloudUnavailableError('work metrics identity malformed')
-            platform_id = is_submission_id if platform == 'baidu' else decimal_id
+            platform_id = is_submission_id if platform == PlatformId.BAIDU else decimal_id
             if not all(platform_id(data.get(k)) for k in ('platform_work_id', 'platform_account_uid')):
                 raise CloudUnavailableError('work metrics identity malformed')
-            if platform == 'baidu' and (
+            if platform == PlatformId.BAIDU and (
                 not is_submission_id(data.get('platform_submission_id'))
                 or not decimal_id(data.get('media_account_id'))
                 or not all(isinstance(data.get(k), str) and 0 < len(data[k]) <= 255
@@ -186,10 +213,10 @@ class CloudAgentClient:
         body = {'request_key': request_key}
         if capacity is not None:
             body['capacity'] = _publication_capacity(capacity)
-            body['supported_platforms'] = ['baidu', 'bilibili']
+            body['supported_platforms'] = [PlatformId.BAIDU, PlatformId.BILIBILI]
             if self.supports_scheduled_publication():
                 body['supports_scheduled_publish'] = True
-                body['scheduled_publish_platforms'] = ['baidu', 'bilibili']
+                body['scheduled_publish_platforms'] = [PlatformId.BAIDU, PlatformId.BILIBILI]
         response = self._transport('POST', '/api/v1/cloud-agent/publication-task/claim', body, _bearer(token))
         _raise_on_failure(response)
         if 'data' not in response:
@@ -218,7 +245,7 @@ class CloudAgentClient:
     def claim_publication_check(self, token: str, request_key=None, *, capacity=None, window_free=False, recovery_only=False):
         body = None
         if request_key is not None:
-            body = {'request_key': request_key, 'capacity': _publication_capacity(capacity), 'supported_platforms': ['baidu', 'bilibili']}
+            body = {'request_key': request_key, 'capacity': _publication_capacity(capacity), 'supported_platforms': [PlatformId.BAIDU, PlatformId.BILIBILI]}
             if window_free:
                 body['window_free_check'] = True
             if not recovery_only and self.supports_scheduled_publication():

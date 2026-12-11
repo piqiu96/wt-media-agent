@@ -35,14 +35,14 @@ from wt_media_agent.local_api.state import LocalAgentState
 from wt_media_agent.storage.checkpoint_store import CheckpointStore
 from wt_media_agent.storage.download_sink import DownloadSink
 from wt_media_agent.storage.save_directory import SaveDirectoryStore
-from wt_media_agent.clients.bitbrowser import (
+from wt_media_agent.drivers.browser.bitbrowser import (
     BitBrowserError,
     BitBrowserIdentityError,
     BitBrowserResponseError,
     BitBrowserUnavailableError,
     ProfileSnapshot,
 )
-from wt_media_agent.clients.bitbrowser.errors import BitBrowserRejectedError
+from wt_media_agent.drivers.browser.bitbrowser.errors import BitBrowserRejectedError
 from wt_media_agent.clients.cloud import CloudAgentClient
 from wt_media_agent.clients.cloud.errors import (
     AgentAuthError,
@@ -50,12 +50,10 @@ from wt_media_agent.clients.cloud.errors import (
     CloudUnavailableError,
     StaleAttemptError,
 )
-from wt_media_agent.clients import platform_identity
-from wt_media_agent.clients.baidu import identity as baidu_identity
-from wt_media_agent.clients.bilibili import identity as bilibili_identity
+from wt_media_agent.platforms import registry as platform_registry
 from wt_media_agent.services.browser import cookies as browser_cookies
 from wt_media_agent.services.browser import account_cookie
-from wt_media_agent.services.browser.session import ProfileReadSession, ProfileWindowOccupied
+from wt_media_agent.drivers.browser.session import ProfileReadSession, ProfileWindowOccupied
 from wt_media_agent.services.net.proxy import parse_first_proxy_address
 from wt_media_agent.runtime.constants import BITBROWSER_SCAN_REUSE_SECONDS
 from wt_media_agent.runtime.environment import (
@@ -649,7 +647,7 @@ class LocalApiServer:
         profile_id = str(body.get("profile_id", "")).strip()
         platform = str(body.get("platform", "")).strip().lower()
         expected_id = str(body.get("expected_platform_account_id", "")).strip()
-        if not profile_id or platform not in {"bilibili", "baidu", "douyin"}:
+        if not profile_id or platform not in platform_registry.LOGIN_URLS:
             return 400, {"error": {"code": "account_check_input_invalid"}}
         account_id = body.get('media_account_id')
         operation_id = body.get('operation_id')
@@ -669,14 +667,13 @@ class LocalApiServer:
 
         if account_id and not authorized():
             return 409, {'error': {'code': 'account_check_scope_unconfirmed', 'message': '无法确认账号检查操作与当前窗口的绑定'}}
-        nav_data = None
+        result = None
         try:
             session = ProfileReadSession(self.bitbrowser, profile_id, api_first=True, reuse_existing=True,
                                          protect_owned=True, headless=True)
             with session.browser() as devtools:
                 cookies = browser_cookies.read_account_cookies(self.bitbrowser, profile_id, devtools)
-                if platform == "bilibili":
-                    nav_data = bilibili_identity.fetch_nav_via_cdp(devtools)
+                result = platform_registry.identify_via_cdp(platform, cookies, devtools)
             if not session.untouched and not session.closed:
                 raise BitBrowserResponseError("无法确认账号检查窗口已关闭")
         except ProfileWindowOccupied:
@@ -690,13 +687,6 @@ class LocalApiServer:
 
         except browser_cookies.LiveCookieReadError as exc:
             return 502, {"error": {"code": "account_check_live_read_failed", "message": str(exc)}}
-
-        if platform == "baidu":
-            result = baidu_identity.identify_baidu(cookies)
-        elif platform == "bilibili":
-            result = bilibili_identity.identify_bilibili(cookies, nav_data)
-        else:
-            result = platform_identity.identify_platform_account(platform, cookies)
         if result.get("login_status") == "environment_error":
             return 502, {"error": {"code": "account_check_platform_unavailable", "message": result.get("message", "平台检查暂不可用")}}
         if expected_id and result.get("platform_account_id") and result["platform_account_id"] != expected_id:
@@ -727,11 +717,7 @@ class LocalApiServer:
         def identify(platform, cookies, endpoint):
             if not cookies:
                 return {"login_status": "not_logged_in", "platform_account_id": "", "name": "", "avatar_url": "", "message": "窗口暂无此平台登录信息"}
-            if platform == "bilibili":
-                return bilibili_identity.identify_bilibili(cookies, bilibili_identity.fetch_nav_via_cdp(endpoint))
-            if platform == "baidu":
-                return baidu_identity.identify_baidu(cookies)
-            return platform_identity.identify_platform_account(platform, cookies)
+            return platform_registry.identify_via_cdp(platform, cookies, endpoint)
         try:
             return 200, {"data": account_cookie.execute(self.bitbrowser, stage, body, identify)}
         except (ValueError, TypeError):

@@ -1,7 +1,7 @@
 import unittest
 
-from wt_media_agent.clients.bitbrowser import BitBrowserClient, BitBrowserResponseError
-from wt_media_agent.clients.bitbrowser.timeouts import (
+from wt_media_agent.drivers.browser.bitbrowser import BitBrowserClient, BitBrowserResponseError
+from wt_media_agent.drivers.browser.bitbrowser.timeouts import (
     DEFAULT_OPERATION_TIMEOUT,
     effective_timeout,
 )

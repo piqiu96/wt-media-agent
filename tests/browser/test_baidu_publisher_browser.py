@@ -18,7 +18,7 @@ from wt_media_agent.platforms.publish import (
     ExistingPublicationDraft, ManualPublishReceipt, PublicationAccountActionRequired, PublicationCoverPreviewUnavailable, PublishControl, PublishPayload,
     PublicationScheduleUnavailable, parse_scheduled_publish_at,
 )
-from wt_media_agent.services.browser.session import BrowserSession
+from wt_media_agent.drivers.browser.session import BrowserSession
 
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
 FIXTURE = Path(__file__).with_name('baidu-editor.html').read_text()
@@ -234,7 +234,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.schedule_response_lost = True
         self.publisher.submit()
         from unittest.mock import patch
-        with patch('wt_media_agent.platforms.baidu.publisher.time.monotonic', side_effect=[0, 46]):
+        with patch('wt_media_agent.platforms.baidu.dom.publish_page.time.monotonic', side_effect=[0, 46]):
             with self.assertRaisesRegex(PlatformFormError, 'platform receipt is unknown'):
                 self.publisher.read_receipt()
         with self.assertRaisesRegex(PlatformFormError, 'cannot be repeated'):
@@ -397,7 +397,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
             return BaiduPublisher(self.endpoint, browser_session_factory=factory,
                 identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
 
-        with patch('wt_media_agent.platforms.baidu.publisher.validate_schedule_window'):
+        with patch('wt_media_agent.platforms.baidu.dom.publish_page.validate_schedule_window'):
             self.assert_manual_editor_retained(publisher, '定时发布', 'window.finalClicks',
                                                '确认描述 #测试话题', '[contenteditable]')
         self.assertEqual(self.external, [])
@@ -410,7 +410,7 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
                 browser_factory=lambda: BrowserPublisher(timeout=2),
                 identity_reader=lambda endpoint: {'login_status': 'normal', 'platform_account_id': 'fixture-uid'})
 
-        with patch('wt_media_agent.platforms.baidu.publisher.validate_schedule_window'):
+        with patch('wt_media_agent.platforms.baidu.dom.publish_page.validate_schedule_window'):
             retained = self.assert_manual_editor_retained(publisher, '定时发布', 'window.finalClicks',
                 '确认描述 #测试话题', '[contenteditable]',
                 init_script='window.fixtureNeverPortraitPreview = true; window.fixtureOnlyLastMinute = true',
@@ -460,8 +460,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         )
 
         context = self.page.context
-        context.route('https://image.baidu.com/user/logininfo?**', lambda route: route.fulfill(
-            content_type='application/json', body='{"data":{"user":{"user_id":6572476037}}}'))
+        context.route('https://baijiahao.baidu.com/builder/app/appinfo', lambda route: route.fulfill(
+            content_type='application/json', body='{"errno":0,"data":{"user":{"app_id":6572476037}}}'))
         before = len(context.pages)
         submission = '1882371730190912814'
         reader = BaiduPublicationChecker(browser_session_factory=lambda _: nullcontext(
@@ -484,8 +484,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
     def test_identity_recheck_reuses_active_browser_context_and_closes_own_tab(self):
         from wt_media_agent.platforms.baidu.identity import read_baidu_identity
         context = self.page.context
-        context.route('https://image.baidu.com/user/logininfo?**', lambda route: route.fulfill(
-            content_type='application/json', body='{"data":{"user":{"user_id":6572476037}}}'))
+        context.route('https://baijiahao.baidu.com/builder/app/appinfo', lambda route: route.fulfill(
+            content_type='application/json', body='{"errno":0,"data":{"user":{"app_id":6572476037}}}'))
         before = len(context.pages)
         self.assertEqual(read_baidu_identity(self.endpoint, browser_context=context),
                          {'login_status':'normal', 'platform_account_id':'6572476037'})

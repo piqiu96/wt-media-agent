@@ -10,7 +10,7 @@ from wt_media_agent.runtime.profile_operation import ProfileOperations
 import hashlib
 import json
 from sqlalchemy import select, update, delete
-from wt_media_agent.runtime.constants import CLOUD_ENVS, TASK_TYPE_PUBLICATION, PublicationCheckpointStatus, PublicationPhase, PublicationStatus, PUBLICATION_RESULT_STATUSES, PUBLICATION_SETTLED_STATUSES
+from wt_media_agent.runtime.constants import CLOUD_ENVS, PlatformId, TASK_TYPE_PUBLICATION, PublicationCheckpointStatus, PublicationPhase, PublicationStatus, PUBLICATION_RESULT_STATUSES, PUBLICATION_SETTLED_STATUSES
 from wt_media_agent.storage.database import Database, retry_write
 from wt_media_agent.storage.profile_admission import interaction_profile_occupied
 from wt_media_agent.storage.models import TaskCheckpointModel as Checkpoint, TaskResultModel as Result, AgentMetadata
@@ -68,18 +68,18 @@ def publication_content(platform, content):
     """
     if not isinstance(content, dict):
         raise ValueError('confirmed content is required')
-    if platform == 'baidu':
+    if platform == PlatformId.BAIDU:
         keys = ('description', 'topics', 'declaration')
         if any(not isinstance(content.get(key), str) for key in keys):
             raise ValueError('confirmed text is required')
         return {key: content[key] for key in keys}
-    if platform != 'bilibili':
+    if platform != PlatformId.BILIBILI:
         raise ValueError('unsupported publication platform')
     if (not isinstance(content.get('title'), str) or not content['title'].strip()
             or not isinstance(content.get('description'), str)
             or content.get('topics', '') != '' or content.get('declaration', '') != ''):
         raise ValueError('Bilibili title and introduction must be independent')
-    options = content.get('bilibili')
+    options = content.get(PlatformId.BILIBILI)
     required = {'partition_id', 'partition_name', 'tags', 'statement', 'visibility'}
     allowed = required | {'source', 'rights_reserved'}
     if (not isinstance(options, dict) or not required.issubset(options) or not set(options).issubset(allowed)
@@ -96,10 +96,10 @@ def publication_content(platform, content):
 
 
 def publication_file_evidence(source):
-    platform = source.get('platform', 'baidu')
-    if platform not in ('baidu', 'bilibili'):
+    platform = source.get('platform', PlatformId.BAIDU)
+    if platform not in (PlatformId.BAIDU, PlatformId.BILIBILI):
         raise ValueError('unsupported publication platform')
-    secondary = 'space_cover_sha256' if platform == 'bilibili' else 'portrait_cover_sha256'
+    secondary = 'space_cover_sha256' if platform == PlatformId.BILIBILI else 'portrait_cover_sha256'
     return {key: source[key] for key in ('platform_uid', 'video_sha256', 'cover_sha256', secondary)}
 
 
@@ -107,11 +107,11 @@ def _validated_snapshot(value: dict) -> str:
     if not isinstance(value, dict):
         raise ValueError('immutable execution input is required')
     platform = value.get('platform')
-    secondary = 'space_cover' if platform == 'bilibili' else 'portrait_cover'
+    secondary = 'space_cover' if platform == PlatformId.BILIBILI else 'portrait_cover'
     required = {'platform', 'platform_uid', 'video_sha256', 'video_size', 'cover_sha256', 'cover_size', secondary+'_sha256', secondary+'_size', 'content'}
     if not required <= set(value) or set(value) - required - {'scheduled_publish_at', 'auto_submit'}:
         raise ValueError('only immutable public execution inputs may be saved')
-    if platform not in ('baidu', 'bilibili') or not isinstance(value['platform_uid'], str) or not value['platform_uid']:
+    if platform not in (PlatformId.BAIDU, PlatformId.BILIBILI) or not isinstance(value['platform_uid'], str) or not value['platform_uid']:
         raise ValueError('platform identity is required')
     for name in ('video_sha256', 'cover_sha256', secondary+'_sha256'):
         digest = value[name]

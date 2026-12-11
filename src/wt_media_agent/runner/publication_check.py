@@ -7,7 +7,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Mapping
 from wt_media_agent.platforms.publication_check import PublicationCheckError, PublicationReference, PublicWorkObservation, PublicationCheckControl
-from wt_media_agent.services.browser.session import BrowserSession, ProfileReadSession, ProfileWindowOccupied
+from wt_media_agent.drivers.browser.session import BrowserSession, ProfileReadSession, ProfileWindowOccupied
+from wt_media_agent.runtime.constants import PlatformId
 from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
 from wt_media_agent.storage.publication_check import PublicationCheckStore
 from wt_media_agent.storage.publication import publication_content
@@ -47,7 +48,7 @@ class PublicationCheckJob:
         if (not all(_identity(value) for value in identities)
                 or task.get('operator_id') != user or attempt.get('executor_user_id') != user
                 or attempt.get('publication_id') != task['id'] or task.get('current_attempt_id') != attempt['id']
-                or task.get('status') not in ('reviewing', 'scheduled') or task.get('platform') not in ('baidu', 'bilibili') or source.get('platform', 'baidu') != task.get('platform')
+                or task.get('status') not in ('reviewing', 'scheduled') or task.get('platform') not in (PlatformId.BAIDU, PlatformId.BILIBILI) or source.get('platform', PlatformId.BAIDU) != task.get('platform')
                 or task.get('revision') != claim['expected_revision']
                 or attempt['profile_id'] != source['profile_id']
                 or not isinstance(source.get('platform_uid'), str) or not source['platform_uid']
@@ -72,7 +73,8 @@ class PublicationCheckJob:
         capabilities = {key: True for key in ('window_free_check', 'platform_cover_supported', 'baidu_untouched_publication') if claim.get(key) is True}
         safe_source = {key: source[key] for key in ('profile_id', 'bit_profile_id', 'bit_main_user_id', 'platform_uid')}
         safe_source['content'] = publication_content(task['platform'], dict(source['content']))
-        if task['platform']=='bilibili': safe_source['platform']='bilibili'
+        if task['platform'] == PlatformId.BILIBILI:
+            safe_source['platform'] = PlatformId.BILIBILI
         return dict(reservation_id=claim['reservation_id'], reservation_state='active', generation=claim['generation'],
             expected_revision=claim['expected_revision'], browser_fallback_allowed=claim.get('browser_fallback_allowed', False),
             task={key: task.get(key) for key in ('id', 'operator_id', 'status', 'platform', 'revision', 'current_attempt_id',
@@ -263,7 +265,7 @@ class PublicationCheckJob:
                 raise PublicationCheckError('original check endpoint could not be recorded')
             state['endpoint'] = endpoint
         resources = ProfileReadSession(self.bitbrowser, profile_id, before_open=before_open, opened=opened, api_first=api_first,
-                                       reuse_existing=window_free or (claim.get('baidu_untouched_publication') is True and task['platform'] == 'baidu'), protect_owned=window_free)
+                                       reuse_existing=window_free or (claim.get('baidu_untouched_publication') is True and task['platform'] == PlatformId.BAIDU), protect_owned=window_free)
 
         own = (self.records._key(self.cloud_env, user), state['request_key'])
 
@@ -358,7 +360,7 @@ class PublicationCheckJob:
                         disposition = 'closed'
                     if resources.untouched:
                         disposition = 'untouched'
-                        if (observation.conclusion == 'published' and task['platform'] == 'baidu'
+                        if (observation.conclusion == 'published' and task['platform'] == PlatformId.BAIDU
                                 and not window_free and claim.get('baidu_untouched_publication') is not True):
                             observation = PublicWorkObservation('uncertain', '请升级云端后重新核验原稿',
                                 '当前云端无法接收未开窗的已发布回执', lookup_result='blocked')

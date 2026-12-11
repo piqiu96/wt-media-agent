@@ -1,28 +1,20 @@
 """Verify the exact original submission through Bilibili's creator detail."""
 from datetime import datetime, timezone
-import re
 
-from wt_media_agent.clients.bilibili.publication import (
-    BilibiliPublicationClient, BilibiliPublicationError, CREATOR_ORIGIN,
-    read_submission, submission_id, work_url,
+from wt_media_agent.platforms.bilibili.api import BilibiliPublicationClient, read_submission
+from wt_media_agent.platforms.bilibili.rules import (
+    BilibiliPublicationError,
+    CREATOR_ORIGIN,
+    public_cover_url,
+    submission_id,
+    work_url,
 )
 from wt_media_agent.platforms.bilibili.identity import read_bilibili_identity
 from wt_media_agent.platforms.publication_check import PublicationCheckError, PublicWorkObservation
+from wt_media_agent.runtime.constants import PlatformId
 from wt_media_agent.services.browser.account_cookie import scoped
-from wt_media_agent.services.browser.http import ProfileHttpError
-from wt_media_agent.services.browser.session import BrowserSession
-
-
-def public_cover_url(value):
-    if not isinstance(value, str) or len(value) > 2048:
-        return ''
-    if value.startswith('//'):
-        value = 'https:' + value
-    elif value.startswith('http://'):
-        value = 'https://' + value[len('http://'):]
-    if not re.fullmatch(r'https://i[012]\.hdslb\.com/bfs/archive/[A-Za-z0-9_.-]+', value) or '..' in value:
-        return ''
-    return value
+from wt_media_agent.platforms.core.errors import ProfileHttpError
+from wt_media_agent.drivers.browser.session import BrowserSession
 
 
 def _browser_fetch(page, url):
@@ -80,7 +72,7 @@ class BilibiliPublicationChecker:
             return self._blocked('B 站原稿状态需人工核实', facts)
         if type(no_public) is not int:
             return self._blocked('B 站可见范围字段缺失', facts)
-        if no_public != 0 or row.get('is_only_self') or reference.content.get('bilibili', {}).get('visibility') != 'public':
+        if no_public != 0 or row.get('is_only_self') or reference.content.get(PlatformId.BILIBILI, {}).get('visibility') != 'public':
             return self._blocked('B 站原稿未向公众开放', facts, retryable=False)
         if type(ptime) is not int or not 0 < ptime <= int(datetime.now(timezone.utc).timestamp()):
             return self._blocked('B 站公开时间无效或缺失', facts)
@@ -144,7 +136,7 @@ class BilibiliPublicationChecker:
                     return self._blocked('原账号窗口的 B 站登录状态或 UID 不匹配', '浏览器账号接口未能确认与原投稿相同的账号 UID')
                 if control.load_session is not None:
                     self._require_current(control)
-                    cookies = scoped(page.context.cookies([CREATOR_ORIGIN, 'https://api.bilibili.com']), 'bilibili')
+                    cookies = scoped(page.context.cookies([CREATOR_ORIGIN, 'https://api.bilibili.com']), PlatformId.BILIBILI)
                     if cookies:
                         control.save_session(cookies)
                 self._require_current(control)
