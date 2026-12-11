@@ -100,6 +100,7 @@ class LocalApiServer:
         interaction_loop=None,
         session_cache=None,
         publication_logs=None,
+        blob_cache=None,
         agent_token: Optional[AgentToken] = None,
         cloud_agent: Optional[CloudAgentClient] = None,
         auth_token: str = "",
@@ -125,6 +126,7 @@ class LocalApiServer:
         self.interaction_loop = interaction_loop
         self.session_cache = session_cache
         self.publication_logs = publication_logs
+        self.blob_cache = blob_cache
         # Desktop 通过本机路由写入 Token，任务循环读取同一个对象。没装配时
         # 如实回答不可用，而不是丢弃写入。
         self.agent_token = agent_token
@@ -149,6 +151,16 @@ class LocalApiServer:
         self._bitbrowser_scan = BitBrowserScanCache(
             ttl_seconds=BITBROWSER_SCAN_REUSE_SECONDS
         )
+
+    def cache_blobs_stats_response(self) -> tuple[int, dict[str, object]]:
+        if self.blob_cache is None:
+            return 200, {"data": {"count": 0, "total_bytes": 0, "max_bytes": 0, "max_age_days": 0}}
+        return 200, {"data": self.blob_cache.stats()}
+
+    def cache_blobs_clear_response(self) -> tuple[int, dict[str, object]]:
+        if self.blob_cache is None:
+            return 200, {"data": {"removed_count": 0, "freed_bytes": 0, "count": 0, "total_bytes": 0}}
+        return 200, {"data": self.blob_cache.clear()}
 
     def _check_auth(self, headers: dict[str, str]) -> bool:
         if not self.auth_token:
@@ -898,6 +910,9 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
             elif self.path == "/api/v1/save-directory":
                 status, payload = api.save_directory_response()
                 self._write_json(status, payload)
+            elif route.path == "/api/v1/cache/blobs":
+                status, payload = api.cache_blobs_stats_response()
+                self._write_json(status, payload)
             elif self.path == "/api/v1/events":
                 self._handle_sse_stream()
             else:
@@ -1061,6 +1076,9 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
             elif self.path == "/api/v1/save-directory":
                 status, payload = api.set_save_directory_response(self._read_body())
                 self._write_json(status, payload)
+            elif self.path == "/api/v1/cache/blobs/clear":
+                status, payload = api.cache_blobs_clear_response()
+                self._write_json(status, payload)
             elif self.path == "/api/v1/agent-token":
                 status, payload = api.record_agent_token(self._read_body())
                 self._write_json(status, payload)
@@ -1205,6 +1223,7 @@ def serve(
     interaction_loop=None,
     session_cache=None,
     publication_logs=None,
+    blob_cache=None,
     agent_token: Optional[AgentToken] = None,
     cloud_agent: Optional[CloudAgentClient] = None,
     state: LocalAgentState,
@@ -1223,6 +1242,7 @@ def serve(
         interaction_loop=interaction_loop,
         session_cache=session_cache,
         publication_logs=publication_logs,
+        blob_cache=blob_cache,
         agent_token=agent_token,
         cloud_agent=cloud_agent,
         auth_token=auth_token,
@@ -1300,6 +1320,7 @@ def main(argv: list[str] | None = None) -> int:
         bitbrowser=components.bitbrowser,
         checkpoint_store=components.store,
         save_directory_store=components.save_directories,
+        blob_cache=components.blob_cache,
         agent_token=components.agent_token,
         cloud_agent=components.cloud,
         state=components.state,

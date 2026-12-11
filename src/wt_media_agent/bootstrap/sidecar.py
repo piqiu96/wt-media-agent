@@ -39,6 +39,7 @@ def run() -> int:
             interaction_loop=components.interactions,
             session_cache=components.session_cache,
             publication_logs=components.publication_logs,
+            blob_cache=components.blob_cache,
             agent_token=components.agent_token,
             cloud_agent=components.cloud,
             state=components.state,

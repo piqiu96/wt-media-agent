@@ -55,6 +55,7 @@ from wt_media_agent.storage.publication import PublicationJournal
 from wt_media_agent.runner.publication import PublicationExecution
 from wt_media_agent.storage.publication import PublicationClaimStore
 from wt_media_agent.runner.publication_preparation import PublicationPreparation
+from wt_media_agent.storage.blob_cache import BlobCache
 from wt_media_agent.runner.publication_cache import PublicationCacheCleanup
 from wt_media_agent.runner.publication_job import PublicationJob
 from wt_media_agent.runner.publication_check import PublicationCheckJob
@@ -90,6 +91,7 @@ class Components:
     publication_logs: PublicationLogs
     work_metrics: WorkMetricsLoop
     interactions: InteractionLoop
+    blob_cache: BlobCache | None = None
     threads: list[threading.Thread] = field(default_factory=list, compare=False, repr=False)
 
     def close(self):
@@ -201,9 +203,11 @@ def build_components(config: AgentConfig | None = None) -> Components:
         'automatic_slots': config.publication_automatic_slots,
         'window_slots': config.publication_window_slots,
     }
+    blob_cache = BlobCache(config.paths.data_dir / 'cache' / 'blobs')
     publication_preparation = PublicationPreparation(
         cloud, bitbrowser, publication_journal, PublicationClaimStore(database),
         config.paths.data_dir / 'publications', cloud_env=config.cloud_env, capacity=publication_capacity,
+        blob_cache=blob_cache,
     )
 
     # 7. The Cloud identity this process works under. Desktop exchanges its
@@ -266,6 +270,7 @@ def build_components(config: AgentConfig | None = None) -> Components:
     def maintain_publication_files(token, user):
         session_cache.prune()
         publication_logs.cleanup(token, user, expired_only=True)
+        blob_cache.evict()
 
     publication_job = PublicationJob(
         publication_preparation, bitbrowser, publisher_factory, capacity=publication_capacity,
@@ -352,4 +357,5 @@ def build_components(config: AgentConfig | None = None) -> Components:
         ),
         interactions=interactions,
         publication_preparation=publication_preparation,
+        blob_cache=blob_cache,
     )

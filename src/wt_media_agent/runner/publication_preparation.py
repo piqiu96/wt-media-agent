@@ -51,9 +51,9 @@ class PreparedPublication:
 
 
 class PublicationPreparation:
-    def __init__(self, cloud, bitbrowser, journal, claims, directory, *, cloud_env: str, capacity=None, preparation_timeout=3600.0):
+    def __init__(self, cloud, bitbrowser, journal, claims, directory, *, cloud_env: str, capacity=None, preparation_timeout=3600.0, blob_cache=None):
         self.cloud_env=_environment(cloud_env)
-        self.cloud=cloud;self.bitbrowser=bitbrowser;self.journal=journal;self.claims=claims;self.directory=Path(directory);self._fresh=set();self._prepared=set();self._report_locks={};self._locks_guard=RLock()
+        self.cloud=cloud;self.bitbrowser=bitbrowser;self.journal=journal;self.claims=claims;self.directory=Path(directory);self.blob_cache=blob_cache;self._fresh=set();self._prepared=set();self._report_locks={};self._locks_guard=RLock()
         if type(preparation_timeout) not in (int, float) or not math.isfinite(preparation_timeout) or preparation_timeout <= 0:
             raise ValueError('positive preparation timeout required')
         self.preparation_timeout=preparation_timeout
@@ -202,12 +202,26 @@ class PublicationPreparation:
             started = time.monotonic()
             task_log(f'开始下载{label}（任务快照 {grants[name]["size"]} 字节，下载后校验字节数和 SHA-256）')
             try:
-                download_verified(grants[name], target, current=current, deadline=deadline,
-                    on_fallback=lambda reason: task_log(f'{label}分段下载失败（{reason}），改用完整下载', 'WARN'))
+                if self.blob_cache is not None:
+                    cache_hit = self.blob_cache.materialize(
+                        grants[name],
+                        target,
+                        fetch=download_verified,
+                        current=current,
+                        deadline=deadline,
+                        on_fallback=lambda reason: task_log(f'{label}分段下载失败（{reason}），改用完整下载', 'WARN'),
+                    )
+                else:
+                    cache_hit = False
+                    download_verified(grants[name], target, current=current, deadline=deadline,
+                        on_fallback=lambda reason: task_log(f'{label}分段下载失败（{reason}），改用完整下载', 'WARN'))
             except ResourceVerificationError as error:
                 task_log(f'{label}准备失败，耗时 {time.monotonic() - started:.2f} 秒。{error}', 'ERROR')
                 raise
-            task_log(f'{label}字节数和 SHA-256 校验通过，耗时 {time.monotonic() - started:.2f} 秒')
+            if cache_hit:
+                task_log(f'命中本机媒体缓存，跳过重复下载{label}（{grants[name]["size"]} 字节，耗时 {time.monotonic() - started:.2f} 秒）')
+            else:
+                task_log(f'{label}字节数和 SHA-256 校验通过，耗时 {time.monotonic() - started:.2f} 秒')
         on_activity('check_account')
         check_current()
         headless = state['input'].get('auto_submit') is not False
