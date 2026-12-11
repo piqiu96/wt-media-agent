@@ -6,9 +6,10 @@ from typing import Any, Mapping
 
 from wt_media_agent.platforms.core.api_client import BrowserPageTransport
 from wt_media_agent.platforms.core.errors import InteractionBrowserError
-from wt_media_agent.platforms.xhs.api import XhsApi
+from wt_media_agent.platforms.xhs.api import XHS_COOKIE_DOMAINS, XhsApi
 from wt_media_agent.platforms.xhs.dom.interaction_page import XhsInteractionAdapter
 from wt_media_agent.platforms.xhs.rules import XHS_CREATOR_ORIGIN, is_xhs_id
+from wt_media_agent.runtime.constants import PlatformId
 
 _SUPPORTED_API_ACTIONS = {"first_comment", "supplement_comment", "reply", "delete"}
 _POSTS = {"first_comment", "supplement_comment", "reply"}
@@ -17,7 +18,7 @@ _POSTS = {"first_comment", "supplement_comment", "reply"}
 class XhsApiInteractionDriver:
     """Executes Xiaohongshu comment sync and interaction actions over DIRECT_API or headless BROWSER_API."""
 
-    platform_id = "xhs"
+    platform_id = PlatformId.XHS
 
     def from_environment(self, environment: Mapping[str, Any], *, session_factory=None) -> XhsApi:
         return XhsApi.from_environment(environment, session_factory=session_factory)
@@ -26,6 +27,7 @@ class XhsApiInteractionDriver:
         transport = BrowserPageTransport(
             page,
             default_headers={"Referer": XHS_CREATOR_ORIGIN + "/", "Origin": XHS_CREATOR_ORIGIN},
+            cookie_domains=XHS_COOKIE_DOMAINS,
             timeout_ms=timeout_ms,
         )
         return XhsApi(transport)
@@ -36,7 +38,7 @@ class XhsApiInteractionDriver:
         identity = api.read_identity()
         status = identity.get("login_status")
         if status in {"not_logged_in", "expired"}:
-            raise InteractionBrowserError("awaiting_human", "小红书原发布账号未登录或登录已失效")
+            raise InteractionBrowserError("awaiting_human", "小红书原发布账号未登录或登录已失效", auth_refreshable=True)
         if status != "normal":
             raise InteractionBrowserError("account_unverified", "小红书账号接口未返回有效身份")
         if identity.get("platform_account_id") != expected_uid:

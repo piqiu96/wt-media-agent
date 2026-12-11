@@ -18,15 +18,13 @@ from wt_media_agent.platforms.baidu.rules import (
     BaiduPublicationApiError,
     BaiduPublicationRateLimited,
     is_submission_id,
-    logininfo_url,
-    parse_baidu_creator_identity,
     parse_baidu_identity,
     read_public_work_id,
 )
 from wt_media_agent.platforms.core.api_client import BasePlatformApiClient, DirectHttpTransport, HttpTransport
-from wt_media_agent.platforms.core.errors import InteractionBrowserError, MetricsError, PlatformApiError
+from wt_media_agent.platforms.core.errors import InteractionBrowserError, MetricsError, PlatformApiError, ProfileHttpError
 from wt_media_agent.platforms.core.execution import AuthRequirement
-from wt_media_agent.platforms.core.errors import ProfileHttpError
+from wt_media_agent.runtime.constants import PLATFORM_COOKIE_DOMAINS, PlatformId
 
 logger = logging.getLogger(__name__)
 
@@ -47,28 +45,14 @@ BAIDU_API_ENDPOINTS = frozenset(
         ("baijiahao.baidu.com", COMMENT_REPLY_PATH),
         ("baijiahao.baidu.com", COMMENT_TOP_PATH),
         ("baijiahao.baidu.com", COMMENT_DELETE_PATH),
-        ("image.baidu.com", "/user/logininfo"),
     }
 )
-BAIDU_COOKIE_DOMAINS = frozenset({"baidu.com"})
+BAIDU_COOKIE_DOMAINS = frozenset(PLATFORM_COOKIE_DOMAINS[PlatformId.BAIDU])
 _BAIDU_AUTH_ERRNOS = frozenset({10000101, 10000105, 401, 403})
 
 
 def read_identity(fetch: Callable[[str], Mapping[str, Any]]) -> dict[str, object]:
-    """Read Baidu Passport identity over any supplied HTTP or browser transport."""
-    response = fetch(logininfo_url())
-    status, payload = response.get("status"), response.get("json")
-    if status == 401:
-        return parse_baidu_identity({"status": {"code": 1}})
-    if status == 429:
-        return {"login_status": "rate_limited", "platform_account_id": ""}
-    if status != 200 or not isinstance(payload, dict) or not {"status", "data"}.intersection(payload):
-        return {"login_status": "environment_error", "platform_account_id": ""}
-    return parse_baidu_identity(payload)
-
-
-def read_creator_identity(fetch: Callable[[str], Mapping[str, Any]]) -> dict[str, object]:
-    """Read Baijiahao creator profile via /builder/app/appinfo over any supplied transport."""
+    """Read Baijiahao creator identity via `/builder/app/appinfo` over any supplied transport."""
     response = fetch(APPINFO_URL)
     status, payload = response.get("status"), response.get("json")
     if status in (401, 403):
@@ -83,7 +67,7 @@ def read_creator_identity(fetch: Callable[[str], Mapping[str, Any]]) -> dict[str
         return {"login_status": "rate_limited", "platform_account_id": ""}
     if status != 200 or not isinstance(payload, dict):
         return {"login_status": "environment_error", "platform_account_id": ""}
-    return parse_baidu_creator_identity(payload)
+    return parse_baidu_identity(payload)
 
 
 def read_submission(fetch: Callable[[str], Mapping[str, Any]], submission_id: str) -> dict[str, Any]:
@@ -189,7 +173,11 @@ def _check_baidu_interaction_response(response: Mapping[str, Any], *, is_write: 
     status = response.get("status")
     body = response.get("json")
     if status in (401, 403) or (isinstance(status, int) and 300 <= status < 400):
-        raise InteractionBrowserError("awaiting_human", "百家号登录状态已失效或需要重新登录")
+        raise InteractionBrowserError(
+            "awaiting_human",
+            "百家号登录状态已失效或需要重新登录",
+            auth_refreshable=True,
+        )
     if status == 429:
         raise InteractionBrowserError("awaiting_human", "百家号触发访问频控，请稍后再试")
     if status != 200 or not isinstance(body, dict) or type(body.get("errno")) is not int:
@@ -200,7 +188,7 @@ def _check_baidu_interaction_response(response: Mapping[str, Any], *, is_write: 
     if errno == 0:
         return body
     if errno in _BAIDU_AUTH_ERRNOS:
-        raise InteractionBrowserError("awaiting_human", "百家号登录态失效，请重新登录")
+        raise InteractionBrowserError("awaiting_human", "百家号登录态失效，请重新登录", auth_refreshable=True)
     if is_write:
         raise InteractionBrowserError("platform_action_failed", f"百家号互动接口拒绝请求 (errno={errno})")
     raise InteractionBrowserError("page_not_ready", f"百家号评论接口读取失败 (errno={errno})")
@@ -220,15 +208,14 @@ def _baidu_row_matches_work(row: Mapping[str, Any], article_id: str, work_id: st
     row_nid = str(row.get("nid") or row.get("thread_id") or "").strip()
     if row_nid.startswith("sv_"):
         row_nid = row_nid[3:]
-    if row_article and article_id and row_article == article_id:
+    if article_id:
+        if row_article:
+            return row_article == article_id
+        if row_nid:
+            return row_nid == work_id
         return True
-    if row_nid and work_id and row_nid == work_id:
-        return True
-    # If the endpoint filtered server-side and omitted work ids on items, do not blindly match foreign rows
-    # when either field is present with a conflicting value.
-    if row_article or row_nid:
-        return False
-    return True
+    # Without server-side article_id filtering, require explicit nid == work_id match.
+    return bool(row_nid and work_id and row_nid == work_id)
 
 
 class BaiduApi(BasePlatformApiClient):
@@ -264,10 +251,7 @@ class BaiduApi(BasePlatformApiClient):
         return cls(transport)
 
     def read_identity(self) -> dict[str, object]:
-        return read_identity(self.transport.get_json)
-
-    def read_creator_identity(self) -> dict[str, object]:
-        return read_creator_identity(
+        return read_identity(
             lambda url: self.transport.get_json(url, headers={"Referer": CREATOR_HOME_REFERER})
         )
 
@@ -341,7 +325,7 @@ class BaiduApi(BasePlatformApiClient):
                     or (
                         isinstance(item.get("sub_reply_list"), list)
                         and any(
-                            str(sub.get("uid") or sub.get("app_id") or "") == owner_uid
+                            str(sub.get("app_id") or sub.get("uid") or "") == owner_uid
                             for sub in item["sub_reply_list"]
                             if isinstance(sub, Mapping)
                         )
@@ -458,9 +442,6 @@ class BaiduPublicationClient:
 
     def read_identity(self) -> dict[str, object]:
         return self._api.read_identity()
-
-    def read_creator_identity(self) -> dict[str, object]:
-        return self._api.read_creator_identity()
 
     def read_submission(self, submission_id: str) -> dict[str, Any]:
         return self._api.read_submission(submission_id)

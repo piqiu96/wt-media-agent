@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from pathlib import Path
 from typing import Callable
 
 from wt_media_agent.platforms.core.errors import DomSelectorBroken
+from wt_media_agent.runtime.fs import write_private_file
 
 
 @dataclass(frozen=True)
@@ -22,11 +22,20 @@ class SelectorSpec:
 class DomOperator:
     """Common Playwright DOM helper used exclusively inside platforms/<platform>/dom/."""
 
-    def __init__(self, page, *, platform: str, page_name: str, diagnostic_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        page,
+        *,
+        platform: str,
+        page_name: str,
+        diagnostic_path: Path | None = None,
+        timeout_ms: int = 15000,
+    ) -> None:
         self.page = page
         self.platform = platform
         self.page_name = page_name
         self.diagnostic_path = diagnostic_path
+        self.timeout_ms = timeout_ms
 
     def locate_unique(self, spec: SelectorSpec, *, visible: bool = False):
         """Resolve the first candidate matching exactly one element; raise DomSelectorBroken otherwise."""
@@ -38,6 +47,16 @@ class DomOperator:
             if count == 1 and (not visible or locator.is_visible()):
                 return locator
         raise DomSelectorBroken(self.platform, self.page_name, spec.name, matched_count=last_count)
+
+    def fill_unique(self, spec: SelectorSpec, text: str, *, visible: bool = False):
+        locator = self.locate_unique(spec, visible=visible)
+        locator.fill(text, timeout=self.timeout_ms)
+        return locator
+
+    def click_unique(self, spec: SelectorSpec, *, visible: bool = False):
+        locator = self.locate_unique(spec, visible=visible)
+        locator.click(timeout=self.timeout_ms)
+        return locator
 
     def locate_any(self, spec: SelectorSpec):
         """Return the first candidate with count >= 1, or the primary locator if none match yet."""
@@ -69,10 +88,7 @@ class DomOperator:
         try:
             data = self.page.screenshot(timeout=5000)
             destination = self.diagnostic_path.with_name(filename) if filename else self.diagnostic_path
-            descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, "wb") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(data)
+            write_private_file(destination, data)
             return destination
         except Exception:
             return None

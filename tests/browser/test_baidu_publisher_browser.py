@@ -460,8 +460,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         )
 
         context = self.page.context
-        context.route('https://image.baidu.com/user/logininfo?**', lambda route: route.fulfill(
-            content_type='application/json', body='{"data":{"user":{"user_id":6572476037}}}'))
+        context.route('https://baijiahao.baidu.com/builder/app/appinfo', lambda route: route.fulfill(
+            content_type='application/json', body='{"errno":0,"data":{"user":{"app_id":6572476037}}}'))
         before = len(context.pages)
         submission = '1882371730190912814'
         reader = BaiduPublicationChecker(browser_session_factory=lambda _: nullcontext(
@@ -484,8 +484,8 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
     def test_identity_recheck_reuses_active_browser_context_and_closes_own_tab(self):
         from wt_media_agent.platforms.baidu.identity import read_baidu_identity
         context = self.page.context
-        context.route('https://image.baidu.com/user/logininfo?**', lambda route: route.fulfill(
-            content_type='application/json', body='{"data":{"user":{"user_id":6572476037}}}'))
+        context.route('https://baijiahao.baidu.com/builder/app/appinfo', lambda route: route.fulfill(
+            content_type='application/json', body='{"errno":0,"data":{"user":{"app_id":6572476037}}}'))
         before = len(context.pages)
         self.assertEqual(read_baidu_identity(self.endpoint, browser_context=context),
                          {'login_status':'normal', 'platform_account_id':'6572476037'})

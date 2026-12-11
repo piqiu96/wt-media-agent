@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
-import os
 import re
 import shutil
 import time
@@ -20,6 +19,7 @@ from wt_media_agent.platforms.publish import (
     ManualPublishReceipt, PublicationScheduleUnavailable, PublishControl, PublishPayload, PublishReceipt, publication_field,
 )
 from wt_media_agent.runtime.constants import PublishMethod
+from wt_media_agent.runtime.fs import write_private_file
 
 
 logger = logging.getLogger('wt_media_agent.platforms.baidu.publisher')
@@ -129,10 +129,7 @@ class BrowserPublisher:
         try:
             data = self.page.screenshot(timeout=5000)
             destination = self._diagnostic_path.with_name(filename) if filename else self._diagnostic_path
-            descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, 'wb') as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(data)
+            write_private_file(destination, data)
             # Structural upload controls only: omit values, text, URLs and
             # file names. This distinguishes replaced/duplicate input nodes.
             controls = self.page.locator('input[type=file]').evaluate_all("""es => es.map(e => ({
@@ -151,10 +148,7 @@ class BrowserPublisher:
             details = {'file_inputs':controls,
                 'publish_menu':self.page.locator('#home-publish-btn').evaluate_all(menu_structure),
                 'video_entry':self.page.get_by_text('发布视频',exact=True).evaluate_all(menu_structure)}
-            descriptor = os.open(destination.with_suffix('.json'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, 'w') as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                json.dump(details,stream)
+            write_private_file(destination.with_suffix('.json'), json.dumps(details))
         except Exception as error:
             logger.info('baidu_publication_diagnostic outcome=failed error_type=%s', type(error).__name__)
 

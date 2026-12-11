@@ -8,11 +8,14 @@ from wt_media_agent.platforms.core.errors import InteractionBrowserError
 from wt_media_agent.platforms.core.interaction_base import BrowserInteractionBase
 from wt_media_agent.platforms.xhs.dom.selectors import XhsInteractionSelectors
 from wt_media_agent.platforms.xhs.identity import read_xhs_identity
-from wt_media_agent.platforms.xhs.rules import XhsApiError, note_url, read_note_id_from_url
+from wt_media_agent.platforms.xhs.rules import XhsApiError, is_note_id, is_xhs_id, note_url, read_note_id_from_url
 
 
 class XhsInteractionAdapter(BrowserInteractionBase):
     _identity_reader = staticmethod(read_xhs_identity)
+    _is_valid_work_id = staticmethod(is_note_id)
+    _is_valid_uid = staticmethod(is_xhs_id)
+    _is_valid_comment_id = staticmethod(is_xhs_id)
     _supported_actions = {"first_comment", "supplement_comment", "reply", "delete"}
     _login_hosts = set(XhsInteractionSelectors.LOGIN_HOSTS)
     _challenge = XhsInteractionSelectors.CHALLENGE

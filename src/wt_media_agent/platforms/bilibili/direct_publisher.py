@@ -7,7 +7,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from wt_media_agent.drivers.browser.protocol import BrowserFingerprint, EnvironmentConfigError, ProxyConfig
 from wt_media_agent.platforms.bilibili.rules import (
@@ -29,12 +29,15 @@ from wt_media_agent.platforms.publish import (
     PublishPayload,
     PublishReceipt,
 )
+from wt_media_agent.runtime.constants import PLATFORM_COOKIE_DOMAINS, PlatformId
 
 PREUPLOAD_URL = CREATOR_ORIGIN + "/preupload"
 COVER_UPLOAD_URL = CREATOR_ORIGIN + "/x/vu/web/cover/up"
 ADD_V3_URL = CREATOR_ORIGIN + ADD_PATH
 PARTITION_LIST_URL = CREATOR_ORIGIN + TYPE_PATH
 _DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024
+_ALLOWED_UPOS_HOST_SUFFIXES = (".bilivideo.com", ".hdslb.com", ".bilibili.com", ".acgvideo.com")
+_BILIBILI_COOKIE_DOMAINS = PLATFORM_COOKIE_DOMAINS[PlatformId.BILIBILI]
 
 
 def _cookie_map(raw_cookies: Any) -> list[dict[str, Any]]:
@@ -69,6 +72,47 @@ def _upos_filename(upos_uri: str) -> str:
     return leaf.rsplit(".", 1)[0] if "." in leaf else leaf
 
 
+def _validate_upos_upload_base(raw_endpoint: object, upos_uri: object) -> str:
+    raw = str(raw_endpoint or "").strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif raw and "://" not in raw:
+        raw = "https://" + raw
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not host
+        or not any(host.endswith(suffix) for suffix in _ALLOWED_UPOS_HOST_SUFFIXES)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise PublicationInputError("B站 UPOS 上传地址不合法")
+    uri = str(upos_uri or "")
+    if not uri.startswith("upos://"):
+        raise PublicationInputError("B站 UPOS 预上传参数不完整")
+    upos_path = uri.removeprefix("upos://").lstrip("/")
+    if not upos_path or ".." in upos_path or any(c in upos_path for c in "?# \r\n"):
+        raise PublicationInputError("B站 UPOS 预上传路径不合法")
+    return f"https://{host}/{upos_path}"
+
+
+def _resolve_statement_id(options: Mapping[str, Any]) -> int | None:
+    raw_id = options.get("statement_id")
+    if type(raw_id) is int:
+        return raw_id
+    statement = options.get("statement")
+    if statement == "内容无需标注":
+        return -1
+    if statement == "内容为转载":
+        return -2
+    return None
+
+
 class BilibiliDirectPublisher:
     """UPOS chunked DIRECT_API publisher for Bilibili (opt-in via PublishMethod.API)."""
 
@@ -91,7 +135,7 @@ class BilibiliDirectPublisher:
         session = self._session_factory(trust_env=False)
         for c in self.cookies:
             domain = str(c.get("domain", "")).lstrip(".")
-            if any(domain == root or domain.endswith("." + root) for root in ("bilibili.com", "biliapi.net", "biliapi.com")):
+            if any(domain == root or domain.endswith("." + root) for root in _BILIBILI_COOKIE_DOMAINS):
                 if c.get("name") and isinstance(c.get("value"), str):
                     session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path") or "/")
         return session
@@ -120,17 +164,55 @@ class BilibiliDirectPublisher:
             parsed = None
         return {"status": resp.status_code, "json": parsed}
 
+    def _upload_cover(self, session, cover_uri: str) -> str:
+        cover_resp = self._call(
+            session,
+            "POST",
+            COVER_UPLOAD_URL,
+            data={"cover": cover_uri, "csrf": self.csrf},
+            timeout=30,
+        )
+        try:
+            return cover_upload_url(cover_resp)
+        except ValueError as exc:
+            raise PublicationInputError(f"B站封面上传失败: {exc}") from None
+
     def publish(self, payload: PublishPayload, control: PublishControl) -> PublishReceipt:
         control.check_stopped()
-        options = payload.content.get("bilibili")
+        options = payload.content.get(PlatformId.BILIBILI)
         if not isinstance(options, Mapping):
             raise PublicationInputError("缺少 B 站投稿配置")
+        title = str(payload.content.get("title") or "").strip()
+        if not title:
+            raise PublicationInputError("B站投稿标题不能为空")
+        tags = [str(t).strip() for t in (options.get("tags") or ()) if str(t).strip()]
+        if not tags:
+            raise PublicationInputError("B站投稿至少需要一个标签")
+        try:
+            partition_id = int(options["partition_id"])
+            partition_name = str(options["partition_name"]).strip()
+        except (KeyError, TypeError, ValueError):
+            raise PublicationInputError("B站分区配置不完整") from None
+        if not partition_name:
+            raise PublicationInputError("B站分区配置不完整")
         video_path = Path(payload.video)
         if not video_path.is_file():
             raise PublicationInputError("待投稿视频文件不存在")
         total_size = video_path.stat().st_size
         if total_size <= 0:
             raise PublicationInputError("待投稿视频文件为空")
+        cover_uri = ""
+        if payload.cover is not None:
+            cover_path = Path(payload.cover)
+            if not cover_path.is_file():
+                raise PublicationInputError("B站封面文件不存在")
+            cover_uri = _encode_cover_data_uri(cover_path)
+        space_cover_uri = ""
+        if payload.space_cover is not None:
+            space_cover_path = Path(payload.space_cover)
+            if not space_cover_path.is_file():
+                raise PublicationInputError("B站4:3封面文件不存在")
+            space_cover_uri = _encode_cover_data_uri(space_cover_path)
 
         session = self._open_session()
         try:
@@ -148,7 +230,7 @@ class BilibiliDirectPublisher:
             if cat_resp.get("status") != 200 or cat_body.get("code") != 0 or not isinstance(cat_body.get("data"), dict):
                 raise PublicationInputError("B站分区目录暂时不可用")
             try:
-                matching_partition(cat_body["data"], int(options["partition_id"]), str(options["partition_name"]))
+                matching_partition(cat_body["data"], partition_id, partition_name)
             except (BilibiliPublicationError, KeyError, TypeError, ValueError) as exc:
                 raise PublicationInputError(str(exc)) from None
 
@@ -173,15 +255,13 @@ class BilibiliDirectPublisher:
             pre_body = pre.get("json") if isinstance(pre.get("json"), Mapping) else {}
             if pre.get("status") != 200 or pre_body.get("OK") != 1:
                 raise PublicationInputError("B站 UPOS 预上传申请失败")
-            endpoint = str(pre_body.get("endpoint") or "").lstrip("/")
             upos_uri = str(pre_body.get("upos_uri") or "")
             auth = str(pre_body.get("auth") or "")
             biz_id = pre_body.get("biz_id")
             chunk_size = int(pre_body.get("chunk_size") or _DEFAULT_CHUNK_SIZE)
-            if not endpoint or not upos_uri.startswith("upos://") or not auth or type(biz_id) is not int:
+            if not auth or type(biz_id) is not int or chunk_size <= 0:
                 raise PublicationInputError("B站 UPOS 预上传参数不完整")
-            upos_path = upos_uri.removeprefix("upos://")
-            upload_base = f"https://{endpoint}/{upos_path}"
+            upload_base = _validate_upos_upload_base(pre_body.get("endpoint"), upos_uri)
             upos_headers = {"X-Upos-Auth": auth}
 
             # 4. Initialize multipart upload
@@ -248,49 +328,34 @@ class BilibiliDirectPublisher:
             if end_resp.get("status") != 200 or end_body.get("OK") != 1:
                 raise PublicationInputError("B站 UPOS 合并分片失败")
 
-            # 7. Optional cover upload
+            # 7. Upload 16:9 cover and optional 4:3 space cover before submission barrier
             cover_url = ""
-            if payload.cover is not None and Path(payload.cover).is_file():
+            if cover_uri:
                 control.check_stopped()
-                cover_uri = _encode_cover_data_uri(Path(payload.cover))
-                cover_resp = self._call(
-                    session,
-                    "POST",
-                    COVER_UPLOAD_URL,
-                    data={"cover": cover_uri, "csrf": self.csrf},
-                    timeout=30,
-                )
-                try:
-                    cover_url = cover_upload_url(cover_resp)
-                except ValueError as exc:
-                    raise PublicationInputError(f"B站封面上传失败: {exc}") from None
-
-            # 8. Final authorized submission
-            control.check_stopped()
-            control.before_submit()
-            control.check_stopped()
+                cover_url = self._upload_cover(session, cover_uri)
+            space_cover_url = ""
+            if space_cover_uri:
+                control.check_stopped()
+                space_cover_url = self._upload_cover(session, space_cover_uri)
 
             copyright_val = (
                 2 if options.get("statement") == "内容为转载" else 1 if options.get("rights_reserved") else 3
             )
-            tags = [str(t).strip() for t in (options.get("tags") or ()) if str(t).strip()]
-            if not tags:
-                raise PublicationInputError("B站投稿至少需要一个标签")
             submit_body: dict[str, Any] = {
                 "copyright": copyright_val,
                 "videos": [
                     {
                         "filename": _upos_filename(upos_uri),
-                        "title": str(payload.content["title"]),
+                        "title": title,
                         "desc": "",
                         "cid": biz_id,
                     }
                 ],
                 "source": str(options.get("source") or ""),
-                "tid": int(options["partition_id"]),
-                "human_type2": int(options["partition_id"]),
+                "tid": partition_id,
+                "human_type2": partition_id,
                 "cover": cover_url,
-                "title": str(payload.content["title"]),
+                "title": title,
                 "tag": ",".join(tags),
                 "desc_format_id": 0,
                 "desc": str(payload.content.get("description") or ""),
@@ -299,6 +364,16 @@ class BilibiliDirectPublisher:
                 "dtime": int(payload.scheduled_publish_at.timestamp()) if payload.scheduled_publish_at else 0,
                 "csrf": self.csrf,
             }
+            if space_cover_url:
+                submit_body["cover43"] = space_cover_url
+            statement_id = _resolve_statement_id(options)
+            if statement_id is not None:
+                submit_body["creation_statement"] = {"id": statement_id}
+
+            # 8. Final authorized submission (no input validation after before_submit barrier)
+            control.check_stopped()
+            control.before_submit()
+            control.check_stopped()
             try:
                 add_resp = self._call(
                     session,

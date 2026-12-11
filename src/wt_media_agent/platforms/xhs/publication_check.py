@@ -15,6 +15,7 @@ from wt_media_agent.platforms.publication_check import (
 )
 from wt_media_agent.platforms.xhs.api import XhsApi
 from wt_media_agent.platforms.xhs.rules import XHS_CREATOR_ORIGIN, XhsApiError, is_note_id, note_url
+from wt_media_agent.runtime.constants import PlatformId
 from wt_media_agent.services.browser.account_cookie import scoped
 
 
@@ -95,7 +96,7 @@ class XhsPublicationChecker:
                 if identity.get("login_status") != "normal" or identity.get("platform_account_id") != reference.platform_uid:
                     return self._blocked("小红书原账号登录状态或身份不匹配", "浏览器接口未确认原发布账号")
                 if control.load_session is not None:
-                    cookies = scoped(page.context.cookies(), "xhs")
+                    cookies = scoped(page.context.cookies(), PlatformId.XHS)
                     if cookies:
                         control.save_session(cookies)
                 return self._observe(reference, api.read_notes(page=0))

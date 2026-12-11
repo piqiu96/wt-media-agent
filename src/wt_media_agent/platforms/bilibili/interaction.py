@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from wt_media_agent.platforms.bilibili.api import BilibiliApi
+from wt_media_agent.platforms.bilibili.api import BILIBILI_COOKIE_DOMAINS, BilibiliApi
 from wt_media_agent.platforms.bilibili.dom.interaction_page import BilibiliInteractionAdapter
 from wt_media_agent.platforms.bilibili.rules import work_url
 from wt_media_agent.platforms.core.api_client import BrowserPageTransport
 from wt_media_agent.platforms.core.errors import InteractionBrowserError
 from wt_media_agent.platforms.core.execution import AuthRequirement
 from wt_media_agent.platforms.core.interaction_base import COMMENT_ACTIONS, is_decimal_id
+from wt_media_agent.runtime.constants import PlatformId
 
 _POSTS = {"first_comment", "supplement_comment", "reply"}
 _MODERATION = {"pin", "unpin", "delete"}
@@ -20,7 +21,7 @@ _SUPPORTED_API_ACTIONS = COMMENT_ACTIONS | {"like"}
 class BilibiliApiInteractionDriver:
     """Executes Bilibili comment sync and interaction actions over DIRECT_API or headless BROWSER_API."""
 
-    platform_id = "bilibili"
+    platform_id = PlatformId.BILIBILI
 
     def from_environment(self, environment: Mapping[str, Any], *, session_factory=None) -> BilibiliApi:
         return BilibiliApi.from_environment(
@@ -33,6 +34,7 @@ class BilibiliApiInteractionDriver:
         transport = BrowserPageTransport(
             page,
             default_headers={"Referer": "https://www.bilibili.com/", "Origin": "https://www.bilibili.com"},
+            cookie_domains=BILIBILI_COOKIE_DOMAINS,
             timeout_ms=timeout_ms,
         )
         return BilibiliApi(transport)
@@ -43,7 +45,7 @@ class BilibiliApiInteractionDriver:
         identity = api.read_identity()
         status = identity.get("login_status")
         if status in {"not_logged_in", "expired"}:
-            raise InteractionBrowserError("awaiting_human", "原发布账号未登录或登录已失效")
+            raise InteractionBrowserError("awaiting_human", "原发布账号未登录或登录已失效", auth_refreshable=True)
         if status != "normal":
             raise InteractionBrowserError("account_unverified", "B 站账号接口未返回有效身份")
         if identity.get("platform_account_id") != expected_uid:

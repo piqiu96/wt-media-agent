@@ -83,6 +83,7 @@ class AnonymousPoolProxyResolver(ProfileProxyResolver):
         pool_provider: Callable[[], Sequence[Mapping[str, Any]]],
         *,
         refresh_interval: float = 300.0,
+        error_retry_interval: float = 30.0,
         cooldown_seconds: float = 180.0,
         reject_direct_for_account: bool = False,
         clock: Callable[[], float] = time.monotonic,
@@ -90,10 +91,12 @@ class AnonymousPoolProxyResolver(ProfileProxyResolver):
         super().__init__(reject_direct_for_account=reject_direct_for_account)
         self._pool_provider = pool_provider
         self._refresh_interval = refresh_interval
+        self._error_retry_interval = error_retry_interval
         self._cooldown_seconds = cooldown_seconds
         self._clock = clock
         self._lock = threading.Lock()
         self._pool: list[str] = []
+        self._initialized = False
         self._expires_at = 0.0
         self._cursor = 0
         self._cooldown_until: dict[str, float] = {}
@@ -105,14 +108,14 @@ class AnonymousPoolProxyResolver(ProfileProxyResolver):
         with self._lock:
             self._cooldown_until[proxy_url] = self._clock() + self._cooldown_seconds
 
-    def _refresh_locked(self, now: float) -> None:
-        if now < self._expires_at and self._pool:
-            return
+    def _fetch_pool(self) -> tuple[list[str], bool]:
         urls: list[str] = []
+        failed = False
         try:
             raw_items = self._pool_provider() or ()
         except Exception:  # noqa: BLE001 - never fail an anonymous read when Cloud pool fetch is unavailable
             raw_items = ()
+            failed = True
         for item in raw_items:
             if not isinstance(item, Mapping):
                 continue
@@ -122,23 +125,34 @@ class AnonymousPoolProxyResolver(ProfileProxyResolver):
                 continue
             if proxy_url:
                 urls.append(proxy_url)
-        self._pool = urls
-        self._expires_at = now + self._refresh_interval
+        return urls, failed
+
+    def _pick_from_pool_locked(self, now: float) -> str | None:
+        if not self._pool:
+            return None
+        total = len(self._pool)
+        for offset in range(total):
+            idx = (self._cursor + offset) % total
+            candidate = self._pool[idx]
+            if now >= self._cooldown_until.get(candidate, 0.0):
+                self._cursor = (idx + 1) % total
+                return candidate
+        return None
 
     def _pick_anonymous(self) -> str | None:
         with self._lock:
             now = self._clock()
-            self._refresh_locked(now)
-            if not self._pool:
-                return None
-            total = len(self._pool)
-            for offset in range(total):
-                idx = (self._cursor + offset) % total
-                candidate = self._pool[idx]
-                if now >= self._cooldown_until.get(candidate, 0.0):
-                    self._cursor = (idx + 1) % total
-                    return candidate
-            return None
+            if self._initialized and now < self._expires_at:
+                return self._pick_from_pool_locked(now)
+        # Perform potentially blocking Cloud pool refresh outside self._lock.
+        urls, failed = self._fetch_pool()
+        with self._lock:
+            now = self._clock()
+            if not failed or not self._initialized:
+                self._pool = urls
+            self._initialized = True
+            self._expires_at = now + (self._error_retry_interval if failed else self._refresh_interval)
+            return self._pick_from_pool_locked(now)
 
     def resolve(
         self,

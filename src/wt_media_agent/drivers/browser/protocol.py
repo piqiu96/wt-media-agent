@@ -6,8 +6,24 @@ from dataclasses import dataclass
 from enum import StrEnum
 import json
 import re
+import sys
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 from urllib.parse import quote
+
+
+def default_chrome_user_agent(platform_name: str | None = None) -> str:
+    """Return a Chromium User-Agent string matching the target operating system."""
+    target = (platform_name or sys.platform).lower()
+    if target.startswith("win"):
+        os_token = "Windows NT 10.0; Win64; x64"
+    elif target == "darwin":
+        os_token = "Macintosh; Intel Mac OS X 10_15_7"
+    else:
+        os_token = "X11; Linux x86_64"
+    return (
+        f"Mozilla/5.0 ({os_token}) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
 
 
 class DriverType(StrEnum):

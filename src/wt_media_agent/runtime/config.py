@@ -251,6 +251,7 @@ _SPEC: tuple[Field, ...] = (
     Field("bitbrowser_create_timeout_seconds", "bitbrowser.create_timeout_seconds", ("WT_MEDIA_BITBROWSER_CREATE_TIMEOUT_SECONDS",), None, _as_optional_float),
     Field("bitbrowser_mutation_timeout_seconds", "bitbrowser.mutation_timeout_seconds", ("WT_MEDIA_BITBROWSER_MUTATION_TIMEOUT_SECONDS",), None, _as_optional_float),
     Field("browser_driver", "browser.driver", ("WT_MEDIA_BROWSER_DRIVER",), "bitbrowser", _as_browser_driver),
+    Field("browser_executable_path", "browser.executable_path", ("WT_MEDIA_BROWSER_EXECUTABLE",), "", _as_str),
     Field("agent_id", "agent.id", ("WT_MEDIA_AGENT_ID",), "local-agent-dev", _as_str),
     Field("data_dir", "agent.data_dir", ("WT_MEDIA_AGENT_DATA_DIR",), "", _as_str),
     # The compatibility switch for the surviving file-transfer loop. Off by
@@ -319,6 +320,7 @@ class AgentConfig:
     publication_automatic_slots: int = DEFAULT_PUBLICATION_AUTOMATIC_SLOTS
     publication_window_slots: int = DEFAULT_PUBLICATION_WINDOW_SLOTS
     browser_driver: str = "bitbrowser"
+    browser_executable_path: str = ""
 
     @property
     def local_api_address(self) -> str:
@@ -496,6 +498,16 @@ def load_config(
         values["log_file"] = paths.default_log_file
 
     return AgentConfig(**values, paths=paths)  # type: ignore[arg-type]
+
+
+def default_browser_search_roots(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Return OS program directories used to discover local Chromium binaries."""
+    environment = os.environ if env is None else env
+    return tuple(
+        root
+        for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+        if (root := str(environment.get(key, "")).strip())
+    )
 
 
 _cached: AgentConfig | None = None

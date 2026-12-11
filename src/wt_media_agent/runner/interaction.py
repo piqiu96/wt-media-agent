@@ -430,7 +430,11 @@ class InteractionLoop:
         try:
             snapshot = comment_snapshot(driver.read_comments(api, claim))
         except Exception as error:
-            if reraise_fallback and getattr(error, 'code', None) in {'awaiting_human', 'page_not_ready'}:
+            code = getattr(error, 'code', None)
+            if reraise_fallback and (
+                code == 'page_not_ready'
+                or (code == 'awaiting_human' and getattr(error, 'auth_refreshable', False) is True)
+            ):
                 raise _BrowserApiFallback() from error
             lease.finish('failed', self._error_code(error, 'invalid_response'))
             return
@@ -464,8 +468,9 @@ class InteractionLoop:
                 receipt = driver.execute_action(api, claim, **arguments)
             except Exception as error:
                 if self._human_required(error):
-                    if allow_fallback:
-                        # Clear intent only because the error was explicitly non-uncertain (pre-write/auth/risk rejection).
+                    if allow_fallback and getattr(error, 'auth_refreshable', False) is True:
+                        # Only pre-write/auth-expiry errors may refresh session via headless BROWSER_API.
+                        # Risk/rate-limit/duplicate codes MUST halt immediately without retrying the write.
                         lease.save(intent=None)
                         return True
                     self._park_human(lease)

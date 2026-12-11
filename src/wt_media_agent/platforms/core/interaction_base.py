@@ -46,11 +46,23 @@ class BrowserInteractionBase:
         self._page = None
         self._uncertain_page = None
 
+    @staticmethod
+    def _is_valid_work_id(value) -> bool:
+        return is_decimal_id(value)
+
+    @staticmethod
+    def _is_valid_uid(value) -> bool:
+        return is_decimal_id(value)
+
+    @staticmethod
+    def _is_valid_comment_id(value) -> bool:
+        return is_decimal_id(value)
+
     def open_work(self, page, *, work_url, platform_work_id, platform_account_uid):
         self._page = None
         if page is self._uncertain_page:
             raise InteractionBrowserError("result_uncertain", "原互动现场有待核实的操作回执")
-        if not is_decimal_id(platform_work_id) or not is_decimal_id(platform_account_uid):
+        if not self._is_valid_work_id(platform_work_id) or not self._is_valid_uid(platform_account_uid):
             raise InteractionBrowserError("invalid_target", "作品 ID 或原作者 UID 无效")
         target = self._navigation_url(work_url, platform_work_id)
         with self._scene_errors(page):
@@ -254,13 +266,13 @@ class BrowserInteractionBase:
         complete = snapshot["complete"]
         for row in snapshot["comments"]:
             comment_id = row["id"]
-            if not row["visible"] or not row["direct"] or not is_decimal_id(comment_id) or comment_id in comment_ids:
+            if not row["visible"] or not row["direct"] or not self._is_valid_comment_id(comment_id) or comment_id in comment_ids:
                 raise InteractionBrowserError("ambiguous_target", "评论列表的目标 ID 不能唯一核实")
             comment_ids.add(comment_id)
             complete = complete and row["repliesComplete"]
             if self._uid in row["replyAuthors"]:
                 reply_status = "replied"
-            elif row["repliesComplete"] and all(is_decimal_id(uid) for uid in row["replyAuthors"]):
+            elif row["repliesComplete"] and all(self._is_valid_uid(uid) for uid in row["replyAuthors"]):
                 reply_status = "unreplied"
             else:
                 complete = False
@@ -370,7 +382,7 @@ class BrowserInteractionBase:
             new_id = ids[0]
             if new_id in old_receipts:
                 return None
-            if not is_decimal_id(new_id) or new_id in existing:
+            if not self._is_valid_comment_id(new_id) or new_id in existing:
                 raise InteractionBrowserError("ambiguous_target", "平台回执未确认新评论 ID")
             posted = self._row(surface, new_id)
             if posted.count() == 0:
@@ -442,7 +454,7 @@ class BrowserInteractionBase:
         elif content is not None:
             raise InteractionBrowserError("invalid_target", "当前操作不能携带评论正文")
         if action in _MODERATION or action == "reply":
-            if not is_decimal_id(target_comment_id):
+            if not self._is_valid_comment_id(target_comment_id):
                 raise InteractionBrowserError("invalid_target", "需要唯一有效的平台评论 ID")
         elif target_comment_id is not None:
             raise InteractionBrowserError("invalid_target", "当前操作不接受评论目标")

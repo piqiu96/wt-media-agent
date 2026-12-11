@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import time
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
-BAIDU_LOGIN_HOST = "https://image.baidu.com"
-LOGININFO_URL_TEMPLATE = BAIDU_LOGIN_HOST + "/user/logininfo?time={time_ms}&src=pc&page=index"
 AVATAR_BASE_URL = "https://himg.bdimg.com/sys/portraitn/item/"
 
 BAIJIAHAO_ORIGIN = "https://baijiahao.baidu.com"
@@ -24,20 +21,6 @@ class BaiduPublicationApiError(RuntimeError):
 
 class BaiduPublicationRateLimited(BaiduPublicationApiError):
     """A platform rate limit does not invalidate a previously verified session."""
-
-
-def logininfo_url() -> str:
-    return LOGININFO_URL_TEMPLATE.format(time_ms=int(time.time() * 1000))
-
-
-def is_logininfo_url(raw: str) -> bool:
-    parsed = urlsplit(raw)
-    return (
-        parsed.scheme == "https"
-        and parsed.netloc == "image.baidu.com"
-        and parsed.path == "/user/logininfo"
-        and not parsed.fragment
-    )
 
 
 def is_appinfo_url(raw: str) -> bool:
@@ -58,41 +41,7 @@ def _valid_decimal_id(value: object) -> str:
 
 
 def parse_baidu_identity(payload: object) -> dict[str, object]:
-    """Normalize Baidu Passport logininfo shapes without accepting stale UIDs."""
-    payload = payload if isinstance(payload, dict) else {}
-    status = payload.get("status")
-    if isinstance(status, dict) and status.get("code", 0) != 0:
-        return {
-            "platform_account_id": "",
-            "name": "",
-            "avatar_url": "",
-            "login_status": "expired",
-            "message": "百度登录校验失败",
-        }
-    data = payload.get("data")
-    user = data.get("user") if isinstance(data, dict) else None
-    user = user if isinstance(user, dict) else {}
-    uid = _valid_decimal_id(user.get("user_id"))
-    if not uid:
-        return {
-            "platform_account_id": "",
-            "name": "",
-            "avatar_url": "",
-            "login_status": "not_logged_in",
-            "message": "未读取到百度账号UID",
-        }
-    portrait = str(user.get("portrait") or "").strip()
-    return {
-        "platform_account_id": uid,
-        "name": str(user.get("user_name") or "").strip(),
-        "avatar_url": AVATAR_BASE_URL + portrait if portrait else "",
-        "login_status": "normal",
-        "message": "已读取到百度账号信息",
-    }
-
-
-def parse_baidu_creator_identity(payload: object) -> dict[str, object]:
-    """Parse Baijiahao creator `appinfo` response; keep legacy Passport UID when present."""
+    """Parse Baijiahao creator `/builder/app/appinfo` response; `app_id` is the sole canonical ID."""
     if not isinstance(payload, dict):
         return {
             "platform_account_id": "",
@@ -131,22 +80,13 @@ def parse_baidu_creator_identity(payload: object) -> dict[str, object]:
         }
     user = data.get("user") if isinstance(data.get("user"), dict) else data
     creator_id = _valid_decimal_id(user.get("app_id") or data.get("app_id"))
-    legacy_uid = _valid_decimal_id(
-        user.get("userid")
-        or user.get("user_id")
-        or user.get("uid")
-        or data.get("userid")
-        or data.get("user_id")
-        or data.get("uid")
-    )
-    primary_id = creator_id or legacy_uid
-    if not primary_id:
+    if not creator_id:
         return {
             "platform_account_id": "",
             "name": "",
             "avatar_url": "",
             "login_status": "not_logged_in",
-            "message": "未读取到百家号创作者ID",
+            "message": "未读取到百家号创作者ID(app_id)",
         }
     name = str(user.get("name") or user.get("nickname") or user.get("user_name") or "").strip()
     avatar = str(user.get("avatar") or user.get("avatar_url") or "").strip()
@@ -156,29 +96,16 @@ def parse_baidu_creator_identity(payload: object) -> dict[str, object]:
         portrait = str(user.get("portrait") or "").strip()
         avatar = AVATAR_BASE_URL + portrait if portrait else ""
     result: dict[str, object] = {
-        "platform_account_id": primary_id,
+        "platform_account_id": creator_id,
         "name": name,
         "avatar_url": avatar,
         "login_status": "normal",
         "message": "已读取到百家号创作者信息",
     }
-    if legacy_uid:
-        result["legacy_uid"] = legacy_uid
-    if creator_id:
-        result["creator_app_id"] = creator_id
     creator_status = str(user.get("status") or "").strip()
     if creator_status:
         result["creator_status"] = creator_status
     return result
-
-
-def matches_baidu_account(identity: object, expected_uid: str) -> bool:
-    """Match either primary creator app_id or redundant legacy Passport userid."""
-    if not isinstance(identity, dict) or not expected_uid:
-        return False
-    primary = str(identity.get("platform_account_id") or "")
-    legacy = str(identity.get("legacy_uid") or "")
-    return expected_uid == primary or (bool(legacy) and expected_uid == legacy)
 
 
 def is_submission_id(value: object) -> bool:

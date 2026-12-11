@@ -11,6 +11,7 @@ from wt_media_agent.platforms.core.dom_operator import DomOperator
 from wt_media_agent.platforms.publish import PublicationInputError
 from wt_media_agent.platforms.xhs.dom.selectors import XhsPublishSelectors
 from wt_media_agent.platforms.xhs.rules import PUBLISH_EDITOR_URL, is_note_id
+from wt_media_agent.runtime.constants import PlatformId
 
 
 class XhsPublishPage:
@@ -46,7 +47,7 @@ class XhsPublishPage:
         if stopped():
             raise PublicationInputError("publication stopped")
         page.goto(PUBLISH_EDITOR_URL, wait_until="domcontentloaded", timeout=30000)
-        op = DomOperator(page, platform="xhs", page_name="publish", timeout_ms=self.timeout_ms)
+        op = DomOperator(page, platform=PlatformId.XHS, page_name="publish", timeout_ms=self.timeout_ms)
         video_input = op.locate_unique(XhsPublishSelectors.VIDEO_INPUT)
         video_input.set_input_files(str(Path(payload.video)))
         title = str(payload.content.get("title") or "").strip()
@@ -62,7 +63,7 @@ class XhsPublishPage:
         if self._submitted or self._page is None:
             raise PublicationInputError("Xiaohongshu publish cannot be repeated")
         self._submitted = True
-        op = DomOperator(self._page, platform="xhs", page_name="publish", timeout_ms=self.timeout_ms)
+        op = DomOperator(self._page, platform=PlatformId.XHS, page_name="publish", timeout_ms=self.timeout_ms)
         op.click_unique(XhsPublishSelectors.SUBMIT_BUTTON)
 
     def read_receipt(self) -> dict[str, str]:

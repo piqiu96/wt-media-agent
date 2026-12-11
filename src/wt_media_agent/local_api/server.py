@@ -51,9 +51,6 @@ from wt_media_agent.clients.cloud.errors import (
     StaleAttemptError,
 )
 from wt_media_agent.platforms import registry as platform_registry
-from wt_media_agent.platforms.baidu import identity as baidu_identity
-from wt_media_agent.platforms.bilibili import identity as bilibili_identity
-from wt_media_agent.platforms.xhs import identity as xhs_identity
 from wt_media_agent.services.browser import cookies as browser_cookies
 from wt_media_agent.services.browser import account_cookie
 from wt_media_agent.drivers.browser.session import ProfileReadSession, ProfileWindowOccupied
@@ -676,14 +673,7 @@ class LocalApiServer:
                                          protect_owned=True, headless=True)
             with session.browser() as devtools:
                 cookies = browser_cookies.read_account_cookies(self.bitbrowser, profile_id, devtools)
-                if platform == "bilibili":
-                    result = bilibili_identity.identify_bilibili(cookies, bilibili_identity.fetch_nav_via_cdp(devtools))
-                elif platform == "baidu":
-                    result = baidu_identity.identify_baidu(cookies, devtools=devtools)
-                elif platform == "xhs":
-                    result = xhs_identity.identify_xhs(cookies, devtools=devtools)
-                else:
-                    result = platform_registry.identify_platform_account(platform, cookies)
+                result = platform_registry.identify_via_cdp(platform, cookies, devtools)
             if not session.untouched and not session.closed:
                 raise BitBrowserResponseError("无法确认账号检查窗口已关闭")
         except ProfileWindowOccupied:
@@ -699,13 +689,9 @@ class LocalApiServer:
             return 502, {"error": {"code": "account_check_live_read_failed", "message": str(exc)}}
         if result.get("login_status") == "environment_error":
             return 502, {"error": {"code": "account_check_platform_unavailable", "message": result.get("message", "平台检查暂不可用")}}
-        if expected_id and result.get("platform_account_id"):
-            matched = result["platform_account_id"] == expected_id or (
-                platform == "baidu" and str(result.get("legacy_uid") or "") == expected_id
-            )
-            if not matched:
-                result["login_status"] = "account_mismatch"
-                result["message"] = "当前窗口登录账号与媒体账号台账不一致"
+        if expected_id and result.get("platform_account_id") and result["platform_account_id"] != expected_id:
+            result["login_status"] = "account_mismatch"
+            result["message"] = "当前窗口登录账号与媒体账号台账不一致"
         result["check_items"] = _build_account_check_items(result, bool(expected_id))
         if account_id and not authorized():
             return 409, {'error': {'code': 'account_check_scope_unconfirmed', 'message': '账号检查操作已变更，请重新检查'}}
@@ -731,13 +717,7 @@ class LocalApiServer:
         def identify(platform, cookies, endpoint):
             if not cookies:
                 return {"login_status": "not_logged_in", "platform_account_id": "", "name": "", "avatar_url": "", "message": "窗口暂无此平台登录信息"}
-            if platform == "bilibili":
-                return bilibili_identity.identify_bilibili(cookies, bilibili_identity.fetch_nav_via_cdp(endpoint))
-            if platform == "baidu":
-                return baidu_identity.identify_baidu(cookies, devtools=endpoint)
-            if platform == "xhs":
-                return xhs_identity.identify_xhs(cookies, devtools=endpoint)
-            return platform_registry.identify_platform_account(platform, cookies)
+            return platform_registry.identify_via_cdp(platform, cookies, endpoint)
         try:
             return 200, {"data": account_cookie.execute(self.bitbrowser, stage, body, identify)}
         except (ValueError, TypeError):

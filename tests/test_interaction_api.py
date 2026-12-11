@@ -178,12 +178,13 @@ class BilibiliInteractionApiTests(unittest.TestCase):
         self.assertEqual(api.like_work("281"), {})  # 65006 is idempotent
         self.assertEqual(transport.posts[0][1]["csrf"], "csrf-token-1")
 
-        # Missing bili_jct -> awaiting_human (not uncertain, pre-write guard)
+        # Missing bili_jct -> awaiting_human (not uncertain, pre-write guard, auth_refreshable=True)
         no_csrf = BilibiliApi(FakeTransport(cookies={}))
         with self.assertRaises(InteractionBrowserError) as caught:
             no_csrf.like_work("281")
         self.assertEqual(caught.exception.code, "awaiting_human")
         self.assertFalse(caught.exception.result_uncertain)
+        self.assertTrue(caught.exception.auth_refreshable)
 
         # Transport error AFTER sending write -> result_uncertain
         broken = BilibiliApi(
@@ -197,7 +198,7 @@ class BilibiliInteractionApiTests(unittest.TestCase):
         self.assertEqual(caught2.exception.code, "result_uncertain")
         self.assertTrue(caught2.exception.result_uncertain)
 
-        # Risk code -412 -> awaiting_human
+        # Risk code -412 -> awaiting_human with auth_refreshable=False (MUST NOT retry)
         risk = BilibiliApi(
             FakeTransport(
                 cookies={"bili_jct": "csrf-token-1"},
@@ -208,6 +209,7 @@ class BilibiliInteractionApiTests(unittest.TestCase):
             risk.pin_comment("281", "777")
         self.assertEqual(caught3.exception.code, "awaiting_human")
         self.assertFalse(caught3.exception.result_uncertain)
+        self.assertFalse(caught3.exception.auth_refreshable)
 
 
 class BaiduInteractionApiTests(unittest.TestCase):
@@ -252,6 +254,26 @@ class BaiduInteractionApiTests(unittest.TestCase):
         self.assertEqual(snap["comments"][0]["platform_comment_id"], "5501")
         self.assertTrue(snap["comments"][0]["is_pinned"])
         self.assertEqual(snap["comments"][0]["commented_at"], "2026-12-10T12:00:00Z")
+
+        # When article_id is empty, rows without an explicit matching nid must NOT be matched.
+        unfiltered_api = BaiduApi(
+            FakeTransport(
+                get_handler=lambda _u, _h: {
+                    "status": 200,
+                    "json": {
+                        "errno": 0,
+                        "data": {
+                            "reply_list": [
+                                {"reply_id": "5601", "uname": "无归属", "content": "串作品", "create_time": "2026-12-10 20:00:00"},
+                                {"reply_id": "5602", "nid": "sv_8351506294205442839", "uname": "匹配", "content": "正确", "create_time": "2026-12-10 20:01:00"},
+                            ]
+                        },
+                    },
+                }
+            )
+        )
+        unfiltered = comment_snapshot(unfiltered_api.read_comments("", "8351506294205442839", "1817205987310897"))
+        self.assertEqual([c["platform_comment_id"] for c in unfiltered["comments"]], ["5602"])
 
     def test_baidu_write_actions_and_error_guards(self):
         transport = FakeTransport(
@@ -374,7 +396,7 @@ class ApiFirstInteractionLoopTests(unittest.TestCase):
         self.assertTrue(reported["complete"])
         self.assertTrue(reported["scene_closed"])
 
-    def test_interaction_direct_api_resumes_on_headless_browser_api_after_step_1_risk_control(self):
+    def test_interaction_direct_api_resumes_on_headless_browser_api_after_step_1_auth_expiry(self):
         snapshot = SimpleNamespace(cookies=[{"name": "SESSDATA", "value": "stale", "domain": ".bilibili.com"}])
         self.session_cache.load.return_value = snapshot
         self.cloud.claim_interaction.return_value = self._interaction_claim()
@@ -385,12 +407,12 @@ class ApiFirstInteractionLoopTests(unittest.TestCase):
         driver.from_environment.return_value = direct_api
         driver.from_page.return_value = browser_api
 
-        # Step 1 succeeds on DIRECT_API, step 2 hits -412 awaiting_human -> triggers headless BROWSER_API fallback
+        # Step 1 succeeds on DIRECT_API, step 2 hits auth_refreshable=True (e.g. -101/-111/missing CSRF) -> refreshes via headless BROWSER_API
         def execute(api, claim, **kwargs):
             if api is direct_api and kwargs["action"] == "first_comment":
                 return {"platform_comment_id": "734"}
             if api is direct_api and kwargs["action"] == "pin":
-                raise InteractionBrowserError("awaiting_human", "risk control")
+                raise InteractionBrowserError("awaiting_human", "csrf expired", auth_refreshable=True)
             if api is browser_api and kwargs["action"] == "pin":
                 self.assertEqual(kwargs["target_comment_id"], "734")
                 return {}
@@ -421,6 +443,47 @@ class ApiFirstInteractionLoopTests(unittest.TestCase):
         self.assertEqual(final_report["status"], "completed")
         self.assertTrue(final_report["scene_closed"])
         self.assertEqual(len(final_report["step_results"]), 2)
+
+    def test_interaction_direct_api_halts_immediately_on_risk_control_without_retrying(self):
+        snapshot = SimpleNamespace(cookies=[{"name": "SESSDATA", "value": "ok", "domain": ".bilibili.com"}])
+        self.session_cache.load.return_value = snapshot
+        self.cloud.claim_interaction.return_value = self._interaction_claim()
+
+        direct_api = Mock()
+        driver = Mock()
+        driver.from_environment.return_value = direct_api
+
+        # Step 1 succeeds on DIRECT_API, step 2 hits -412 risk control (auth_refreshable=False) -> MUST halt immediately
+        def execute(api, claim, **kwargs):
+            if api is direct_api and kwargs["action"] == "first_comment":
+                return {"platform_comment_id": "734"}
+            if api is direct_api and kwargs["action"] == "pin":
+                raise InteractionBrowserError("awaiting_human", "risk control", auth_refreshable=False)
+            raise AssertionError(f"unexpected retry call {api} {kwargs}")
+
+        driver.execute_action.side_effect = execute
+
+        loop = InteractionLoop(
+            self.cloud,
+            self.token,
+            self.bit,
+            self.profile_operations,
+            self.store,
+            lambda _p: Mock(),
+            browser_session_factory=self._browser,
+            session_cache=self.session_cache,
+            api_driver_factory=lambda _p: driver,
+        )
+        loop.tick(INTERACTION)
+
+        self.bit.open_profile_for_check.assert_not_called()
+        self.bit.open_profile_for_publication.assert_not_called()
+        self.session_cache.discard.assert_not_called()
+        final_report = self.cloud.report_interaction.call_args.args[-1]
+        self.assertEqual(final_report["status"], "awaiting_human")
+        self.assertEqual(final_report["failure_code"], "awaiting_human")
+        self.assertEqual(len(final_report["step_results"]), 1)
+        self.assertEqual(final_report["step_results"][0]["platform_comment_id"], "734")
 
     def test_interaction_uncertain_write_never_retries_or_falls_back(self):
         snapshot = SimpleNamespace(cookies=[{"name": "SESSDATA", "value": "ok", "domain": ".bilibili.com"}])

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from wt_media_agent.platforms.core.contracts import PlatformManifest
 from wt_media_agent.platforms.core.execution import ExecutionMode
+from wt_media_agent.runtime.constants import PLATFORM_COOKIE_DOMAINS, PlatformId
 
 XHS_MANIFEST = PlatformManifest(
-    platform_id="xhs",
-    cookie_domains=("xiaohongshu.com", "xhscdn.com"),
+    platform_id=PlatformId.XHS,
+    cookie_domains=PLATFORM_COOKIE_DOMAINS[PlatformId.XHS],
     login_url="https://creator.xiaohongshu.com/",
     supported_actions=frozenset({"first_comment", "supplement_comment", "reply", "delete"}),
     default_modes={

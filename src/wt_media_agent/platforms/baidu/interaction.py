@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from wt_media_agent.platforms.baidu.api import BaiduApi, COMMENT_REFERER
+from wt_media_agent.platforms.baidu.api import BAIDU_COOKIE_DOMAINS, BaiduApi, COMMENT_REFERER
 from wt_media_agent.platforms.baidu.dom.interaction_page import BaiduInteractionAdapter
-from wt_media_agent.platforms.baidu.identity import verify_baidu_owner
 from wt_media_agent.platforms.baidu.rules import BAIJIAHAO_ORIGIN
 from wt_media_agent.platforms.core.api_client import BrowserPageTransport
 from wt_media_agent.platforms.core.errors import InteractionBrowserError
 from wt_media_agent.platforms.core.interaction_base import COMMENT_ACTIONS, is_decimal_id
+from wt_media_agent.runtime.constants import PlatformId
 
 _POSTS = {"first_comment", "supplement_comment", "reply"}
 _MODERATION = {"pin", "unpin", "delete"}
@@ -19,7 +19,7 @@ _MODERATION = {"pin", "unpin", "delete"}
 class BaiduApiInteractionDriver:
     """Executes Baijiahao comment sync and interaction actions over DIRECT_API or headless BROWSER_API."""
 
-    platform_id = "baidu"
+    platform_id = PlatformId.BAIDU
 
     def from_environment(self, environment: Mapping[str, Any], *, session_factory=None) -> BaiduApi:
         return BaiduApi.from_environment(environment, session_factory=session_factory)
@@ -28,6 +28,7 @@ class BaiduApiInteractionDriver:
         transport = BrowserPageTransport(
             page,
             default_headers={"Referer": COMMENT_REFERER, "Origin": BAIJIAHAO_ORIGIN},
+            cookie_domains=BAIDU_COOKIE_DOMAINS,
             timeout_ms=timeout_ms,
         )
         return BaiduApi(transport)
@@ -38,10 +39,10 @@ class BaiduApiInteractionDriver:
         identity = api.read_identity()
         status = identity.get("login_status")
         if status in {"not_logged_in", "expired"}:
-            raise InteractionBrowserError("awaiting_human", "原发布账号未登录或登录已失效")
+            raise InteractionBrowserError("awaiting_human", "原发布账号未登录或登录已失效", auth_refreshable=True)
         if status != "normal":
-            raise InteractionBrowserError("account_unverified", "百度账号接口未返回有效身份")
-        if not verify_baidu_owner(identity, expected_uid, creator_fetcher=api.read_creator_identity):
+            raise InteractionBrowserError("account_unverified", "百家号创作者账号接口未返回有效身份")
+        if identity.get("platform_account_id") != expected_uid:
             raise InteractionBrowserError("account_mismatch", "当前账号与原发布账号不一致")
 
     def read_comments(self, api: BaiduApi, claim: Mapping[str, Any]) -> dict[str, Any]:

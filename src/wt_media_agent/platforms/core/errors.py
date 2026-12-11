@@ -66,10 +66,11 @@ class MetricsError(ValueError):
 class InteractionBrowserError(RuntimeError):
     """Structured error for platform interaction scenes."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, auth_refreshable: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.result_uncertain = code == "result_uncertain"
+        self.auth_refreshable = auth_refreshable
 
 
 class DomSelectorBroken(PlatformError):

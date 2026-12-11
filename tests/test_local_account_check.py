@@ -161,7 +161,7 @@ class LocalAccountCheckTests(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertEqual(payload["error"]["code"], "account_check_platform_unavailable")
 
-    def test_baidu_identifies_via_creator_appinfo_with_legacy_uid(self) -> None:
+    def test_baidu_identifies_via_creator_appinfo_only(self) -> None:
         server = LocalApiServer(LocalAgentState(), bitbrowser=CookieClient([{"name": "BDUSS", "value": "real-bduss"}]))
         self.live.return_value = [{"name": "BDUSS", "value": "real-bduss"}]
         appinfo_resp = {
@@ -183,34 +183,24 @@ class LocalAccountCheckTests(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(payload["data"]["platform_account_id"], "1847291038471234")
-        self.assertEqual(payload["data"]["legacy_uid"], "6572476037")
+        self.assertNotIn("legacy_uid", payload["data"])
         self.assertEqual(payload["data"]["name"], "阿邱科技")
         self.assertEqual(payload["data"]["avatar_url"], "https://pic.rmb.bdstatic.com/creator.jpg")
         self.assertEqual(payload["data"]["login_status"], "normal")
         cdp_fetch.assert_called_once()
 
-    def test_baidu_identifies_via_logininfo_fallback_when_appinfo_unavailable(self) -> None:
-        logininfo_resp = {
-            "status": 200,
-            "json": {
-                "status": {"code": 0, "msg": ""},
-                "data": {"user": {"user_id": 6572476037, "user_name": "你阿邱爷", "portrait": "abc123", "is_login": 1}},
-            },
-        }
+    def test_baidu_appinfo_unavailable_returns_502_without_logininfo_fallback(self) -> None:
         server = LocalApiServer(LocalAgentState(), bitbrowser=CookieClient([{"name": "BDUSS", "value": "real-bduss"}]))
-
         self.live.return_value = [{"name": "BDUSS", "value": "real-bduss"}]
         with mock.patch(
             "wt_media_agent.platforms.baidu.identity.cdp.eval_fetch_json",
-            side_effect=[{"status": 500, "json": None}, logininfo_resp],
-        ):
+            return_value={"status": 500, "json": None},
+        ) as cdp_fetch:
             status, payload = server.account_check_response({"profile_id": "profile-1", "platform": "baidu"})
 
-        self.assertEqual(status, 200)
-        self.assertEqual(payload["data"]["platform_account_id"], "6572476037")
-        self.assertEqual(payload["data"]["name"], "你阿邱爷")
-        self.assertEqual(payload["data"]["login_status"], "normal")
-        self.assertIn("avatar_url", payload["data"])
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["error"]["code"], "account_check_platform_unavailable")
+        cdp_fetch.assert_called_once()
 
     def test_baidu_without_bduss_is_not_logged_in(self) -> None:
         server = LocalApiServer(LocalAgentState(), bitbrowser=CookieClient([{"name": "PSTM", "value": "17"}]))

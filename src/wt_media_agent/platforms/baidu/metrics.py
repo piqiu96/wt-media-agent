@@ -12,19 +12,15 @@ from wt_media_agent.platforms.baidu.api import (
     read_metrics_row,
     read_submission,
 )
-from wt_media_agent.platforms.baidu.identity import (
-    read_baidu_creator_identity_in_page,
-    read_baidu_identity,
-    verify_baidu_owner,
-)
+from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.baidu.rules import (
     BaiduPublicationApiError,
     BaiduPublicationRateLimited,
     CREATOR_REFERER,
 )
-from wt_media_agent.platforms.core.errors import MetricsError
+from wt_media_agent.platforms.core.errors import MetricsError, ProfileHttpError
+from wt_media_agent.runtime.constants import PlatformId
 from wt_media_agent.services.browser.account_cookie import scoped
-from wt_media_agent.platforms.core.errors import ProfileHttpError
 
 _CREATOR_REFERER = CREATOR_REFERER
 _COUNTERS = {
@@ -69,7 +65,7 @@ class BaiduMetricsCollector:
         profile_id = claim.get("bit_profile_id")
         if not user or not account_id or not profile_id:
             return None
-        return self.session_cache.scope(user, "baidu", str(account_id), str(profile_id))
+        return self.session_cache.scope(user, PlatformId.BAIDU, str(account_id), str(profile_id))
 
     def _read_direct_api(
         self,
@@ -97,7 +93,7 @@ class BaiduMetricsCollector:
                 raise _DirectFallbackRequired("session expired")
             if status != "normal":
                 raise _DirectFallbackRequired("identity unavailable")
-            if not verify_baidu_owner(identity, claim["platform_account_uid"], creator_fetcher=getattr(client, "read_creator_identity", None)):
+            if identity.get("platform_account_id") != claim["platform_account_uid"]:
                 self.session_cache.discard(scope)
                 raise _DirectFallbackRequired("identity mismatch")
             self.session_cache.verify(scope, snapshot)
@@ -107,6 +103,10 @@ class BaiduMetricsCollector:
                 require_current()
                 response = client.session.get_json(url)
                 require_current()
+                http_status = response.get("status")
+                if http_status in (401, 403) or (isinstance(http_status, int) and 300 <= http_status < 400):
+                    self.session_cache.discard(scope)
+                    raise _DirectFallbackRequired("direct session rejected")
                 return _checked_response(url, response, claim["platform_submission_id"])
 
             return _extract_counts(fetch, claim)
@@ -127,21 +127,21 @@ class BaiduMetricsCollector:
                 raise MetricsError("invalid_response")
 
         scope = self._session_scope(claim)
-        # 1. Window-free DIRECT_API first when a cached session exists (never opens a browser window).
-        if scope is not None:
-            try:
-                require_current()
-                return self._read_direct_api(claim, scope, require_current)
-            except _DirectFallbackRequired:
-                pass
-            except MetricsError:
-                raise
-            except (OSError, RuntimeError):
-                pass
-
-        # 2. Fall back to headless BROWSER_API under the profile lock and refresh the session cache.
         try:
             with self.profile_operations.acquire(profile_id):
+                # 1. Window-free DIRECT_API first when a cached session exists (never opens a browser window).
+                if scope is not None:
+                    try:
+                        require_current()
+                        return self._read_direct_api(claim, scope, require_current)
+                    except _DirectFallbackRequired:
+                        pass
+                    except MetricsError:
+                        raise
+                    except (OSError, RuntimeError):
+                        pass
+
+                # 2. Fall back to headless BROWSER_API under the same profile lock and refresh the session cache.
                 require_current()
                 matches = [p for p in self.bitbrowser.scan_profiles().profiles if p.bit_profile_id == profile_id]
                 if len(matches) != 1 or matches[0].main_user_id != claim["bit_main_user_id"]:
@@ -184,16 +184,11 @@ class BaiduMetricsCollector:
                     raise MetricsError("rate_limited")
                 if identity.get("login_status") != "normal":
                     raise MetricsError("profile_unavailable")
-                creator_fetcher = (
-                    (lambda: read_baidu_creator_identity_in_page(page, timeout_ms=_request_timeout(deadline, 15000)))
-                    if self.identity_reader is read_baidu_identity
-                    else None
-                )
-                if not verify_baidu_owner(identity, claim["platform_account_uid"], creator_fetcher=creator_fetcher):
+                if identity.get("platform_account_id") != claim["platform_account_uid"]:
                     raise MetricsError("identity_mismatch")
                 if scope is not None and self.session_cache is not None and current():
                     try:
-                        cookies = scoped(page.context.cookies(), "baidu")
+                        cookies = scoped(page.context.cookies(), PlatformId.BAIDU)
                         if cookies and current():
                             self.session_cache.save(scope, cookies)
                     except Exception:  # noqa: BLE001

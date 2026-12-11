@@ -10,6 +10,7 @@ from typing import Any, Callable, Mapping
 from wt_media_agent.platforms.bilibili.metrics import read_metrics
 from wt_media_agent.platforms.core.errors import MetricsError
 from wt_media_agent.runtime.agent_token import routing_user_id
+from wt_media_agent.runtime.constants import PlatformId
 
 logger = logging.getLogger(__name__)
 _READ_BUDGET_SECONDS = 65  # Cloud leases for 90 s. Reserve time to close and report.
@@ -42,9 +43,9 @@ class WorkMetricsLoop:
         if collectors is not None:
             self.collectors: dict[str, Callable[..., dict[str, int]]] = dict(collectors)
         else:
-            self.collectors = {"bilibili": _wrap_simple_collector(collect)}
+            self.collectors = {PlatformId.BILIBILI: _wrap_simple_collector(collect)}
             if baidu_collect is not None:
-                self.collectors["baidu"] = baidu_collect
+                self.collectors[PlatformId.BAIDU] = baidu_collect
         self.supported_platforms = list(self.collectors.keys())
         self.interval = interval
         self._stop = Event()
@@ -65,7 +66,7 @@ class WorkMetricsLoop:
         if not current():
             return
         body: dict[str, Any] = {key: claim[key] for key in ("lease_token", "platform_work_id", "platform_account_uid")}
-        platform = str(claim.get("platform", "bilibili"))
+        platform = str(claim.get("platform", PlatformId.BILIBILI))
         collector = self.collectors.get(platform)
         if collector is None:
             body["error"] = "unavailable"

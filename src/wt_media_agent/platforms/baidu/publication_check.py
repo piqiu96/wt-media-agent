@@ -15,14 +15,11 @@ from wt_media_agent.platforms.baidu.rules import (
     is_submission_id,
     observed_target,
 )
-from wt_media_agent.platforms.baidu.identity import (
-    read_baidu_creator_identity_in_page,
-    read_baidu_identity,
-    verify_baidu_owner,
-)
+from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.publication_check import (
     PublicationCheckControl, PublicationCheckError, PublicationReference, PublicWorkObservation,
 )
+from wt_media_agent.runtime.constants import PlatformId
 from wt_media_agent.services.browser.account_cookie import scoped
 from wt_media_agent.platforms.core.errors import ProfileHttpError
 from wt_media_agent.drivers.browser.session import BrowserSession
@@ -101,10 +98,10 @@ class BaiduPublicationChecker:
         return PublicWorkObservation('uncertain', '平台发布结果暂无法读取，请人工检验', basis,
                                      lookup_result='blocked')
 
-    def _verify_owner(self, reference, identity, *, creator_fetcher=None):
+    def _verify_owner(self, reference, identity):
         if identity.get('login_status') != 'normal':
             raise _BrowserReadRequired('identity')
-        if not verify_baidu_owner(identity, reference.platform_uid, creator_fetcher=creator_fetcher):
+        if identity.get('platform_account_id') != reference.platform_uid:
             return self._unavailable('当前登录账号与原投稿账号不一致')
         return None
 
@@ -121,11 +118,10 @@ class BaiduPublicationChecker:
         try:
             self._require_current(control.current)
             identity = client.read_identity()
-            creator_fetcher = getattr(client, 'read_creator_identity', None)
             if snapshot is not None:
                 status = identity.get('login_status')
                 if status in ('not_logged_in', 'expired') or (
-                    status == 'normal' and not verify_baidu_owner(identity, reference.platform_uid, creator_fetcher=creator_fetcher)
+                    status == 'normal' and identity.get('platform_account_id') != reference.platform_uid
                 ):
                     control.discard_session(snapshot)
                     raise _BrowserReadRequired('本机登录态失效或账号不匹配')
@@ -135,7 +131,7 @@ class BaiduPublicationChecker:
                     return self._unavailable(basis)
                 control.confirm_session(snapshot)
                 control.log('本机登录态校验通过，查询指定投稿')
-            blocked = self._verify_owner(reference, identity, creator_fetcher=creator_fetcher)
+            blocked = self._verify_owner(reference, identity)
             if blocked:
                 return blocked
             return self._observe(reference, client.read_submission, client.read_work_url, control.current, control.log)
@@ -149,15 +145,12 @@ class BaiduPublicationChecker:
                 self._require_current(current)
                 identity = (self.identity_reader(endpoint) if self.identity_reader else
                             read_baidu_identity(endpoint, browser_context=page.context))
-                creator_fetcher = (
-                    None if self.identity_reader else (lambda: read_baidu_creator_identity_in_page(page))
-                )
-                blocked = self._verify_owner(reference, identity, creator_fetcher=creator_fetcher)
+                blocked = self._verify_owner(reference, identity)
                 if blocked:
                     return blocked
                 if control.load_session is not None:
                     try:
-                        cookies = scoped(page.context.cookies(), 'baidu')
+                        cookies = scoped(page.context.cookies(), PlatformId.BAIDU)
                         if cookies and current():
                             control.save_session(cookies)
                     except Exception as error:

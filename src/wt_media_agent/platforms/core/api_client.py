@@ -9,16 +9,17 @@ import time
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import urlsplit
 
-from wt_media_agent.drivers.browser.protocol import BrowserFingerprint, EnvironmentConfigError
+from wt_media_agent.drivers.browser.protocol import (
+    BrowserFingerprint,
+    EnvironmentConfigError,
+    default_chrome_user_agent,
+)
 from wt_media_agent.platforms.core.errors import PlatformApiError, PlatformRateLimitedError
 from wt_media_agent.platforms.core.execution import AuthRequirement
 from wt_media_agent.platforms.core.proxy_resolver import ProfileProxyResolver, ProxyResolver
 from wt_media_agent.platforms.core.errors import ProfileHttpError
 
-DEFAULT_CHROME_UA = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+DEFAULT_CHROME_UA = default_chrome_user_agent()
 DEFAULT_ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
@@ -267,10 +268,12 @@ class BrowserPageTransport:
         page,
         *,
         default_headers: Mapping[str, str] | None = None,
+        cookie_domains: set[str] | frozenset[str] = frozenset(),
         timeout_ms: int = 15000,
     ) -> None:
         self.page = page
         self.default_headers = dict(default_headers or {})
+        self.cookie_domains = frozenset(cookie_domains)
         self.timeout_ms = timeout_ms
 
     def _merge(self, headers: Mapping[str, str] | None) -> dict[str, str]:
@@ -352,9 +355,19 @@ class BrowserPageTransport:
             cookies = self.page.context.cookies()
         except Exception:  # noqa: BLE001
             return ""
+        now = time.time()
         for item in cookies or ():
-            if isinstance(item, dict) and item.get("name") == name and isinstance(item.get("value"), str):
-                return item["value"]
+            if not isinstance(item, dict) or item.get("name") != name or not isinstance(item.get("value"), str):
+                continue
+            expires = item.get("expires", item.get("expirationDate"))
+            if isinstance(expires, (int, float)) and expires > 0 and expires <= now:
+                continue
+            domain = str(item.get("domain", "")).lower().lstrip(".")
+            if self.cookie_domains and not any(
+                domain == root or domain.endswith("." + root) for root in self.cookie_domains
+            ):
+                continue
+            return item["value"]
         return ""
 
     def close(self) -> None:

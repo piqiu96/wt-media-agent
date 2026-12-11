@@ -8,37 +8,57 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
 from wt_media_agent.drivers.browser.bitbrowser.client import BitProfile, ProfileSnapshot
 from wt_media_agent.drivers.browser.protocol import (
     BrowserFingerprint,
     DriverType,
+    EnvironmentConfigError,
     EnvironmentProfile,
     IsolationLevel,
     ProxyConfig,
+    default_chrome_user_agent,
 )
 
-DEFAULT_LOCAL_USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+DEFAULT_LOCAL_USER_AGENT = default_chrome_user_agent()
 _PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_SYSTEM_CHROMIUM_CANDIDATES = (
+_MACOS_CHROMIUM_CANDIDATES = (
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+)
+_LINUX_CHROMIUM_CANDIDATES = (
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
     "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/snap/bin/chromium",
 )
+_WINDOWS_RELATIVE_CHROMIUM_CANDIDATES = (
+    ("Google", "Chrome", "Application", "chrome.exe"),
+    ("Chromium", "Application", "chrome.exe"),
+    ("Microsoft", "Edge", "Application", "msedge.exe"),
+)
+_WHICH_CANDIDATES_BY_OS = {
+    "win32": ("chrome", "chrome.exe", "msedge", "msedge.exe", "chromium", "chromium.exe"),
+    "darwin": ("google-chrome", "chromium", "chromium-browser"),
+    "linux": ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"),
+}
 
 
-def _discover_chromium_executable(explicit: str | Path | None = None) -> str:
+def _discover_chromium_executable(
+    explicit: str | Path | None = None,
+    *,
+    platform_name: str | None = None,
+    search_roots: Sequence[str | Path] = (),
+) -> str:
     if explicit:
-        path = Path(explicit)
+        path = Path(explicit).expanduser()
         if path.is_file():
             return str(path)
         raise FileNotFoundError(f"configured Chromium binary not found: {explicit}")
@@ -51,13 +71,27 @@ def _discover_chromium_executable(explicit: str | Path | None = None) -> str:
                 return candidate
     except Exception:  # noqa: BLE001 - fall back to system Chromium binaries
         pass
-    for system_path in _SYSTEM_CHROMIUM_CANDIDATES:
-        if Path(system_path).is_file():
-            return system_path
-    for binary in ("chromium", "chromium-browser", "google-chrome"):
+    target = (platform_name or sys.platform).lower()
+    os_key = "win32" if target.startswith("win") else ("darwin" if target == "darwin" else "linux")
+    for binary in _WHICH_CANDIDATES_BY_OS[os_key]:
         found = shutil.which(binary)
         if found:
             return found
+    if os_key == "win32":
+        for root in search_roots:
+            root_path = Path(root)
+            for parts in _WINDOWS_RELATIVE_CHROMIUM_CANDIDATES:
+                candidate_path = root_path.joinpath(*parts)
+                if candidate_path.is_file():
+                    return str(candidate_path)
+    elif os_key == "darwin":
+        for system_path in _MACOS_CHROMIUM_CANDIDATES:
+            if Path(system_path).is_file():
+                return system_path
+    else:
+        for system_path in _LINUX_CHROMIUM_CANDIDATES:
+            if Path(system_path).is_file():
+                return system_path
     raise FileNotFoundError("no Chromium executable available for LocalBrowserDriver")
 
 
@@ -125,11 +159,15 @@ class LocalBrowserDriver:
         *,
         root_dir: Path | None = None,
         executable_path: str | Path | None = None,
+        search_roots: Sequence[str | Path] = (),
+        no_sandbox: bool | None = None,
         main_user_id: str = "local-chromium",
         startup_timeout: float = 15.0,
     ) -> None:
         self._root_dir = Path(root_dir) if root_dir is not None else None
         self._executable_path = executable_path
+        self._search_roots = tuple(search_roots)
+        self._no_sandbox = sys.platform.startswith("linux") if no_sandbox is None else no_sandbox
         self._main_user_id = main_user_id
         self._startup_timeout = startup_timeout
         self._lock = threading.Lock()
@@ -295,14 +333,67 @@ class LocalBrowserDriver:
             if existing is not None:
                 raise RuntimeError(f"local Chromium profile {profile_id} is already open")
 
+        if not cfg.proxy.is_direct and (cfg.proxy.username or cfg.proxy.password):
+            raise EnvironmentConfigError(
+                "LocalBrowserDriver does not support authenticated proxies; use BitBrowser or an unauthenticated proxy"
+            )
+
         before_open()
 
-        binary = _discover_chromium_executable(self._executable_path)
+        binary = _discover_chromium_executable(
+            self._executable_path,
+            search_roots=self._search_roots,
+        )
         cfg.user_data_dir.mkdir(parents=True, exist_ok=True)
         port_file = cfg.user_data_dir / "DevToolsActivePort"
         if port_file.exists():
             port_file.unlink()
 
+        args = self._build_launch_args(binary, cfg, headless=headless)
+        stderr_log = cfg.user_data_dir / "chromium-stderr.log"
+        popen_kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        with open(stderr_log, "wb") as log_handle:
+            process = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log_handle,
+                **popen_kwargs,
+            )
+        deadline = time.monotonic() + self._startup_timeout
+        endpoint = ""
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                detail = self._read_stderr_tail(stderr_log)
+                suffix = f": {detail}" if detail else ""
+                raise RuntimeError(f"local Chromium exited unexpectedly with code {process.returncode}{suffix}")
+            if port_file.exists():
+                lines = port_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if lines and lines[0].strip().isdecimal():
+                    endpoint = f"127.0.0.1:{lines[0].strip()}"
+                    break
+            time.sleep(0.05)
+
+        if not endpoint:
+            self._terminate_process(process)
+            detail = self._read_stderr_tail(stderr_log)
+            suffix = f": {detail}" if detail else ""
+            raise TimeoutError(f"timed out waiting for local Chromium DevTools port ({profile_id}){suffix}")
+
+        with self._lock:
+            self._running[profile_id] = _RunningProcess(process, endpoint, cfg.user_data_dir)
+        return endpoint
+
+    def _build_launch_args(
+        self,
+        binary: str,
+        cfg: LocalProfileConfig,
+        *,
+        headless: bool,
+    ) -> list[str]:
         args = [
             binary,
             f"--user-data-dir={cfg.user_data_dir}",
@@ -313,37 +404,24 @@ class LocalBrowserDriver:
             "--disable-background-networking",
             f"--user-agent={cfg.fingerprint.user_agent}",
         ]
+        if self._no_sandbox:
+            args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
         if headless:
             args.append("--headless=new")
-        if cfg.proxy.proxy_type not in {"noproxy", "direct"} and cfg.proxy.host and cfg.proxy.port:
+        if not cfg.proxy.is_direct and cfg.proxy.host and cfg.proxy.port:
             scheme = "socks5" if cfg.proxy.proxy_type == "socks5" else cfg.proxy.proxy_type
             args.append(f"--proxy-server={scheme}://{cfg.proxy.host}:{cfg.proxy.port}")
+        return args
 
-        process = subprocess.Popen(
-            args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        deadline = time.monotonic() + self._startup_timeout
-        endpoint = ""
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                raise RuntimeError(f"local Chromium exited unexpectedly with code {process.returncode}")
-            if port_file.exists():
-                lines = port_file.read_text(encoding="utf-8", errors="ignore").splitlines()
-                if lines and lines[0].strip().isdecimal():
-                    endpoint = f"127.0.0.1:{lines[0].strip()}"
-                    break
-            time.sleep(0.05)
-
-        if not endpoint:
-            self._terminate_process(process)
-            raise TimeoutError(f"timed out waiting for local Chromium DevTools port ({profile_id})")
-
-        with self._lock:
-            self._running[profile_id] = _RunningProcess(process, endpoint, cfg.user_data_dir)
-        return endpoint
+    @staticmethod
+    def _read_stderr_tail(path: Path, max_bytes: int = 1024) -> str:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return ""
+        if not raw:
+            return ""
+        return raw[-max_bytes:].decode("utf-8", errors="replace").strip()
 
     def open_profile_for_check(
         self, profile_id: str, *, headless: bool = True, before_open: Callable[[], None] = lambda: None

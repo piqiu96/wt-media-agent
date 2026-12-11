@@ -20,7 +20,7 @@ from wt_media_agent.platforms.publish import (
     ExistingPublicationDraft, ManualPublishReceipt, PublicationAccountActionRequired, PublicationInputError,
     PublicationTagRejected, publication_field,
 )
-from wt_media_agent.runtime.constants import PublishMethod
+from wt_media_agent.runtime.constants import PlatformId, PublishMethod
 
 
 logger = logging.getLogger('wt_media_agent.platforms.bilibili.publisher')
@@ -54,7 +54,7 @@ def _remaining_tags(options, rejected_tags):
 
 def validate_submit_body(body, content, *, cid, filename, statement_id, cover_urls=None, rejected_tags=(), scheduled_publish_at=None):
     """Compare the actual one-video POST, never patch the platform's request."""
-    options = content['bilibili']
+    options = content[PlatformId.BILIBILI]
     tags = _remaining_tags(options, rejected_tags)
     if not tags:
         raise PlatformFormError('B站投稿至少需要一个已通过校验的标签')
@@ -484,7 +484,7 @@ class BrowserPublisher:
             self._wait(lambda: self._pre is not None and self._types is not None)
         if on_activity is not None:
             on_activity('fill_form')
-        options = payload.content['bilibili']
+        options = payload.content[PlatformId.BILIBILI]
         incomplete = [] if manual else None
         field = partial(publication_field, check=self._check, incomplete=incomplete, errors=(PlatformFormError,))
         with field('稿件标题'):
@@ -829,7 +829,7 @@ class BrowserPublisher:
             raise PlatformFormError('form incomplete or already submitted')
         self._assert_uploaded_video()
         page, content = self.page, self._payload.content
-        options = content['bilibili']
+        options = content[PlatformId.BILIBILI]
         self._assert_schedule(self._payload.scheduled_publish_at)
         selected_visibility = page.locator('.vu-only-self .check-radio-v2-container').filter(
             has=page.locator('.check-radio-v2-box-checked'))
@@ -904,7 +904,7 @@ class BrowserPublisher:
                     or (videos[0].get('cid'), videos[0].get('filename')) != (self._cid, self._filename)
                     or body.get('aid') or self._current_upload_identity() != (self._cid, self._filename)):
                 return None
-            expected_private = self._payload.content['bilibili']['visibility'] == 'private'
+            expected_private = self._payload.content[PlatformId.BILIBILI]['visibility'] == 'private'
             visibility = body.get('is_only_self', 0)
             if type(visibility) is not int or visibility != int(expected_private):
                 return None

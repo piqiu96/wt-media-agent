@@ -9,6 +9,24 @@ class PublishMethod(StrEnum):
     BROWSER = "browser"
     API = "api"
 
+
+class PlatformId(StrEnum):
+    """Canonical identifiers for supported content platforms."""
+
+    BILIBILI = "bilibili"
+    BAIDU = "baidu"
+    XHS = "xhs"
+    DOUYIN = "douyin"
+
+
+ALL_PLATFORMS: frozenset[str] = frozenset(PlatformId)
+PLATFORM_COOKIE_DOMAINS: dict[str, tuple[str, ...]] = {
+    PlatformId.BILIBILI: ("bilibili.com", "biliapi.net", "biliapi.com"),
+    PlatformId.BAIDU: ("baidu.com",),
+    PlatformId.XHS: ("xiaohongshu.com", "xhscdn.com"),
+    PlatformId.DOUYIN: ("douyin.com",),
+}
+
 # 下载与发布分别使用各自的领取协议，不使用通用任务领取接口。
 TASK_TYPE_MATERIAL_DOWNLOAD = "material_download_task"
 TASK_TYPE_PUBLICATION = "publication"

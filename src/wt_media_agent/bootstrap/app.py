@@ -36,8 +36,13 @@ from wt_media_agent.local_api.state import LocalAgentState
 from wt_media_agent.runner.config import TransferRunnerConfig
 from wt_media_agent.runner.transfer import TransferRunner
 from wt_media_agent.runtime.agent_token import AgentToken, routing_user_id
-from wt_media_agent.runtime.config import AgentConfig, configure_frozen_ca_bundle, load_config
-from wt_media_agent.runtime.constants import TASK_TYPE_MATERIAL_DOWNLOAD
+from wt_media_agent.runtime.config import (
+    AgentConfig,
+    configure_frozen_ca_bundle,
+    default_browser_search_roots,
+    load_config,
+)
+from wt_media_agent.runtime.constants import PlatformId, TASK_TYPE_MATERIAL_DOWNLOAD
 from wt_media_agent.runtime.logging import configure_from
 from wt_media_agent.runtime.publication_logs import PublicationLogs
 from wt_media_agent.storage.account_session import AccountSessionStore
@@ -94,7 +99,12 @@ class Components:
         self.interactions.stop()
         for thread in self.threads:
             thread.join()
-        self.database.close()
+        try:
+            close_all = getattr(self.bitbrowser, "close_all", None)
+            if callable(close_all):
+                close_all()
+        finally:
+            self.database.close()
 
 
 def start_transfer_loop(components: Components) -> list[threading.Thread]:
@@ -157,7 +167,11 @@ def build_components(config: AgentConfig | None = None) -> Components:
 
     # 4. Browser runtime driver (default BitBrowser; opt-in local_chromium).
     if config.browser_driver == "local_chromium":
-        bitbrowser = LocalBrowserDriver(root_dir=config.paths.data_dir / "local_profiles")
+        bitbrowser = LocalBrowserDriver(
+            root_dir=config.paths.data_dir / "local_profiles",
+            executable_path=config.browser_executable_path or None,
+            search_roots=default_browser_search_roots(),
+        )
     else:
         bitbrowser = bitbrowser_from_config(config)
 
@@ -327,8 +341,8 @@ def build_components(config: AgentConfig | None = None) -> Components:
             cloud,
             agent_token,
             collectors={
-                'bilibili': BilibiliMetricsCollector(driver=bitbrowser, proxy_resolver=anonymous_proxy_resolver),
-                'baidu': BaiduMetricsCollector(
+                PlatformId.BILIBILI: BilibiliMetricsCollector(driver=bitbrowser, proxy_resolver=anonymous_proxy_resolver),
+                PlatformId.BAIDU: BaiduMetricsCollector(
                     bitbrowser,
                     publication_journal.profile_operations,
                     session_cache=session_cache,

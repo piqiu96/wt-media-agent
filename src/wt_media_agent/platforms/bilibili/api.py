@@ -23,9 +23,9 @@ from wt_media_agent.platforms.bilibili.rules import (
 )
 from wt_media_agent.platforms.bilibili.wbi import WbiKeyCache, extract_wbi_keys, sign_wbi_params
 from wt_media_agent.platforms.core.api_client import BasePlatformApiClient, DirectHttpTransport, HttpTransport
-from wt_media_agent.platforms.core.errors import InteractionBrowserError, MetricsError, PlatformApiError
+from wt_media_agent.platforms.core.errors import InteractionBrowserError, MetricsError, PlatformApiError, ProfileHttpError
 from wt_media_agent.platforms.core.execution import AuthRequirement
-from wt_media_agent.platforms.core.errors import ProfileHttpError
+from wt_media_agent.runtime.constants import PLATFORM_COOKIE_DOMAINS, PlatformId
 
 REPLY_WBI_MAIN_URL = "https://api.bilibili.com/x/v2/reply/wbi/main"
 REPLY_SUB_URL = "https://api.bilibili.com/x/v2/reply/reply"
@@ -52,7 +52,7 @@ BILIBILI_API_ENDPOINTS = frozenset(
         ("member.bilibili.com", "/x/web/archives"),
     }
 )
-BILIBILI_COOKIE_DOMAINS = frozenset({"bilibili.com", "biliapi.net", "biliapi.com"})
+BILIBILI_COOKIE_DOMAINS = frozenset(PLATFORM_COOKIE_DOMAINS[PlatformId.BILIBILI])
 
 _WBI_CACHE = WbiKeyCache()
 _AUTH_CODES = frozenset({-101, -111})
@@ -124,7 +124,7 @@ def _check_interaction_response(
     status = response.get("status")
     body = response.get("json")
     if status in (401, 403):
-        raise InteractionBrowserError("awaiting_human", "B 站要求登录或登录已失效")
+        raise InteractionBrowserError("awaiting_human", "B 站要求登录或登录已失效", auth_refreshable=True)
     if status in (412, 429):
         raise InteractionBrowserError("awaiting_human", "B 站触发访问风控或频控")
     if status != 200 or not isinstance(body, dict) or type(body.get("code")) is not int:
@@ -135,7 +135,7 @@ def _check_interaction_response(
     if code == 0 or code in allow_codes:
         return body
     if code in _AUTH_CODES:
-        raise InteractionBrowserError("awaiting_human", "B 站登录状态或 CSRF 校验已失效")
+        raise InteractionBrowserError("awaiting_human", "B 站登录状态或 CSRF 校验已失效", auth_refreshable=True)
     if code in _RISK_CODES:
         raise InteractionBrowserError("awaiting_human", "B 站接口触发风控验证，请人工处理")
     if code in _TARGET_CODES:
@@ -213,7 +213,7 @@ class BilibiliApi(BasePlatformApiClient):
         if not token and hasattr(self.transport, "cookie_value"):
             token = str(self.transport.cookie_value("bili_jct") or "").strip()
         if not token:
-            raise InteractionBrowserError("awaiting_human", "缺少 B 站写操作凭证 (bili_jct)")
+            raise InteractionBrowserError("awaiting_human", "缺少 B 站写操作凭证 (bili_jct)", auth_refreshable=True)
         return token
 
     def _video_headers(self, aid: str) -> dict[str, str]:

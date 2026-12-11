@@ -64,9 +64,9 @@ class InteractionBrowserTests(unittest.TestCase):
                     'code': 0, 'data': {'isLogin': True, 'mid': int(self.login_uid)},
                 })
                 return
-            if url.startswith('https://image.baidu.com/user/logininfo?'):
-                route.fulfill(json={'status': {'code': 1 if self.failed_login else 0},
-                                   'data': {'user': {'user_id': int(self.login_uid)}}})
+            if url == 'https://baijiahao.baidu.com/builder/app/appinfo':
+                route.fulfill(json={'errno': 10000105 if self.failed_login else 0,
+                                   'data': {'user': {'app_id': int(self.login_uid)}}})
                 return
         self.unexpected.append((request.method, url))
         route.abort()

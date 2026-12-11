@@ -23,6 +23,8 @@ from wt_media_agent.platforms.xhs.rules import (
     parse_xhs_timestamp,
 )
 
+from wt_media_agent.runtime.constants import PLATFORM_COOKIE_DOMAINS, PlatformId
+
 XHS_API_ENDPOINTS = frozenset(
     {
         ("creator.xiaohongshu.com", "/api/galaxy/user/me"),
@@ -32,14 +34,14 @@ XHS_API_ENDPOINTS = frozenset(
         ("creator.xiaohongshu.com", "/api/galaxy/creator/comment/delete"),
     }
 )
-XHS_COOKIE_DOMAINS = frozenset({"xiaohongshu.com", "xhscdn.com"})
+XHS_COOKIE_DOMAINS = frozenset(PLATFORM_COOKIE_DOMAINS[PlatformId.XHS])
 
 
 def _check_xhs_response(response: Mapping[str, Any], *, is_write: bool) -> dict[str, Any]:
     status = response.get("status")
     body = response.get("json")
     if status in (401, 403):
-        raise InteractionBrowserError("awaiting_human", "小红书登录状态已失效，请重新登录")
+        raise InteractionBrowserError("awaiting_human", "小红书登录状态已失效，请重新登录", auth_refreshable=True)
     if status in (412, 429, 461):
         raise InteractionBrowserError("awaiting_human", "小红书触发安全验证或风控频控")
     if status != 200 or not isinstance(body, dict):
@@ -47,7 +49,7 @@ def _check_xhs_response(response: Mapping[str, Any], *, is_write: bool) -> dict[
             raise InteractionBrowserError("result_uncertain", "小红书写操作响应异常，结果待人工核实")
         raise InteractionBrowserError("page_not_ready", "小红书创作者接口响应异常")
     if body.get("code") in (-100, -101, 401, 403):
-        raise InteractionBrowserError("awaiting_human", "小红书登录状态已失效")
+        raise InteractionBrowserError("awaiting_human", "小红书登录状态已失效", auth_refreshable=True)
     if body.get("success") is False or (type(body.get("code")) is int and body["code"] != 0):
         if is_write:
             raise InteractionBrowserError("platform_action_failed", f"小红书接口拒绝请求 (code={body.get('code')})")

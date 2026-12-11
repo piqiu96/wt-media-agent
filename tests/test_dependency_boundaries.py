@@ -212,6 +212,7 @@ FROZEN_LAYER_EDGES = frozenset(
         ("platforms", "services"),
         ("platforms", "runtime"),
         ("services", "clients"),
+        ("services", "runtime"),
         ("sidecar_main", "bootstrap"),
         ("sidecar_main", "local_api"),
         ("storage", "runtime"),
@@ -770,6 +771,44 @@ def r14_dom_selectors_isolated_in_dom_package(files: dict[str, str]) -> list[str
     return violations
 
 
+_POSIX_ONLY_OS_CALLS = frozenset({"fchmod", "fork"})
+_POSIX_ONLY_MODULES = frozenset({"fcntl"})
+_HARDCODED_OS_PATH_PREFIXES = ("/Applications/", "/usr/bin/", "/tmp/", "C:\\", "C:/")
+_PRIVATE_IO_ALLOWED = frozenset({f"{PACKAGE}/runtime/fs.py"})
+_OS_PATHS_ALLOWED = frozenset(
+    {
+        f"{PACKAGE}/runtime/paths.py",
+        f"{PACKAGE}/drivers/browser/local_chromium.py",
+    }
+)
+
+
+def r15_cross_platform_guardrails(files: dict[str, str]) -> list[str]:
+    """Prevent non-portable POSIX calls and hardcoded OS paths outside designated adapter modules."""
+    violations: list[str] = []
+    for relpath in sorted(files):
+        source = files[relpath]
+        if relpath not in _PRIVATE_IO_ALLOWED:
+            for lineno, root in imported_roots(source):
+                if root in _POSIX_ONLY_MODULES:
+                    violations.append(
+                        f"R15 {relpath}:{lineno}: POSIX-only module {root!r} outside runtime/fs.py"
+                    )
+            for lineno, name, _ in calls_in(source):
+                if name in _POSIX_ONLY_OS_CALLS:
+                    violations.append(
+                        f"R15 {relpath}:{lineno}: direct {name}() call outside runtime/fs.py "
+                        "(use runtime.fs.write_private_file)"
+                    )
+        if relpath not in _OS_PATHS_ALLOWED:
+            for lineno, value in string_constants(source):
+                if value.startswith(_HARDCODED_OS_PATH_PREFIXES):
+                    violations.append(
+                        f"R15 {relpath}:{lineno}: hardcoded OS path {value!r} outside cross-platform adapters"
+                    )
+    return violations
+
+
 class BoundaryScanTests(unittest.TestCase):
     """The real tree. Each rule is one assertion so a failure names its rule."""
 
@@ -834,6 +873,9 @@ class BoundaryScanTests(unittest.TestCase):
     def test_r14_platform_dom_selectors_live_only_under_dom_package(self):
         self.assertEqual(r14_dom_selectors_isolated_in_dom_package(self.files), [])
 
+    def test_r15_cross_platform_guardrails_hold(self):
+        self.assertEqual(r15_cross_platform_guardrails(self.files), [])
+
 
 class BoundaryRuleControls(unittest.TestCase):
     """Controls: each rule is shown rejecting a source that breaks it.
@@ -882,6 +924,19 @@ class BoundaryRuleControls(unittest.TestCase):
         )
         violations = r14_dom_selectors_isolated_in_dom_package(files)
         self.assertTrue(any("platforms/baidu/publisher.py" in v and "locator" in v for v in violations), violations)
+
+    def test_r15_rejects_non_portable_calls_and_hardcoded_os_paths(self):
+        fchmod_files = self.plant(
+            f"{PACKAGE}/platforms/core/dom_operator.py",
+            "\nimport os\ndef bad(fd):\n    os.fchmod(fd, 0o600)\n",
+        )
+        self.assertTrue(any("fchmod" in v for v in r15_cross_platform_guardrails(fchmod_files)))
+
+        path_files = self.plant(
+            f"{PACKAGE}/platforms/baidu/rules.py",
+            '\nCHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"\n',
+        )
+        self.assertTrue(any("/Applications/" in v for v in r15_cross_platform_guardrails(path_files)))
 
     def test_r12_rejects_cloud_authority_raw_http_and_database_imports(self):
         for addition in (
