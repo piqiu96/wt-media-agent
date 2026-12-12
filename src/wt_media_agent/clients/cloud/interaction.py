@@ -42,6 +42,13 @@ def parse_claim(data, *, interaction):
         raise CloudUnavailableError('interaction claim malformed')
     platform = data.get('platform')
     lease = data.get('lease_token')
+    if not interaction and data.get('mode') in ('account_page', 'direct_work'):
+        if (platform not in (PlatformId.BILIBILI, PlatformId.BAIDU) or not isinstance(lease, str) or len(lease) != 64
+                or any(character not in '0123456789abcdefABCDEF' for character in lease)
+                or not decimal_id(data.get('media_account_id'))
+                or not all(identifier(data.get(key)) for key in ('bit_main_user_id', 'bit_profile_id'))):
+            raise CloudUnavailableError('account comment sync claim malformed')
+        return dict(data)
     if (platform not in (PlatformId.BILIBILI, PlatformId.BAIDU) or not isinstance(lease, str) or len(lease) != 64
             or any(character not in '0123456789abcdefABCDEF' for character in lease)
             or not all(decimal_id(data.get(key)) for key in ('work_id', 'media_account_id'))

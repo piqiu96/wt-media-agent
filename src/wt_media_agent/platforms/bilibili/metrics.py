@@ -1,4 +1,4 @@
-"""Bilibili public metrics collection with curl_cffi TLS, visitor buvid3, Profile proxy reuse, and jitter."""
+"""Bilibili metrics collection via creator `/x/web/archives` (account-level, Profile proxy + cached cookies)."""
 
 from __future__ import annotations
 
@@ -13,12 +13,13 @@ from wt_media_agent.platforms.bilibili.rules import (
     decimal_id,
     parse_bilibili_metrics,
 )
-from wt_media_agent.platforms.core.errors import MetricsError
+from wt_media_agent.platforms.core.errors import MetricsError, ProfileHttpError
 from wt_media_agent.platforms.core.execution import AuthRequirement
-from wt_media_agent.platforms.core.errors import ProfileHttpError
+from wt_media_agent.runtime.constants import PlatformId
 
 _VISITOR_TTL_SECONDS = 6 * 3600
-_DEFAULT_JITTER = (2.0, 5.0)
+_DEFAULT_JITTER = (1.0, 2.5)
+_MAX_FALLBACK_WORKS = 10
 
 
 class _VisitorBuvidCache:
@@ -102,7 +103,7 @@ def read_metrics(aid: str, uid: str, *, fetch=fetch_public) -> dict[str, int]:
 
 
 class BilibiliMetricsCollector:
-    """Unified MetricsCollector for Bilibili borrowing owning Profile proxy (without login cookies)."""
+    """Bilibili metrics collector: uses creator `/x/web/archives` over owning Profile proxy + cookies."""
 
     def __init__(
         self,
@@ -110,28 +111,116 @@ class BilibiliMetricsCollector:
         *,
         collect: Callable[[str, str], dict[str, int]] | None = None,
         proxy_resolver=None,
+        session_cache=None,
+        user_id: Callable[[], str | None] | None = None,
         jitter_range: tuple[float, float] = _DEFAULT_JITTER,
     ) -> None:
         self.driver = driver
         self._collect = collect
         self.proxy_resolver = proxy_resolver
+        self.session_cache = session_cache
+        self.user_id = user_id
         self.jitter_range = jitter_range
+
+    def _load_account_environment(self, claim: Mapping[str, Any]) -> dict[str, Any] | None:
+        profile_id = claim.get("bit_profile_id")
+        if self.driver is None or not isinstance(profile_id, str) or not profile_id:
+            return None
+        try:
+            env = dict(self.driver.read_request_environment(profile_id))
+        except Exception:
+            return None
+        # Prefer fresh encrypted session cache cookies when present.
+        if self.session_cache is not None and self.user_id is not None:
+            uid = self.user_id()
+            acc_id = claim.get("media_account_id")
+            if uid and acc_id:
+                try:
+                    scope = self.session_cache.scope(str(uid), PlatformId.BILIBILI, str(acc_id), profile_id)
+                    snap = self.session_cache.load(scope)
+                    if snap is not None and snap.cookies:
+                        env["cookie"] = snap.cookies
+                except Exception:
+                    pass
+        return env
+
+    def collect_account(
+        self,
+        claim: Mapping[str, Any],
+        *,
+        current: Callable[[], bool],
+        deadline: float,
+    ) -> list[dict[str, Any]]:
+        """Pull 1 page (20 items) via `/x/web/archives`, then individually fall back only for missed requested works."""
+        env = self._load_account_environment(claim)
+        if env is None or not env.get("cookie"):
+            raise MetricsError("profile_unavailable")
+        uid = str(claim.get("platform_account_uid") or "")
+        works = list(claim.get("works") or [])
+        requested_set = {str(w) for w in (claim.get("requested_work_ids") or [])}
+        items: list[dict[str, Any]] = []
+
+        with BilibiliApi.from_environment(
+            env,
+            auth=AuthRequirement.ACCOUNT_READ,
+            jitter_range=self.jitter_range,
+        ) as api:
+            if not current():
+                return items
+            page_stats = api.read_creator_archives(pn=1, ps=20)
+            matched_work_ids: set[str] = set()
+            for w in works:
+                wid = str(w.get("work_id") or "")
+                aid = str(w.get("platform_work_id") or "")
+                if not wid or not aid:
+                    continue
+                counts = page_stats.get(aid)
+                if counts is not None:
+                    matched_work_ids.add(wid)
+                    items.append({"work_id": wid, "platform_work_id": aid, "counts": counts})
+
+            # Fallback only for user-selected works NOT present in page 1 (serial, bounded).
+            fallback_count = 0
+            for w in works:
+                if fallback_count >= _MAX_FALLBACK_WORKS or not current() or time.monotonic() >= deadline:
+                    break
+                wid = str(w.get("work_id") or "")
+                aid = str(w.get("platform_work_id") or "")
+                if wid not in requested_set or wid in matched_work_ids or not aid:
+                    continue
+                fallback_count += 1
+                try:
+                    counts = api.read_public_metrics(aid, uid)
+                    items.append({"work_id": wid, "platform_work_id": aid, "counts": counts})
+                except MetricsError as exc:
+                    if exc.code in ("rate_limited", "auth_expired"):
+                        raise
+                    items.append({"work_id": wid, "platform_work_id": aid, "error": exc.code})
+        return items
 
     def __call__(self, claim: Mapping[str, Any], *, current: Callable[[], bool], deadline: float) -> dict[str, int]:
         aid = claim["platform_work_id"]
         uid = claim["platform_account_uid"]
         if self._collect is not None:
             return self._collect(aid, uid)
-        environment = None
-        profile_id = claim.get("bit_profile_id")
-        if self.driver is not None and isinstance(profile_id, str) and profile_id:
+        env = self._load_account_environment(claim)
+        # Prefer authenticated creator archives over the account's own residential proxy when full profile env + cookies exist.
+        if env is not None and env.get("cookie") and (env.get("user_agent") or env.get("userAgent")):
             try:
-                raw = self.driver.read_request_environment(profile_id)
-                # Strip login cookies explicitly: ANONYMOUS public read only borrows proxy + fingerprint.
-                environment = {k: v for k, v in raw.items() if k != "cookie"}
-            except Exception:
-                environment = None
-        kwargs: dict[str, Any] = {"environment": environment, "jitter_range": self.jitter_range}
+                with BilibiliApi.from_environment(
+                    env,
+                    auth=AuthRequirement.ACCOUNT_READ,
+                    jitter_range=self.jitter_range,
+                ) as api:
+                    page_stats = api.read_creator_archives(pn=1, ps=20)
+                    if aid in page_stats:
+                        return page_stats[aid]
+                    return api.read_public_metrics(aid, uid)
+            except ProfileHttpError:
+                pass
+        # Fallback: borrow proxy without cookies when no cached cookies exist.
+        stripped = {k: v for k, v in env.items() if k != "cookie"} if env else None
+        kwargs: dict[str, Any] = {"environment": stripped, "jitter_range": self.jitter_range}
         if self.proxy_resolver is not None:
             kwargs["proxy_resolver"] = self.proxy_resolver
         return read_metrics(

@@ -179,7 +179,6 @@ class BlobCache:
                         freed += size
                     except OSError:
                         continue
-            self._prune_empty_dirs()
             return removed, freed
 
     def clear(self) -> dict[str, int]:

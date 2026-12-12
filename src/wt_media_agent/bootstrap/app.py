@@ -346,7 +346,12 @@ def build_components(config: AgentConfig | None = None) -> Components:
             cloud,
             agent_token,
             collectors={
-                PlatformId.BILIBILI: BilibiliMetricsCollector(driver=bitbrowser, proxy_resolver=anonymous_proxy_resolver),
+                PlatformId.BILIBILI: BilibiliMetricsCollector(
+                    driver=bitbrowser,
+                    proxy_resolver=anonymous_proxy_resolver,
+                    session_cache=session_cache,
+                    user_id=lambda: routing_user_id(agent_token.get()),
+                ),
                 PlatformId.BAIDU: BaiduMetricsCollector(
                     bitbrowser,
                     publication_journal.profile_operations,

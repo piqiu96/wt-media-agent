@@ -130,6 +130,8 @@ class BilibiliDirectPublisherTests(unittest.TestCase):
                     return _FakeResp(200, {"OK": 1})
                 if "/x/vu/web/cover/up" in url:
                     return _FakeResp(200, {"code": 0, "data": {"url": "https://i0.hdslb.com/bfs/archive/abc.png"}})
+                if "/x/vupre/web/archive/pre" in url:
+                    return _FakeResp(200, {"code": 0, "data": {"neutral_mark": {"mark_list": []}}})
                 if "/x/vu/web/add/v3" in url:
                     body = kwargs["json"]
                     self.assertEqual(body["videos"][0]["filename"], "n261211test")

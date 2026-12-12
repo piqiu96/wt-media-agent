@@ -35,6 +35,7 @@ REPLY_DEL_URL = "https://api.bilibili.com/x/v2/reply/del"
 ARCHIVE_LIKE_URL = "https://api.bilibili.com/x/web-interface/archive/like"
 FAV_DEAL_URL = "https://api.bilibili.com/x/v3/fav/resource/deal"
 CREATOR_ARCHIVES_URL = "https://member.bilibili.com/x/web/archives"
+CREATOR_REPLIES_URL = "https://member.bilibili.com/x/web/replies"
 
 BILIBILI_API_ENDPOINTS = frozenset(
     {
@@ -50,6 +51,7 @@ BILIBILI_API_ENDPOINTS = frozenset(
         ("api.bilibili.com", "/x/v3/fav/resource/deal"),
         ("member.bilibili.com", DETAIL_PATH),
         ("member.bilibili.com", "/x/web/archives"),
+        ("member.bilibili.com", "/x/web/replies"),
     }
 )
 BILIBILI_COOKIE_DOMAINS = frozenset(PLATFORM_COOKIE_DOMAINS[PlatformId.BILIBILI])
@@ -270,10 +272,17 @@ class BilibiliApi(BasePlatformApiClient):
         except (ProfileHttpError, PlatformApiError):
             raise MetricsError("unavailable") from None
         http_status = response.get("status")
+        if http_status in (401, 403):
+            raise MetricsError("auth_expired")
         if http_status in (412, 429):
             raise MetricsError("rate_limited")
         body = response.get("json")
-        if http_status != 200 or not isinstance(body, Mapping) or body.get("code") != 0:
+        code = body.get("code") if isinstance(body, Mapping) else None
+        if code in _AUTH_CODES:
+            raise MetricsError("auth_expired")
+        if code in _RISK_CODES:
+            raise MetricsError("rate_limited")
+        if http_status != 200 or not isinstance(body, Mapping) or code != 0:
             raise MetricsError("unavailable")
         data = body.get("data") if isinstance(body.get("data"), Mapping) else {}
         audits = data.get("arc_audits") or []
@@ -294,6 +303,60 @@ class BilibiliApi(BasePlatformApiClient):
                 continue
             results[aid] = {k: stat[k] for k in fields}
         return results
+
+    def read_account_comments_page(self, owner_uid: str, *, pn: int = 1, ps: int = 20) -> dict[str, list[dict[str, Any]]]:
+        """Pull 1 page of recent comments across the account's works via creator inbox `/x/web/replies`."""
+        query = urlencode({"order": "ctime", "filter": -1, "is_hidden": 0, "type": 1, "pn": pn, "ps": ps})
+        try:
+            response = self.transport.get_json(
+                CREATOR_REPLIES_URL + "?" + query,
+                headers={"Referer": CREATOR_ORIGIN + "/platform/comment/article"},
+            )
+        except (ProfileHttpError, PlatformApiError):
+            raise InteractionBrowserError("page_not_ready", "B 站创作者评论列表接口暂时不可达") from None
+        body = _check_interaction_response(response, is_write=False)
+        data = body.get("data") if isinstance(body.get("data"), Mapping) else {}
+        items = data.get("data") if isinstance(data.get("data"), list) else (data.get("replies") if isinstance(data.get("replies"), list) else [])
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        seen_per_aid: dict[str, set[str]] = {}
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            raw_oid = item.get("oid")
+            aid = str(raw_oid) if type(raw_oid) in (str, int) else ""
+            if not decimal_id(aid):
+                continue
+            rpid = _extract_rpid(item)
+            if not rpid:
+                continue
+            seen = seen_per_aid.setdefault(aid, set())
+            if rpid in seen:
+                continue
+            replier_mid = str(item.get("mid") or (item.get("member") or {}).get("mid") or "")
+            # Build uniform comment row from creator inbox item shape
+            author = str(item.get("replier") or (item.get("member") or {}).get("uname") or "").strip()[:255]
+            message = str(item.get("message") or (item.get("content") or {}).get("message") or "").strip()
+            ctime = item.get("ctime")
+            if not author or not message or type(ctime) is not int or ctime <= 0:
+                continue
+            commented_at = datetime.fromtimestamp(ctime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            reply_status = "replied" if (replier_mid == owner_uid or bool(item.get("up_replied"))) else "unreplied"
+            is_pinned = bool(item.get("is_top") or item.get("top"))
+            row: dict[str, Any] = {
+                "platform_comment_id": rpid,
+                "author_name": author,
+                "content": message,
+                "commented_at": commented_at,
+                "is_pinned": is_pinned,
+                "reply_status": reply_status,
+            }
+            raw_root = item.get("root") or item.get("parent")
+            parent_id = str(raw_root) if type(raw_root) in (str, int) and str(raw_root) not in ("0", "") else ""
+            if parent_id and decimal_id(parent_id) and parent_id != rpid:
+                row["extra_json"] = {"parent_comment_id": parent_id}
+            seen.add(rpid)
+            grouped.setdefault(aid, []).append(row)
+        return grouped
 
     def read_comments(
         self,

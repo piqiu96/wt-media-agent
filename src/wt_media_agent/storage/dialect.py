@@ -182,6 +182,14 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration('0005_scoped_orm', 'scoped_orm', ()),
     Migration('0006_publication_draft', 'publication_draft', ()),
     Migration('0007_account_session_cache', 'account_session_cache', ()),
+    Migration(
+        '0008_publication_profile_open_index',
+        'publication_profile_open_index',
+        (
+            'DROP INDEX IF EXISTS uq_publication_profile',
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_publication_profile ON task_checkpoint (bit_profile_id) WHERE task_type='publication' AND checkpoint_status='publication_open'",
+        ),
+    ),
 )
 
 

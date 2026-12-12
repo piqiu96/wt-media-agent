@@ -318,7 +318,13 @@ class PublicationJob:
             self.preparation.consume_prepared(prepared)
             if should_stop():
                 raise JournalConflict('execution is no longer current')
-            publisher = publisher_factory(prepared.endpoint)
+            publish_method = getattr(prepared, 'publish_method', PublishMethod.BROWSER)
+            prepared_env = getattr(prepared, 'environment', None)
+            if publish_method == PublishMethod.API and prepared_env is not None:
+                publisher = publisher_factory(prepared.endpoint, environment=prepared_env)
+            else:
+                publish_method = PublishMethod.BROWSER
+                publisher = publisher_factory(prepared.endpoint)
             replace_draft=self.journal.may_replace_previous_draft(identity)
             if not replace_draft:
                 previous=self.journal.previous_draft_attempt(identity)
@@ -340,7 +346,7 @@ class PublicationJob:
                     on_field_incomplete=incomplete_fields.append,
                     on_manual_receipt=observe_manual_receipt if manual else None,
                     on_manual_ready=manual_ready if manual else None),
-                method=PublishMethod.BROWSER)
+                method=publish_method)
             if manual:
                 if manual_packet is None or receipt is not None:
                     raise JournalConflict('manual publisher did not complete the handoff')
@@ -407,6 +413,16 @@ class PublicationJob:
             return manual_packet['result']
 
         if receipt and claim.get('receipt_before_close') is True:
+            if not prepared.endpoint:
+                result = {'status': receipt_status, 'platform_work_id': work_id,
+                          'evidence': dict(evidence, receipt_id=work_id, scene_closed=True)}
+                with self.preparation.reporting(identity):
+                    seq = self.journal.get(identity)['report_seq'] + 1
+                    packet = self.journal.save_result(identity, result, report_seq=seq)
+                    task_log('投稿回执已保存，正在回报 Cloud')
+                    if self._send_result(token, identity, packet, scene_closed=True):
+                        task_log('Cloud 已确认投稿回执')
+                return result
             BrowserSession(prepared.endpoint)
             result = {'status': receipt_status, 'platform_work_id': work_id,
                       'evidence': dict(evidence, receipt_id=work_id)}
@@ -430,7 +446,9 @@ class PublicationJob:
             self._cache_receipt_session(claim, identity, source, prepared, current, task_log)
         task_log('正在确认原窗口关闭')
         closed = False
-        if prepared is not None:
+        if prepared is not None and not prepared.endpoint:
+            closed = True
+        elif prepared is not None:
             try:
                 options = {'owned_only': True} if prepared.headless or manual else {}
                 with self.journal.profile_operations.registration(identity.bit_profile_id):
@@ -470,7 +488,7 @@ class PublicationJob:
         return result
 
     def _cache_receipt_session(self, claim, identity, source, prepared, current, task_log):
-        if prepared is not None and self.session_cache is not None and current():
+        if prepared is not None and prepared.endpoint and self.session_cache is not None and current():
             try:
                 platform = claim['task']['platform']
                 scope = self.session_cache.scope(identity.user_id, platform, claim['task']['media_account_id'], identity.bit_profile_id)

@@ -1,4 +1,4 @@
-"""Bounded read-only metric polling. Cloud owns scheduling, scope and leases."""
+"""Bounded read-only metric polling. Supports account-level page sync and direct single-work sync."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from wt_media_agent.runtime.agent_token import routing_user_id
 from wt_media_agent.runtime.constants import PlatformId
 
 logger = logging.getLogger(__name__)
-_READ_BUDGET_SECONDS = 65  # Cloud leases for 90 s. Reserve time to close and report.
+_READ_BUDGET_SECONDS = 65
 
 
 def _wrap_simple_collector(collect: Callable[[str, str], dict[str, int]]):
@@ -34,7 +34,7 @@ class WorkMetricsLoop:
         collectors: Mapping[str, Callable[..., dict[str, int]]] | None = None,
         collect=read_metrics,
         baidu_collect=None,
-        interval: float = 30,
+        interval: float = 5,
     ) -> None:
         self.cloud = cloud
         self.agent_token = agent_token
@@ -50,6 +50,11 @@ class WorkMetricsLoop:
         self.interval = interval
         self._stop = Event()
 
+    def _supports_account_sync(self) -> bool:
+        return any(hasattr(c, "collect_account") for c in self.collectors.values()) and hasattr(
+            self.cloud, "report_account_work_metrics"
+        )
+
     def tick(self) -> None:
         token = self.agent_token.get()
         if self._stop.is_set() or routing_user_id(token) is None:
@@ -59,15 +64,40 @@ class WorkMetricsLoop:
             return not self._stop.is_set() and self.agent_token.get() == token
 
         deadline = monotonic() + _READ_BUDGET_SECONDS
-        claim = self.cloud.claim_work_metrics(token, supported_platforms=self.supported_platforms)
-        if claim is None:
+        if self._supports_account_sync():
+            claim = self.cloud.claim_work_metrics(
+                token,
+                supported_platforms=self.supported_platforms,
+                supports_account_sync=True,
+            )
+        else:
+            claim = self.cloud.claim_work_metrics(token, supported_platforms=self.supported_platforms)
+        if claim is None or not current():
             return
-        # No new platform request after the operator changes or logs out.
-        if not current():
-            return
-        body: dict[str, Any] = {key: claim[key] for key in ("lease_token", "platform_work_id", "platform_account_uid")}
+
+        mode = claim.get("mode")
         platform = str(claim.get("platform", PlatformId.BILIBILI))
         collector = self.collectors.get(platform)
+
+        if mode == "account_page":
+            account_id = str(claim["media_account_id"])
+            body: dict[str, Any] = {"lease_token": claim["lease_token"], "items": []}
+            if collector is None or not hasattr(collector, "collect_account"):
+                body["error"] = "unavailable"
+                self.cloud.report_account_work_metrics(token, account_id, body)
+                return
+            try:
+                body["items"] = collector.collect_account(claim, current=current, deadline=deadline)
+            except MetricsError as error:
+                body["error"] = error.code
+            except Exception as error:  # noqa: BLE001
+                logger.warning("account metrics collect failed: platform=%s err=%s", platform, type(error).__name__)
+                body["error"] = "unavailable"
+            self.cloud.report_account_work_metrics(token, account_id, body)
+            return
+
+        # direct_work or legacy per-work claim
+        body = {key: claim[key] for key in ("lease_token", "platform_work_id", "platform_account_uid")}
         if collector is None:
             body["error"] = "unavailable"
             self.cloud.report_work_metrics(token, claim["work_id"], body)
@@ -75,8 +105,9 @@ class WorkMetricsLoop:
         try:
             body["counts"] = collector(claim, current=current, deadline=deadline)
         except MetricsError as error:
-            # 旧 Cloud 的领取缺少平台字段，也不接受独立的作品不可见错误码。
             body["error"] = "unavailable" if error.code == "work_deleted" and "platform" not in claim else error.code
+        except Exception:  # noqa: BLE001
+            body["error"] = "unavailable"
         self.cloud.report_work_metrics(token, claim["work_id"], body)
 
     def start(self) -> None:
@@ -84,7 +115,6 @@ class WorkMetricsLoop:
             try:
                 self.tick()
             except Exception as error:
-                # No tokens, platform response bodies or raw URLs in logs.
                 logger.warning("work metrics deferred: error_type=%s", type(error).__name__)
             self._stop.wait(self.interval)
 
