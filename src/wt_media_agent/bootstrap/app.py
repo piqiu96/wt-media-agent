@@ -187,7 +187,7 @@ def build_components(config: AgentConfig | None = None) -> Components:
     #    claim, and `apply_migrations` is idempotent.
     database = Database(data_dir=config.paths.data_dir, synchronous=config.database_synchronous, timeout_seconds=config.database_timeout_seconds)
     try:
-        apply_migrations(database, cloud_env_map={config.cloud_base_url: config.cloud_env})
+        apply_migrations(database)
     except BaseException:
         database.close()
         raise

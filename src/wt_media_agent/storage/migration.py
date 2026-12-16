@@ -5,11 +5,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from sqlalchemy import select
 from wt_media_agent.runtime.config import get_config
-from wt_media_agent.runtime.constants import DEFAULT_DB_NAME, CLOUD_ENVS
+from wt_media_agent.runtime.constants import DEFAULT_DB_NAME
 from wt_media_agent.storage.database import Database
 from wt_media_agent.storage.models import SchemaMigration
-# Public legacy migration fixtures remain importable at their existing path.
-from wt_media_agent.storage.dialect import MIGRATIONS, Migration, LegacyIdentityRequired
+from wt_media_agent.storage.dialect import MIGRATIONS, Migration
 
 @dataclass(frozen=True)
 class AppliedMigration:
@@ -39,13 +38,7 @@ def default_db_path(data_dir: Path | None = None) -> Path:
     return (data_dir or default_data_dir()) / DEFAULT_DB_NAME
 
 
-def apply_migrations(database: Database | str | Path, *, legacy_scope: tuple[str,str] | None = None,
-                     cloud_env_map: dict[str,str] | None = None) -> list[AppliedMigration]:
-    if legacy_scope and (legacy_scope[0] not in CLOUD_ENVS or not legacy_scope[1]):
-        raise ValueError('verified legacy environment and user required')
-    cloud_env_map=cloud_env_map or {}
-    if any(env not in CLOUD_ENVS for env in cloud_env_map.values()):
-        raise ValueError('invalid legacy Cloud environment mapping')
+def apply_migrations(database: Database | str | Path) -> list[AppliedMigration]:
     owned=not isinstance(database,Database)
     database=Database(database) if owned else database
     try:
@@ -56,7 +49,7 @@ def apply_migrations(database: Database | str | Path, *, legacy_scope: tuple[str
             for item in database.migrations:
                 if item.version in versions:
                     continue
-                database.apply_migration(connection, item, legacy_scope=legacy_scope, cloud_env_map=cloud_env_map)
+                database.apply_migration(connection, item)
                 connection.execute(SchemaMigration.__table__.insert().values(version=item.version,name=item.name))
                 applied.append(AppliedMigration(item.version,item.name))
             return applied
@@ -69,22 +62,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", help="local Agent data directory")
     parser.add_argument("--db-path", help="explicit SQLite database path")
-    parser.add_argument('--legacy-cloud-env', choices=sorted(CLOUD_ENVS))
-    parser.add_argument('--legacy-user-id', help='verified owner of historical download/claim records')
-    parser.add_argument('--legacy-cloud-url', help='verified old Cloud URL for publication/claim mapping')
     args = parser.parse_args(argv)
-    if bool(args.legacy_cloud_env) != bool(args.legacy_user_id):
-        parser.error('--legacy-cloud-env and --legacy-user-id must be supplied together')
-
     db_path = Path(args.db_path) if args.db_path else default_db_path(
         Path(args.data_dir).expanduser() if args.data_dir else None
     )
     config=get_config()
     with_database=Database(db_path,synchronous=config.database_synchronous,timeout_seconds=config.database_timeout_seconds)
     try:
-        applied = apply_migrations(with_database,
-            legacy_scope=(args.legacy_cloud_env,args.legacy_user_id) if args.legacy_user_id else None,
-            cloud_env_map={args.legacy_cloud_url:args.legacy_cloud_env} if args.legacy_cloud_url else {})
+        applied = apply_migrations(with_database)
     finally:
         with_database.close()
     print(f"storage migration ok: {len(applied)} applied, {len(with_database.migrations)} total")

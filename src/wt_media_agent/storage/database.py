@@ -48,8 +48,8 @@ class Database:
     def upsert(self, session, model, values, changes, *, unique=None):
         self.dialect.upsert(session, model, values, changes, unique=unique)
 
-    def apply_migration(self, connection, item, **context):
-        self.dialect.apply_migration(connection, item, **context)
+    def apply_migration(self, connection, item):
+        self.dialect.apply_migration(connection, item)
 
     def close(self):
         self.engine.dispose()
