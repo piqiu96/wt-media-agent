@@ -92,15 +92,28 @@ class CloudAgentClient:
                 })
         return result
 
-    def claim_work_metrics(self, token, *, supported_platforms=(PlatformId.BILIBILI,)):
+    def claim_work_metrics(self, token, *, supported_platforms=(PlatformId.BILIBILI,), supports_account_sync=False):
         platforms = list(supported_platforms)
+        payload = {'supported_platforms': platforms}
+        if supports_account_sync:
+            payload['supports_account_sync'] = True
         response = self._transport('POST', '/api/v1/cloud-agent/work-metrics/claim',
-                                   {'supported_platforms': platforms}, _bearer(token))
+                                   payload, _bearer(token))
         _raise_on_failure(response)
         if 'data' not in response or (response['data'] is not None and not isinstance(response['data'], Mapping)):
             raise CloudUnavailableError('work metrics claim malformed')
         data = response['data']
         if data is not None:
+            mode = data.get('mode')
+            if mode in ('account_page', 'direct_work'):
+                platform = data.get('platform')
+                lease = data.get('lease_token')
+                if (platform not in (PlatformId.BILIBILI, PlatformId.BAIDU) or platform not in platforms
+                        or not decimal_id(data.get('media_account_id'))
+                        or not isinstance(lease, str) or len(lease) != 64
+                        or any(c not in '0123456789abcdef' for c in lease)):
+                    raise CloudUnavailableError('account work metrics claim malformed')
+                return dict(data)
             platform = data.get('platform', PlatformId.BILIBILI)
             lease = data.get('lease_token')
             if (platform not in (PlatformId.BILIBILI, PlatformId.BAIDU) or platform not in platforms
@@ -125,6 +138,11 @@ class CloudAgentClient:
         if not decimal_id(work_id):
             raise ValueError('invalid work identity')
         return _expect_data(self._transport('POST', f'/api/v1/cloud-agent/work-metrics/{work_id}/report', body, _bearer(token)))
+
+    def report_account_work_metrics(self, token, media_account_id, body):
+        if not decimal_id(media_account_id):
+            raise ValueError('invalid media account identity')
+        return _expect_data(self._transport('POST', f'/api/v1/cloud-agent/work-metrics/account/{media_account_id}/report', body, _bearer(token)))
 
     def _claim_interaction_work(self, token, path, supported_platforms, request_key):
         body = {} if supported_platforms is None else {'supported_platforms': list(supported_platforms)}
@@ -188,6 +206,11 @@ class CloudAgentClient:
         if not decimal_id(work_id):
             raise ValueError('invalid comment sync work identity')
         return self._report_interaction_work(token, f'{COMMENT_SYNC_PATH}/{work_id}/report', body)
+
+    def report_account_comment_sync(self, token, media_account_id, body):
+        if not decimal_id(media_account_id):
+            raise ValueError('invalid comment sync media account identity')
+        return self._report_interaction_work(token, f'{COMMENT_SYNC_PATH}/account/{media_account_id}/report', body)
 
     # ---- 准入与绑定 ----
 
@@ -355,19 +378,6 @@ class CloudAgentClient:
                 raise ValueError('canonical publication identity required')
         return dict(_expect_data(self._transport('GET',
             f'/api/v1/cloud-agent/publication-task/{task_id}/attempt/{attempt_id}', None, _bearer(token))))
-
-    def publication_human(self,token,task_id,attempt_id,revision,*,resume,capacity=None):
-        for value in (task_id,attempt_id,revision):
-            if not isinstance(value,str) or not value.isascii() or not value.isdecimal() or str(int(value)) != value or not 0 < int(value) <= 18446744073709551615:
-                raise ValueError('canonical publication identity required')
-        path = f'/api/v1/cloud-agent/publication-task/{task_id}'
-        if resume:
-            method,path,body = 'POST',path+'/resume',{'attempt_id':attempt_id,'expected_revision':revision}
-            if capacity is not None:
-                body['capacity'] = _publication_capacity(capacity)
-        else:
-            method,path,body = 'GET',path+f'/attempt/{attempt_id}/scene?expected_revision={revision}',None
-        return dict(_expect_data(self._transport(method,path,body,_bearer(token))))
 
     # ---- 文件传输 ----
     #

@@ -54,7 +54,7 @@ class TaskCheckpointModel(Base):
     __table_args__ = {'info': {'unique_rules': (
         {'name': 'uq_checkpoint_attempt', 'columns': ('cloud_env','user_id','task_type','task_id','attempt_id'), 'where': text('attempt_id IS NOT NULL')},
         {'name': 'uq_checkpoint_task', 'columns': ('cloud_env','user_id','task_type','task_id'), 'where': text('attempt_id IS NULL')},
-        {'name': 'uq_publication_profile', 'columns': ('bit_profile_id',), 'where': text(f"task_type='{TASK_TYPE_PUBLICATION}' AND checkpoint_status<>'{PublicationCheckpointStatus.SETTLED}'")},
+        {'name': 'uq_publication_profile', 'columns': ('bit_profile_id',), 'where': text(f"task_type='{TASK_TYPE_PUBLICATION}' AND checkpoint_status='{PublicationCheckpointStatus.OPEN}'")},
         {'name': 'uq_publication_attempt', 'columns': ('cloud_env','user_id','attempt_id'), 'where': text(f"task_type='{TASK_TYPE_PUBLICATION}'")},
     )}}
 

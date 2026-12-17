@@ -18,7 +18,9 @@ from wt_media_agent.runtime.constants import (
     PublicationReport,
     PublicationStage,
     PublicationStatus,
+    PublishMethod,
 )
+import json
 from wt_media_agent.storage.publication import ExecutionIdentity, JournalConflict, _environment, publication_content, publication_file_evidence
 from wt_media_agent.platforms.publish import PublicationInputError, parse_scheduled_publish_at
 from wt_media_agent.services.files.verified_download import ResourceVerificationError, download_verified
@@ -37,6 +39,26 @@ class CloudExecutionStopped(PublicationInputError):
         self.reason = reason
 
 
+def _has_bilibili_direct_cookies(env) -> bool:
+    if not isinstance(env, dict):
+        return False
+    raw = env.get('cookie')
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return False
+    if not isinstance(raw, list):
+        return False
+    return any(
+        isinstance(c, dict)
+        and c.get('name') == 'bili_jct'
+        and isinstance(c.get('value'), str)
+        and bool(c['value'].strip())
+        for c in raw
+    )
+
+
 @dataclass(frozen=True)
 class PreparedPublication:
     identity: ExecutionIdentity
@@ -46,14 +68,16 @@ class PreparedPublication:
     portrait_cover: Path | None = None
     space_cover: Path | None = None
     headless: bool = True
+    environment: dict | None = None
+    publish_method: str = PublishMethod.BROWSER
 
 
 
 
 class PublicationPreparation:
-    def __init__(self, cloud, bitbrowser, journal, claims, directory, *, cloud_env: str, capacity=None, preparation_timeout=3600.0):
+    def __init__(self, cloud, bitbrowser, journal, claims, directory, *, cloud_env: str, capacity=None, preparation_timeout=3600.0, blob_cache=None):
         self.cloud_env=_environment(cloud_env)
-        self.cloud=cloud;self.bitbrowser=bitbrowser;self.journal=journal;self.claims=claims;self.directory=Path(directory);self._fresh=set();self._prepared=set();self._report_locks={};self._locks_guard=RLock()
+        self.cloud=cloud;self.bitbrowser=bitbrowser;self.journal=journal;self.claims=claims;self.directory=Path(directory);self.blob_cache=blob_cache;self._fresh=set();self._prepared=set();self._report_locks={};self._locks_guard=RLock()
         if type(preparation_timeout) not in (int, float) or not math.isfinite(preparation_timeout) or preparation_timeout <= 0:
             raise ValueError('positive preparation timeout required')
         self.preparation_timeout=preparation_timeout
@@ -202,32 +226,63 @@ class PublicationPreparation:
             started = time.monotonic()
             task_log(f'开始下载{label}（任务快照 {grants[name]["size"]} 字节，下载后校验字节数和 SHA-256）')
             try:
-                download_verified(grants[name], target, current=current, deadline=deadline,
-                    on_fallback=lambda reason: task_log(f'{label}分段下载失败（{reason}），改用完整下载', 'WARN'))
+                if self.blob_cache is not None:
+                    cache_hit = self.blob_cache.materialize(
+                        grants[name],
+                        target,
+                        fetch=download_verified,
+                        current=current,
+                        deadline=deadline,
+                        on_fallback=lambda reason: task_log(f'{label}分段下载失败（{reason}），改用完整下载', 'WARN'),
+                    )
+                else:
+                    cache_hit = False
+                    download_verified(grants[name], target, current=current, deadline=deadline,
+                        on_fallback=lambda reason: task_log(f'{label}分段下载失败（{reason}），改用完整下载', 'WARN'))
             except ResourceVerificationError as error:
                 task_log(f'{label}准备失败，耗时 {time.monotonic() - started:.2f} 秒。{error}', 'ERROR')
                 raise
-            task_log(f'{label}字节数和 SHA-256 校验通过，耗时 {time.monotonic() - started:.2f} 秒')
+            if cache_hit:
+                task_log(f'命中本机媒体缓存，跳过重复下载{label}（{grants[name]["size"]} 字节，耗时 {time.monotonic() - started:.2f} 秒）')
+            else:
+                task_log(f'{label}字节数和 SHA-256 校验通过，耗时 {time.monotonic() - started:.2f} 秒')
         on_activity('check_account')
         check_current()
         headless = state['input'].get('auto_submit') is not False
+        endpoint = ''
+        environment = None
+        publish_method = PublishMethod.BROWSER
         with self.journal.profile_operations.registration(identity.bit_profile_id):
             if not self.journal.profile_available(identity):
                 raise JournalConflict('Profile has another unresolved local holder')
             check_current()
-            task_log('以无头模式启动原账号窗口' if headless else '以有头模式启动原账号窗口')
-            if headless:
-                endpoint = self.bitbrowser.open_profile_for_publication(identity.bit_profile_id)
-            else:
-                def before_open():
-                    self.journal.mark_manual_window(identity)
-                endpoint = self.bitbrowser.open_profile_for_publication(identity.bit_profile_id,
-                                                                        headless=False, before_open=before_open)
-                self.journal.mark_manual_window(identity, endpoint=endpoint)
+            requested_method = claim.get('publish_method')
+            if task['platform'] == PlatformId.BILIBILI and headless and requested_method != 'browser_ui':
+                read_env = getattr(self.bitbrowser, 'read_request_environment', None)
+                if callable(read_env):
+                    try:
+                        candidate = read_env(identity.bit_profile_id)
+                    except Exception:
+                        candidate = None
+                    if _has_bilibili_direct_cookies(candidate):
+                        environment = candidate
+                        publish_method = PublishMethod.API
+                        task_log('使用直连 API（UPOS）模式执行 B 站发布，无需启动浏览器窗口')
+            if publish_method != PublishMethod.API:
+                task_log('以无头模式启动原账号窗口' if headless else '以有头模式启动原账号窗口')
+                if headless:
+                    endpoint = self.bitbrowser.open_profile_for_publication(identity.bit_profile_id)
+                else:
+                    def before_open():
+                        self.journal.mark_manual_window(identity)
+                    endpoint = self.bitbrowser.open_profile_for_publication(identity.bit_profile_id,
+                                                                            headless=False, before_open=before_open)
+                    self.journal.mark_manual_window(identity, endpoint=endpoint)
         self._prepared.add(identity.key)
         return PreparedPublication(identity,video,cover,endpoint,
             portrait_cover=secondary_cover if secondary=='portrait_cover' else None,
-            space_cover=secondary_cover if secondary=='space_cover' else None, headless=headless)
+            space_cover=secondary_cover if secondary=='space_cover' else None,
+            headless=headless, environment=environment, publish_method=publish_method)
 
     def mark_ready(self, token: str, identity: ExecutionIdentity):
         """The platform calls back only after initial live identity verification."""

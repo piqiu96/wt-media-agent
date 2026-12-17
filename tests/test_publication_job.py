@@ -145,7 +145,7 @@ class PublicationJobTests(unittest.TestCase):
             self.j.get(self.i)['result_hash'], self.cloud.stored_hash)
         result = self.run_job()
         self.assertEqual(result['status'], 'uncertain')
-        self.assertEqual(result['error_code'], 'MANUAL_SUBMISSION_PENDING')
+        self.assertEqual(result['error_code'], 'submit_manual_pending')
         self.assertIn('请在原窗口处理竖版封面、预约时间', result['error_message'])
         self.assertEqual(self.job.task_logs.append.call_args.args[-1], result['error_message'])
         self.assertEqual(self.job.task_logs.append.call_args.kwargs['level'], 'WARN')
@@ -199,23 +199,26 @@ class PublicationJobTests(unittest.TestCase):
         result = self.run_job()
         self.assertEqual(result['status'], 'uncertain')
         self.assertEqual(self.j.get(self.i)['manual_receipt'], {'id': '123456', 'scheduled_unix': 0})
+        # First immediate send during observe_manual_receipt failed (ConnectionError),
+        # so recover() retries immediately even before the manual window closes.
+        self.assertEqual(len(delivered), 1)
+        self.assertFalse(delivered[0].get('scene_closed', False))
         self.job.recover('token', self.i.user_id)
-        self.assertEqual(delivered, [])
-        self.bit.publication_scene_is_closed.return_value = True
-        self.job.recover('token', self.i.user_id, attempt_active=lambda _: True)
-        self.assertEqual(delivered, [])
-        restarted = PublicationJob(self.prep, self.bit, self.job.platform_factory)
-        with patch.object(self.cloud, 'supports_manual_publication_receipt', return_value=False):
-            restarted.recover('token', self.i.user_id)
-        self.assertEqual(delivered, [])
-        self.assertTrue(self.cloud.reports[-1][1]['scene_closed'])
-        restarted.recover('token', self.i.user_id)
+        self.assertEqual(len(delivered), 2)
+        self.assertEqual(delivered[1]['manual_receipt'], {'id': '123456', 'scheduled_unix': 0})
+        self.assertFalse(delivered[1].get('scene_closed', False))
+        # Window is still open, so local journal stays unsettled until close is verified.
         self.assertEqual(self.j.get(self.i)['phase'], 'result_saved')
+        self.assertTrue(self.j.profile_in_use(self.i.bit_profile_id))
+
+        # Once the operator closes the browser window, recover() sends scene_closed=True and settles.
+        self.bit.publication_scene_is_closed.return_value = True
+        restarted = PublicationJob(self.prep, self.bit, self.job.platform_factory)
         restarted.recover('token', self.i.user_id)
-        self.assertEqual(delivered[0], delivered[1])
-        self.assertEqual(delivered[1]['result'], result)
-        self.assertTrue(delivered[1]['scene_closed'])
+        self.assertTrue(delivered[-1]['scene_closed'])
+        self.assertEqual(delivered[-1]['result'], result)
         self.assertEqual(self.j.get(self.i)['phase'], 'settled')
+        self.assertFalse(self.j.profile_in_use(self.i.bit_profile_id))
         self.assertEqual(self.platform.clicks, 0)
 
     def test_distinct_manual_receipts_clear_the_candidate(self):
@@ -228,56 +231,6 @@ class PublicationJobTests(unittest.TestCase):
         self.assertTrue(self.j.get(self.i)['manual_receipt_conflict'])
         self.assertNotIn('manual_receipt', self.j.get(self.i))
         self.assertFalse(self.j.observe_manual_receipt(self.i, first))
-
-    def test_manual_baidu_attempt_parks_before_upload_then_hands_off(self):
-        self.prepare_manual_attempt()
-        entered, shown = Event(), Event()
-        results = []
-        self.session.page.bring_to_front = Mock()
-        self.session.retain_page = Mock()
-        self.bit.close_profile_verified = Mock()
-        self.bit.publication_scene_is_closed = Mock(return_value=False)
-        fill = self.platform.fill_form
-
-        def resolve_restored_draft(page, payload, **options):
-            self.assertTrue(options['manual'])
-            entered.set()
-            options['wait_for_human'](shown.set)
-            fill(page, payload, **options)
-
-        self.platform.fill_form = resolve_restored_draft
-        report = self.cloud.report_publication
-
-        def manual_report(token, task, operation, packet):
-            reply = report(token, task, operation, packet)
-            if operation == 'report' and packet.get('stage') == 'submitting':
-                return {'stop_requested': False, 'allow_submit': False, 'allow_manual_handoff': True}
-            return reply
-
-        self.cloud.report_publication = manual_report
-        self.cloud.publication_human = lambda token, task, attempt, revision, *, resume, capacity: {
-            'attempt_id': attempt, 'stop_requested': False, 'allow_submit': False,
-            'task_status': 'running' if resume else 'awaiting_human', 'scene_parked': not resume,
-        }
-        worker = Thread(target=lambda: results.append(self.run_job()), daemon=True)
-        worker.start()
-        self.assertTrue(entered.wait(2))
-        for _ in range(100):
-            try:
-                self.job.handle_human_action('memory-only-token', self.i.user_id, self.i.task_id, self.i.attempt_id, '5', resume=False)
-                break
-            except JournalConflict:
-                Event().wait(.01)
-        self.assertTrue(shown.wait(2))
-        self.assertEqual(self.platform.fills, 0)
-        self.bit.close_profile_verified.assert_not_called()
-        self.job.handle_human_action('memory-only-token', self.i.user_id, self.i.task_id, self.i.attempt_id, '5', resume=True)
-        worker.join(3)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(results[0]['error_code'], 'MANUAL_SUBMISSION_PENDING')
-        self.assertEqual((self.platform.fills, self.platform.clicks), (1, 0))
-        self.session.retain_page.assert_called_once()
-        self.bit.close_profile_verified.assert_not_called()
 
     def test_manual_does_not_hand_off_when_completion_ack_is_lost(self):
         self.prepare_manual_attempt()
@@ -406,9 +359,9 @@ class PublicationJobTests(unittest.TestCase):
         result = self.run_job()
 
         self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['error_code'], 'account_auth_expired')
         self.assertTrue(result['evidence']['not_submitted'])
         self.assertIn('登录', result['error_message'])
-        self.assertIn('账号名称', result['error_message'])
         self.assertIn(result['error_message'], logs)
         self.assertEqual(closes, [((self.i.bit_profile_id, '127.0.0.1:9999'), {'owned_only': True})])
         self.assertEqual((self.platform.fills, self.platform.clicks), (0, 0))
@@ -449,71 +402,6 @@ class PublicationJobTests(unittest.TestCase):
         self.assertEqual(self.platform.clicks,1)
         self.assertEqual(len(self.job.journal.pending(self.i.cloud_env,'3')),1)
         self.assertEqual(self.job.journal.get(self.i)['phase'],'settled')
-
-    def test_human_scene_continues_same_stack_and_rechecks_cloud_without_refill(self):
-        entered, shown, result = Event(), Event(), []
-        original_fill = self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
-            original_fill(page,payload,stopped=stopped,replace_matching_draft=replace_matching_draft)
-            entered.set()
-            wait_for_human(shown.set)
-        self.platform.fill_form = fill
-        calls=[]
-        def check(token,task,attempt,revision,*,resume=False,capacity=None):
-            calls.append(resume)
-            return {'stop_requested':False,'allow_submit':False,'task_status':'running' if resume else 'awaiting_human','attempt_id':attempt,'scene_parked':not resume}
-        self.cloud.publication_human = check
-        worker=Thread(target=lambda:result.append(self.run_job()),daemon=True)
-        worker.start()
-        self.assertTrue(entered.wait(2))
-        # The operation must be registered before the UI can touch this scene.
-        for _ in range(100):
-            try:
-                self.job.handle_human_action('memory-only-token',self.i.user_id,self.i.task_id,self.i.attempt_id,'5',resume=False)
-                break
-            except JournalConflict:
-                Event().wait(.01)
-        self.assertTrue(shown.wait(2))
-        with self.assertRaises(JournalConflict):
-            self.job.handle_human_action('other-token',self.i.user_id,self.i.task_id,self.i.attempt_id,'5',resume=True)
-        self.job.handle_human_action('memory-only-token',self.i.user_id,self.i.task_id,self.i.attempt_id,'5',resume=True)
-        worker.join(3)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(result[0]['status'],'reviewing')
-        self.assertEqual((self.platform.fills,self.platform.clicks),(1,1))
-        self.assertEqual(calls,[False,True])
-        with self.assertRaises(JournalConflict):
-            self.job.handle_human_action('memory-only-token',self.i.user_id,self.i.task_id,self.i.attempt_id,'5',resume=True)
-        self.assertEqual(calls,[False,True])
-        self.assertEqual((self.platform.fills,self.platform.clicks),(1,1))
-        with self.assertRaises(JournalConflict):
-            self.job.handle_human_action('memory-only-token',self.i.user_id,self.i.task_id,self.i.attempt_id,'6',resume=True)
-
-    def test_human_continuation_rechecks_changed_account_before_submit(self):
-        original_fill=self.platform.fill_form
-        def fill(page,payload,*,stopped,replace_matching_draft=False,wait_for_human=None,on_activity=None,manual=False):
-            original_fill(page,payload,stopped=stopped)
-            wait_for_human(lambda:None)
-        self.platform.fill_form=fill
-        original=self.job.cloud.report_publication
-        def report(token,task,operation,packet):
-            value=original(token,task,operation,packet)
-            if packet.get('stage')=='awaiting_human':
-                self.live_identity.return_value={'login_status':'normal','platform_account_id':'changed-account'}
-            return value
-        self.job.cloud.report_publication=report
-        self.job.cloud.publication_human=lambda *args,**kw:{'stop_requested':False,'allow_submit':False,'task_status':'running','attempt_id':self.i.attempt_id,'scene_parked':False}
-        result=[]
-        thread=Thread(target=lambda:result.append(self.run_job()),daemon=True);thread.start()
-        for _ in range(200):
-            try:
-                self.job.handle_human_action('memory-only-token',self.i.user_id,self.i.task_id,self.i.attempt_id,'5',resume=True)
-                break
-            except JournalConflict: Event().wait(.01)
-        thread.join(3)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(result[0]['status'],'failed')
-        self.assertEqual((self.platform.fills,self.platform.clicks),(1,0))
 
     def test_cache_cleanup_follows_ack_without_reposting_on_retry(self):
         from wt_media_agent.runner.publication_cache import PublicationCacheCleanup
@@ -867,7 +755,7 @@ class PublicationJobTests(unittest.TestCase):
         self.cloud.report_publication=stop
         result=self.run_job()
         self.assertEqual(result['status'],'failed')
-        self.assertEqual(result['error_code'],'PUBLICATION_INPUT_CHANGED')
+        self.assertEqual(result['error_code'],'content_input_changed')
         self.assertTrue(result['evidence']['scene_closed'])
         self.assertTrue(result['evidence']['not_submitted'])
         self.assertEqual(self.platform.clicks,0)
@@ -932,7 +820,7 @@ class PublicationJobTests(unittest.TestCase):
         self.platform.fill_form = reject
         result = self.run_job()
         self.assertEqual(result['status'], 'failed')
-        self.assertEqual(result['error_code'], 'PUBLICATION_NOT_SUBMITTED')
+        self.assertEqual(result['error_code'], 'platform_tag_rejected')
         self.assertIn('第5个标签', result['error_message'])
         self.assertNotIn('private upstream', str(result))
         self.assertTrue(result['evidence']['not_submitted'])
@@ -945,8 +833,8 @@ class PublicationJobTests(unittest.TestCase):
         self.platform.fill_form = reject
         result = self.run_job()
         self.assertEqual(result['status'], 'failed')
-        self.assertEqual(result['error_code'], 'PUBLICATION_NOT_SUBMITTED')
-        self.assertIn('平台恢复了未提交的视频', result['error_message'])
+        self.assertEqual(result['error_code'], 'platform_draft_exists')
+        self.assertIn('旧草稿', result['error_message'])
         self.assertNotIn('private browser', str(result))
         self.assertTrue(result['evidence']['not_submitted'])
         self.assertEqual(self.platform.clicks, 0)
@@ -1041,3 +929,96 @@ class PublicationJobTests(unittest.TestCase):
         self.assertEqual(self.run_job()['status'],'reviewing')
         self.assertTrue(self.platform.replace_matching_draft)
         self.assertTrue(self.j.get(old)['scene_resolution']['scene_resolved'])
+
+    def test_delivered_uncertain_does_not_repeat_complete_and_releases_late_closed_profile(self):
+        self.closed = False
+        self.bit.is_profile_closed = lambda *a, **kw: self.closed
+        self.platform.fail_click = True
+        self.assertEqual(self.run_job()['status'], 'uncertain')
+        self.assertTrue(self.j.profile_in_use(self.i.bit_profile_id))
+
+        # Now the browser window closes later; recover() must confirm close once and release profile lock.
+        self.closed = True
+        self.job.resolution_poll_interval = 60.0
+        before_completes = sum(1 for op, _ in self.cloud.reports if op == 'complete')
+        self.job.recover('token', self.i.user_id)
+        self.assertFalse(self.j.profile_in_use(self.i.bit_profile_id))
+        after_first = sum(1 for op, _ in self.cloud.reports if op == 'complete')
+        self.assertEqual(after_first, before_completes + 1)
+        self.assertTrue(self.cloud.reports[-1][1].get('scene_closed'))
+
+        # Repeated recover() ticks must NOT spam POST .../complete or GET .../attempt.
+        self.cloud.original_publication_attempt = Mock(side_effect=self.cloud.original_publication_attempt)
+        self.job.recover('token', self.i.user_id)
+        self.job.recover('token', self.i.user_id)
+        after_repeat = sum(1 for op, _ in self.cloud.reports if op == 'complete')
+        self.assertEqual(after_repeat, after_first)
+        self.assertEqual(self.cloud.original_publication_attempt.call_count, 0)
+
+    def test_heartbeat_tolerates_two_transient_failures_and_stops_on_third(self):
+        self.job.heartbeat_interval = 0.01
+        heartbeats = {'count': 0}
+        recovered = Event()
+        original = self.cloud.report_publication
+
+        def flaky_report(token, task, op, packet):
+            if op == 'report' and 'stage' not in packet and 'activity' not in packet:
+                heartbeats['count'] += 1
+                if heartbeats['count'] <= 2:
+                    raise ConnectionError('transient jitter')
+                recovered.set()
+            return original(token, task, op, packet)
+
+        self.cloud.report_publication = flaky_report
+        fill = self.platform.fill_form
+
+        def wait_for_recovery(page, payload, **kw):
+            self.assertTrue(recovered.wait(2), 'heartbeat should survive 2 failures and recover on 3rd')
+            fill(page, payload, **kw)
+
+        self.platform.fill_form = wait_for_recovery
+        result = self.run_job()
+        self.assertEqual(result['status'], 'reviewing')
+        self.assertGreaterEqual(heartbeats['count'], 3)
+
+    def test_heartbeat_three_consecutive_failures_abort_with_heartbeat_timeout_code(self):
+        import time
+        self.job.heartbeat_interval = 0.01
+        self.job.close_retry_delay = 0.0
+        original = self.cloud.report_publication
+
+        def failing_heartbeat(token, task, op, packet):
+            if op == 'report' and 'stage' not in packet and 'activity' not in packet:
+                raise ConnectionError('cloud unreachable')
+            return original(token, task, op, packet)
+
+        self.cloud.report_publication = failing_heartbeat
+
+        def wait_until_stopped(page, payload, *, stopped, **kw):
+            deadline = time.monotonic() + 2.0
+            while not stopped() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if stopped():
+                raise RuntimeError('stopped by heartbeat loss')
+
+        self.platform.fill_form = wait_until_stopped
+        result = self.run_job()
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['error_code'], 'agent_heartbeat_timeout')
+        self.assertEqual(self.platform.clicks, 0)
+
+    def test_pre_submit_close_retries_three_times_and_marks_close_unconfirmed(self):
+        self.job.close_retry_delay = 0.0
+        self.platform.fill_form = Mock(side_effect=ValueError('pre-submit error'))
+        attempts = {'count': 0}
+
+        def close_fails(*args, **kwargs):
+            attempts['count'] += 1
+            return False
+
+        self.bit.close_profile_verified = close_fails
+        result = self.run_job()
+        self.assertEqual(attempts['count'], 3)
+        self.assertEqual(result['status'], 'uncertain')
+        self.assertEqual(result['error_code'], 'browser_close_unconfirmed')
+        self.assertEqual(self.platform.clicks, 0)

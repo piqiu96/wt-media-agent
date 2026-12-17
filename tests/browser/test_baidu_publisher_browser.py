@@ -592,18 +592,16 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
         self.assertEqual(self.external,[])
 
-    def test_invisible_or_empty_passport_widget_does_not_request_human(self):
+    def test_invisible_or_empty_passport_widget_does_not_fail(self):
         self.publisher.page = self.page
-        self.publisher._wait_for_human = lambda show: self.fail('invisible widget must not park execution')
         for markup in ('<div class="passMod_dialog-wrapper" style="width:100px;height:100px;opacity:0">security verification</div>',
                        '<div class="passMod_dialog-wrapper" style="width:100px;height:100px"></div>'):
             self.page.evaluate('(html)=>document.body.insertAdjacentHTML("beforeend",html)', markup)
             self.assertEqual(self.publisher._check(), '/builder/rc/edit')
             self.page.locator('.passMod_dialog-wrapper').evaluate('(e)=>e.remove()')
 
-    def test_transient_passport_widget_settles_without_requesting_human(self):
+    def test_transient_passport_widget_settles_without_failing(self):
         self.publisher.page = self.page
-        self.publisher._wait_for_human = lambda show: self.fail('transient widget must not park execution')
         self.page.evaluate("""() => {
           const e=document.createElement('div');e.className='passMod_dialog-wrapper';
           e.textContent='security verification';document.body.append(e);
@@ -621,23 +619,13 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
         self.assertEqual(self.page.evaluate('window.finalClicks'), 0)
 
-    def test_human_pause_keeps_same_editor_and_blocks_manual_publish(self):
+    def test_persistent_passport_challenge_raises_verification_error(self):
         self.home+='<div class="passMod_dialog-wrapper">security verification</div>'
-        waits=[]
-        def human(show):
-            waits.append(self.page.url)
-            show()
-            blocked=self.page.evaluate("fetch('/pcui/article/publish?type=video',{method:'POST'}).then(()=>false).catch(()=>true)")
-            self.assertTrue(blocked)
-            self.page.locator('.passMod_dialog-wrapper').evaluate('(node)=>node.remove()')
-        self.publisher.fill_form(self.page,self.payload,stopped=lambda:False,wait_for_human=human)
-        self.assertEqual(waits,['https://baijiahao.baidu.com/builder/rc/home'])
-        self.assertEqual(self.page.evaluate('window.selectedVideoSize'),self.video.stat().st_size)
-        self.assertEqual(self.page.evaluate('window.finalClicks'),0)
-        self.publisher.submit()
-        self.assertEqual(self.publisher.read_receipt()['platform_work_id'],'1862233438702758904')
-        self.assertEqual(self.page.evaluate('window.finalClicks'),1)
-        self.assertEqual(self.external,[])
+        with self.assertRaises(PublicationAccountActionRequired) as ctx:
+            self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
+        self.assertTrue(ctx.exception.verification)
+        self.assertEqual(self.page.evaluate('window.finalClicks || 0'),0)
+        self.assertEqual(self.publish_posts,[])
 
     def test_full_navigation_upload_and_fill_do_not_submit(self):
         self.publisher.fill_form(self.page,self.payload,stopped=lambda:False)
@@ -832,24 +820,11 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.locator('[contenteditable]').inner_text(),'default filename')
         self.assertEqual(self.page.evaluate('window.finalClicks'),0)
 
-    def test_manual_draft_conflict_waits_for_blank_editor_on_same_page(self):
-        self.page.add_init_script('window.fixtureRestoreEditor = !sessionStorage.getItem("discarded-test-draft")')
-        waits = []
-
-        def resolve_draft(show):
-            waits.append(self.page.url)
-            show()
-            self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
-            self.assertEqual(self.page.locator('[contenteditable]').inner_text(), 'default filename')
-            if len(waits) == 2:
-                self.page.evaluate('sessionStorage.setItem("discarded-test-draft", "1")')
-                self.page.reload(wait_until='domcontentloaded')
-
-        self.publisher.fill_form(self.page, self.payload, stopped=lambda: False,
-                                 wait_for_human=resolve_draft, manual=True)
-        self.assertEqual(waits, ['https://baijiahao.baidu.com/builder/rc/edit'] * 2)
-        self.assertEqual(self.page.evaluate('window.selectedVideoSize'), self.video.stat().st_size)
-        self.assertEqual(self.cover_processes, ['0', '1'])
+    def test_manual_draft_conflict_raises_existing_draft(self):
+        self.page.add_init_script('window.fixtureRestoreEditor = true')
+        with self.assertRaisesRegex(ExistingPublicationDraft, 'prior video'):
+            self.publisher.fill_form(self.page, self.payload, stopped=lambda: False, manual=True)
+        self.assertIsNone(self.page.evaluate('window.selectedVideoSize'))
         self.assertEqual(self.publish_posts, [])
 
     def test_matching_unsubmitted_draft_replaces_current_video_without_adding_another(self):
@@ -897,3 +872,67 @@ class BrowserPublisherBrowserTests(unittest.TestCase):
         with self.assertRaises(PlatformFormError):self.publisher.submit()
         self.assertEqual(self.page.locator('[role=dialog]:visible').count(),1)
         self.assertEqual(self.page.evaluate('window.finalClicks'),1)
+
+    def test_blue_topic_dropdown_selects_real_topics_and_verifies_submit(self):
+        self.page.evaluate("""() => {
+            window.fixtureTopicCatalog = {
+                '三角洲行动': [
+                    {id: '169912586968523052', title: '三角洲行动', readCount: '41.6亿次阅读'},
+                    {id: '2', title: '三角洲行动手游', readCount: '1467.2万次阅读'},
+                ],
+                '游戏更新': [
+                    {id: '166740268046998535', title: '游戏更新', readCount: '74.3万次阅读'},
+                ],
+                '不存在的话题': [
+                    {id: '0', title: '不存在的话题', readCount: '新建话题'},
+                ],
+            };
+            window.fixtureEditor();
+        }""")
+        self.payload = replace(
+            self.payload,
+            content={
+                'description': '三角洲：白嫖新皮肤别漏领',
+                'topics': '#三角洲行动 #游戏更新',
+                'declaration': '无需声明',
+            },
+        )
+        self.fill()
+        tags = self.page.locator('[contenteditable=true] span.video-title-tag[data-tag-type="topic"]')
+        self.assertEqual(tags.count(), 2)
+        self.assertEqual(
+            tags.evaluate_all("es => es.map(e => [e.getAttribute('data-tag-id'), e.textContent])"),
+            [['169912586968523052', '#三角洲行动#'], ['166740268046998535', '#游戏更新#']],
+        )
+        self.assertEqual(
+            self.publisher._description,
+            '三角洲：白嫖新皮肤别漏领 #三角洲行动# #游戏更新#',
+        )
+        self.publisher.submit()
+        self.assertEqual(self.publisher.read_receipt(), {'platform_work_id': '1862233438702758904'})
+        self.assertEqual(self.publish_posts, [{
+            'title': ['三角洲：白嫖新皮肤别漏领 #三角洲行动# #游戏更新#'],
+            'bjhtopic_ids[0]': ['169912586968523052'],
+            'bjhtopic_ids[1]': ['166740268046998535'],
+        }])
+
+    def test_blue_topic_chip_tampering_blocks_submit(self):
+        self.page.evaluate("""() => {
+            window.fixtureTopicCatalog = {
+                '三角洲行动': [{id: '169912586968523052', title: '三角洲行动', readCount: '41.6亿次阅读'}],
+            };
+            window.fixtureEditor();
+        }""")
+        self.payload = replace(
+            self.payload,
+            content={'description': '确认描述', 'topics': '#三角洲行动', 'declaration': '无需声明'},
+        )
+        self.fill()
+        # Strip the blue chip wrapper while preserving identical textContent -> must be caught!
+        self.page.evaluate("""() => {
+            const ed = document.querySelector('[contenteditable]');
+            ed.textContent = ed.textContent;
+        }""")
+        with self.assertRaises(PlatformFormError):
+            self.publisher.submit()
+        self.assertEqual(self.page.evaluate('window.finalClicks'), 0)

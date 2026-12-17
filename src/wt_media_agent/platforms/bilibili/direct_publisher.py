@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, Mapping
@@ -14,6 +15,7 @@ from wt_media_agent.platforms.bilibili.rules import (
     ADD_PATH,
     CREATOR_ORIGIN,
     NAV_URL,
+    PRE_PATH,
     TYPE_PATH,
     BilibiliPublicationError,
     cover_upload_url,
@@ -21,9 +23,12 @@ from wt_media_agent.platforms.bilibili.rules import (
     matching_partition,
     submission_id,
 )
+
+logger = logging.getLogger(__name__)
 from wt_media_agent.platforms.core.errors import ProfileHttpError
 from wt_media_agent.platforms.publish import (
     PublicationAccountActionRequired,
+    PublicationAccountUidMismatch,
     PublicationInputError,
     PublishControl,
     PublishPayload,
@@ -35,7 +40,9 @@ PREUPLOAD_URL = CREATOR_ORIGIN + "/preupload"
 COVER_UPLOAD_URL = CREATOR_ORIGIN + "/x/vu/web/cover/up"
 ADD_V3_URL = CREATOR_ORIGIN + ADD_PATH
 PARTITION_LIST_URL = CREATOR_ORIGIN + TYPE_PATH
-_DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024
+_DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
+_MAX_CHUNK_SIZE = 4 * 1024 * 1024
+_UPCDN_CANDIDATES = ("ws", "qn", "bda2")
 _ALLOWED_UPOS_HOST_SUFFIXES = (".bilivideo.com", ".hdslb.com", ".bilibili.com", ".acgvideo.com")
 _BILIBILI_COOKIE_DOMAINS = PLATFORM_COOKIE_DOMAINS[PlatformId.BILIBILI]
 
@@ -202,17 +209,27 @@ class BilibiliDirectPublisher:
         if total_size <= 0:
             raise PublicationInputError("待投稿视频文件为空")
         cover_uri = ""
-        if payload.cover is not None:
+        cover43_uri = ""
+        if payload.cover is not None and payload.space_cover is not None:
+            # In WT Media Bilibili payload: cover is 4:3 feed cover, space_cover is 16:9 main/space cover.
+            cover43_path = Path(payload.cover)
+            if not cover43_path.is_file():
+                raise PublicationInputError("B站4:3推荐封面文件不存在")
+            cover43_uri = _encode_cover_data_uri(cover43_path)
+            space_cover_path = Path(payload.space_cover)
+            if not space_cover_path.is_file():
+                raise PublicationInputError("B站16:9空间封面文件不存在")
+            cover_uri = _encode_cover_data_uri(space_cover_path)
+        elif payload.cover is not None:
             cover_path = Path(payload.cover)
             if not cover_path.is_file():
                 raise PublicationInputError("B站封面文件不存在")
             cover_uri = _encode_cover_data_uri(cover_path)
-        space_cover_uri = ""
-        if payload.space_cover is not None:
+        elif payload.space_cover is not None:
             space_cover_path = Path(payload.space_cover)
             if not space_cover_path.is_file():
-                raise PublicationInputError("B站4:3封面文件不存在")
-            space_cover_uri = _encode_cover_data_uri(space_cover_path)
+                raise PublicationInputError("B站16:9空间封面文件不存在")
+            cover_uri = _encode_cover_data_uri(space_cover_path)
 
         session = self._open_session()
         try:
@@ -220,9 +237,11 @@ class BilibiliDirectPublisher:
             nav_resp = self._call(session, "GET", NAV_URL, timeout=15)
             identity = identify_bilibili([], nav_resp.get("json") if nav_resp.get("status") == 200 else None)
             if identity.get("login_status") in ("not_logged_in", "expired"):
-                raise PublicationAccountActionRequired()
-            if identity.get("login_status") != "normal" or identity.get("platform_account_id") != payload.platform_uid:
-                raise PublicationInputError("B站当前登录身份与原任务不一致或登录已失效")
+                raise PublicationAccountActionRequired(login_status=identity.get("login_status"))
+            if identity.get("login_status") != "normal":
+                raise PublicationInputError("未能核对B站账号登录状态")
+            if identity.get("platform_account_id") != payload.platform_uid:
+                raise PublicationAccountUidMismatch("B站当前登录账号与任务账号不一致")
 
             # 2. Verify partition catalog matches confirmed partition_id + name
             cat_resp = self._call(session, "GET", PARTITION_LIST_URL, timeout=15)
@@ -236,49 +255,74 @@ class BilibiliDirectPublisher:
 
             control.on_prepared()
             control.check_stopped()
+            if control.on_activity is not None:
+                control.on_activity("upload_video")
 
-            # 3. UPOS preupload
-            pre_query = urlencode(
-                {
-                    "name": video_path.name,
-                    "size": total_size,
-                    "r": "upos",
-                    "profile": "ugcfx/bup",
-                    "ssl": 0,
-                    "version": "2.14.0.0",
-                    "build": 2140000,
-                    "upcdn": "bda2",
-                    "probe_version": 20221109,
-                }
-            )
-            pre = self._call(session, "GET", PREUPLOAD_URL + "?" + pre_query, timeout=20)
-            pre_body = pre.get("json") if isinstance(pre.get("json"), Mapping) else {}
-            if pre.get("status") != 200 or pre_body.get("OK") != 1:
+            # 3. UPOS preupload (prefer Tencent/Wangsu/Qiniu CDNs that work reliably over proxy)
+            pre_body: Mapping[str, Any] = {}
+            upos_uri = ""
+            auth = ""
+            biz_id = None
+            chunk_size = 0
+            upload_base = ""
+            for upcdn in _UPCDN_CANDIDATES:
+                pre_query = urlencode(
+                    {
+                        "name": video_path.name,
+                        "size": total_size,
+                        "r": "upos",
+                        "profile": "ugcfx/bup",
+                        "ssl": 0,
+                        "version": "2.14.0.0",
+                        "build": 2140000,
+                        "upcdn": upcdn,
+                        "probe_version": 20221109,
+                    }
+                )
+                try:
+                    pre = self._call(session, "GET", PREUPLOAD_URL + "?" + pre_query, timeout=20)
+                except Exception:
+                    continue
+                candidate = pre.get("json") if isinstance(pre.get("json"), Mapping) else {}
+                if pre.get("status") != 200 or candidate.get("OK") != 1:
+                    continue
+                cand_uri = str(candidate.get("upos_uri") or "")
+                cand_auth = str(candidate.get("auth") or "")
+                cand_biz = candidate.get("biz_id")
+                cand_chunk = int(candidate.get("chunk_size") or _DEFAULT_CHUNK_SIZE)
+                if not cand_auth or type(cand_biz) is not int or cand_chunk <= 0:
+                    continue
+                upload_base = _validate_upos_upload_base(candidate.get("endpoint"), cand_uri)
+                pre_body, upos_uri, auth, biz_id = candidate, cand_uri, cand_auth, cand_biz
+                chunk_size = min(cand_chunk, _MAX_CHUNK_SIZE)
+                break
+            if not upload_base or not auth or type(biz_id) is not int or chunk_size <= 0:
                 raise PublicationInputError("B站 UPOS 预上传申请失败")
-            upos_uri = str(pre_body.get("upos_uri") or "")
-            auth = str(pre_body.get("auth") or "")
-            biz_id = pre_body.get("biz_id")
-            chunk_size = int(pre_body.get("chunk_size") or _DEFAULT_CHUNK_SIZE)
-            if not auth or type(biz_id) is not int or chunk_size <= 0:
-                raise PublicationInputError("B站 UPOS 预上传参数不完整")
-            upload_base = _validate_upos_upload_base(pre_body.get("endpoint"), upos_uri)
             upos_headers = {"X-Upos-Auth": auth}
 
             # 4. Initialize multipart upload
-            meta = self._call(session, "POST", upload_base + "?uploads&output=json", headers=upos_headers, timeout=20)
+            init_q = urlencode(
+                {
+                    "output": "json",
+                    "profile": "ugcfx/bup",
+                    "filesize": total_size,
+                    "partsize": chunk_size,
+                    "biz_id": biz_id,
+                }
+            )
+            meta = self._call(session, "POST", upload_base + "?uploads&" + init_q, headers=upos_headers, timeout=20)
             meta_body = meta.get("json") if isinstance(meta.get("json"), Mapping) else {}
             upload_id = str(meta_body.get("upload_id") or "")
             if meta.get("status") != 200 or not upload_id:
+                logger.warning("Bilibili UPOS init failed: http_status=%s body_ok=%s", meta.get("status"), meta_body.get("OK"))
                 raise PublicationInputError("B站 UPOS 分片初始化失败")
 
-            # 5. Stream chunks with stop/activity signals
+            # 5. Stream chunks with stop/activity signals and per-chunk transient retry
             chunks = max(1, math.ceil(total_size / chunk_size))
             parts: list[dict[str, Any]] = []
             with video_path.open("rb") as stream:
                 for index in range(chunks):
                     control.check_stopped()
-                    if control.on_activity is not None:
-                        control.on_activity(f"upos_chunk_{index + 1}_of_{chunks}")
                     start = index * chunk_size
                     blob = stream.read(chunk_size)
                     end = start + len(blob)
@@ -294,14 +338,24 @@ class BilibiliDirectPublisher:
                             "total": total_size,
                         }
                     )
-                    put_resp = self._call(
-                        session,
-                        "PUT",
-                        upload_base + "?" + q,
-                        headers={**upos_headers, "Content-Type": "application/octet-stream"},
-                        data=blob,
-                        timeout=120,
-                    )
+                    put_resp: dict[str, Any] = {}
+                    for attempt_no in range(3):
+                        control.check_stopped()
+                        try:
+                            put_resp = self._call(
+                                session,
+                                "PUT",
+                                upload_base + "?" + q,
+                                headers={**upos_headers, "Content-Type": "application/octet-stream"},
+                                data=blob,
+                                timeout=90,
+                            )
+                        except Exception:
+                            if attempt_no == 2:
+                                raise
+                            continue
+                        if put_resp.get("status") == 200:
+                            break
                     if put_resp.get("status") != 200:
                         raise PublicationInputError(f"B站 UPOS 分片 {index + 1}/{chunks} 上传失败")
                     parts.append({"partNumber": index + 1, "eTag": "etag"})
@@ -328,15 +382,17 @@ class BilibiliDirectPublisher:
             if end_resp.get("status") != 200 or end_body.get("OK") != 1:
                 raise PublicationInputError("B站 UPOS 合并分片失败")
 
-            # 7. Upload 16:9 cover and optional 4:3 space cover before submission barrier
+            # 7. Upload 16:9 main cover and 4:3 feed cover before submission barrier
+            if control.on_activity is not None:
+                control.on_activity("fill_form")
             cover_url = ""
             if cover_uri:
                 control.check_stopped()
                 cover_url = self._upload_cover(session, cover_uri)
-            space_cover_url = ""
-            if space_cover_uri:
+            cover43_url = ""
+            if cover43_uri:
                 control.check_stopped()
-                space_cover_url = self._upload_cover(session, space_cover_uri)
+                cover43_url = self._upload_cover(session, cover43_uri)
 
             copyright_val = (
                 2 if options.get("statement") == "内容为转载" else 1 if options.get("rights_reserved") else 3
@@ -360,13 +416,24 @@ class BilibiliDirectPublisher:
                 "desc_format_id": 0,
                 "desc": str(payload.content.get("description") or ""),
                 "no_reprint": int(bool(options.get("rights_reserved"))),
+                "recreate": -1,
                 "is_only_self": int(options.get("visibility") == "private"),
                 "dtime": int(payload.scheduled_publish_at.timestamp()) if payload.scheduled_publish_at else 0,
                 "csrf": self.csrf,
             }
-            if space_cover_url:
-                submit_body["cover43"] = space_cover_url
+            if cover43_url:
+                submit_body["cover43"] = cover43_url
             statement_id = _resolve_statement_id(options)
+            if statement_id is None and options.get("statement"):
+                pre_resp = self._call(session, "GET", CREATOR_ORIGIN + PRE_PATH, timeout=15)
+                pre_data = (pre_resp.get("json") or {}).get("data") if pre_resp.get("status") == 200 else None
+                mark_list = ((pre_data or {}).get("neutral_mark") or {}).get("mark_list") or []
+                matches = [
+                    r for r in mark_list
+                    if isinstance(r, dict) and r.get("content") == options.get("statement") and type(r.get("id")) is int
+                ]
+                if len(matches) == 1:
+                    statement_id = matches[0]["id"]
             if statement_id is not None:
                 submit_body["creation_statement"] = {"id": statement_id}
 
@@ -382,10 +449,17 @@ class BilibiliDirectPublisher:
                     json=submit_body,
                     timeout=30,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("Bilibili direct add/v3 transport error: %s", type(exc).__name__)
                 raise PublicationInputError("投稿结果待核实，请在原任务核验，勿再次投稿") from None
             add_body = add_resp.get("json") if isinstance(add_resp.get("json"), Mapping) else {}
             if add_resp.get("status") != 200 or add_body.get("code") != 0 or not isinstance(add_body.get("data"), Mapping):
+                logger.warning(
+                    "Bilibili direct add/v3 rejected: http_status=%s code=%s message=%s",
+                    add_resp.get("status"),
+                    add_body.get("code"),
+                    add_body.get("message"),
+                )
                 raise PublicationInputError("未取得可信投稿回执，请在原任务核验，勿再次投稿")
             try:
                 aid = submission_id(add_body["data"].get("aid"))

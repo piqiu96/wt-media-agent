@@ -31,6 +31,14 @@ class BaiduPublishSelectors:
     DIALOG_CONFIRM_BTN = "确定"
     IMAGE_FILE_INPUT = 'input[type=file][accept="image/*"]'
 
+    TOPIC_LIST = '[class*="topicList"]'
+    TOPIC_ITEM = '[class*="topicList"] [class*="topicItem"][role="button"]:visible'
+    TOPIC_ITEM_NAME = '[class*="topicName"]'
+    TOPIC_ITEM_READ_COUNT = '[class*="topicReadCount"]'
+    TOPIC_TAG = 'span.video-title-tag[data-tag-type="topic"]'
+    TOPIC_CREATE_LABEL = "新建话题"
+    TOPIC_SEARCH_PATH = "/pcui/pcpublisher/searchtopic"
+
 
 class BaiduInteractionSelectors:
     """Selectors for Baijiahao work interaction scenes."""

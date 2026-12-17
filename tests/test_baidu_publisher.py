@@ -241,3 +241,39 @@ class BrowserPublisherTests(unittest.TestCase):
                 publisher._verify_identity('4908760199', page=page)
             with self.assertRaises(PublicationInputError):
                 publisher._verify_identity('999999999', page=page)
+
+    def test_parse_and_pick_baidu_topic_candidates(self):
+        from wt_media_agent.platforms.baidu.dom.publish_page import (
+            _editor_matches_confirmed_content,
+            _pick_topic_candidate_index,
+            parse_baidu_topics,
+        )
+
+        self.assertEqual(parse_baidu_topics('#三角洲行动 #游戏更新'), ['三角洲行动', '游戏更新'])
+        self.assertEqual(parse_baidu_topics('#三角洲行动# #游戏更新# #三角洲行动'), ['三角洲行动', '游戏更新'])
+        self.assertEqual(parse_baidu_topics('#三角洲行动#游戏更新'), ['三角洲行动', '游戏更新'])
+        self.assertEqual(parse_baidu_topics(''), [])
+
+        # Exact existing hot topic wins over partial or create-new.
+        candidates = [
+            ('# 三角洲行动手游 #', '1467.2万次阅读'),
+            ('# 三角洲行动 #', '41.6亿次阅读'),
+        ]
+        self.assertEqual(_pick_topic_candidate_index('三角洲行动', candidates, exact_only=True), 1)
+        # Fallback picks first relevant existing hot topic when no exact match exists.
+        self.assertEqual(
+            _pick_topic_candidate_index('三角洲攻略', [('# 三角洲行动攻略 #', '1.9亿次阅读')], exact_only=False),
+            0,
+        )
+        # Never clicks 新建话题 or unrelated stale recommendations.
+        self.assertIsNone(
+            _pick_topic_candidate_index('不存在话题xyz', [('# 不存在话题xyz #', '新建话题')], exact_only=False)
+        )
+        self.assertIsNone(
+            _pick_topic_candidate_index('不存在话题xyz', [('# 枪战高手 #', '97万次阅读')], exact_only=False)
+        )
+
+        content = {'description': '三角洲：白嫖新皮肤别漏领', 'topics': '#三角洲行动 #游戏更新'}
+        self.assertTrue(_editor_matches_confirmed_content('三角洲：白嫖新皮肤别漏领 #三角洲行动 #游戏更新', content))
+        self.assertTrue(_editor_matches_confirmed_content('三角洲：白嫖新皮肤别漏领 #三角洲行动# #游戏更新#', content))
+        self.assertFalse(_editor_matches_confirmed_content('别的视频 #三角洲行动# #游戏更新#', content))

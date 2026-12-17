@@ -115,6 +115,69 @@ class BaiduMetricsCollector:
         finally:
             client.close()
 
+    def collect_account(
+        self,
+        claim: Mapping[str, Any],
+        *,
+        current: Callable[[], bool],
+        deadline: float,
+    ) -> list[dict[str, Any]]:
+        """Pull 1 page (20 items) of Baidu video metrics via `/pcui/article/lists`, then fall back per missed requested work."""
+        from wt_media_agent.platforms.baidu.api import BaiduApi
+
+        profile_id = claim["bit_profile_id"]
+        scope = self._session_scope(claim)
+        if scope is None:
+            raise MetricsError("profile_unavailable")
+        snapshot = self.session_cache.load(scope)
+        if snapshot is None:
+            raise MetricsError("auth_expired")
+        try:
+            environment = dict(self.bitbrowser.read_request_environment(profile_id), cookie=snapshot.cookies)
+        except Exception:
+            raise MetricsError("profile_unavailable") from None
+
+        works = list(claim.get("works") or [])
+        requested_set = {str(w) for w in (claim.get("requested_work_ids") or [])}
+        items: list[dict[str, Any]] = []
+        with self.profile_operations.acquire(profile_id):
+            with BaiduApi.from_environment(environment) as api:
+                if not current():
+                    return items
+                page_stats = api.read_account_metrics_page(page=1, page_size=20)
+                matched: set[str] = set()
+                for w in works:
+                    wid = str(w.get("work_id") or "")
+                    nid = str(w.get("platform_work_id") or "")
+                    sub_id = str(w.get("platform_submission_id") or "")
+                    counts = page_stats.get(sub_id) or page_stats.get(nid)
+                    if wid and nid and counts is not None:
+                        matched.add(wid)
+                        items.append({"work_id": wid, "platform_work_id": nid, "counts": counts})
+
+                # Fallback only for user-selected works NOT present in page 1 (serial, bounded).
+                fallback_count = 0
+                for w in works:
+                    if fallback_count >= 10 or not current() or monotonic() >= deadline:
+                        break
+                    wid = str(w.get("work_id") or "")
+                    nid = str(w.get("platform_work_id") or "")
+                    sub_id = str(w.get("platform_submission_id") or "")
+                    title = str(w.get("title") or "")
+                    if wid not in requested_set or wid in matched or not sub_id or not nid or not title:
+                        continue
+                    fallback_count += 1
+                    try:
+                        row = api.read_metrics_row(title, sub_id, nid)
+                        counts = {dst: row[src] for dst, src in _COUNTERS.items() if type(row.get(src)) is int}
+                        if "view" in counts:
+                            items.append({"work_id": wid, "platform_work_id": nid, "counts": counts})
+                    except MetricsError as exc:
+                        if exc.code in ("rate_limited", "auth_expired"):
+                            raise
+                        items.append({"work_id": wid, "platform_work_id": nid, "error": exc.code})
+        return items
+
     def __call__(self, claim: Mapping[str, Any], *, current: Callable[[], bool], deadline: float) -> dict[str, int]:
         from playwright.sync_api import Error as PlaywrightError
 

@@ -84,44 +84,16 @@ class OrmStorageTests(unittest.TestCase):
         self.assertEqual(row[2],row[3])
         self.assertEqual(PublicationJournal(db).pending('dev','3')[0]['packet'],packet)
 
-    def legacy_database(self, *, publication=False):
-        from wt_media_agent.storage.migration import MIGRATIONS
-        with closing(sqlite3.connect(self.path)) as db:
-            db.execute('CREATE TABLE schema_migrations(version TEXT PRIMARY KEY,name TEXT,applied_at TEXT DEFAULT CURRENT_TIMESTAMP)')
-            for migration in MIGRATIONS[:4]:
-                for statement in migration.statements: db.execute(statement)
-                db.execute('INSERT INTO schema_migrations(version,name) VALUES(?,?)',(migration.version,migration.name))
-            if publication:
-                state={'identity':{'environment':'https://old.example','user_id':'3','task_id':'9','attempt_id':'1','bit_profile_id':'profile'},'input':{'old':'frozen'},'phase':'result_saved','report_seq':1,'result_hash':'kept-hash'}
-                packet={'task_id':'9','attempt_id':'1','report_seq':1,'result_hash':'kept-hash','result':{'status':'uncertain'}}
-                db.execute("INSERT INTO task_checkpoints(task_id,task_type,agent_id,checkpoint_status,checkpoint_json,task_payload_json,attempt_id,report_pending,created_at,updated_at) VALUES('publication:old','publication','3','publication_result',?,?,'1',1,'before','before')",(json.dumps(state),json.dumps(state['input'])))
-                db.execute("INSERT INTO offline_results(task_id,agent_id,status,result_json,queued_at) VALUES('publication:old','3','uncertain',?,'before')",(json.dumps(packet),))
-            else:
-                db.execute("INSERT INTO task_checkpoints(task_id,task_type,agent_id,checkpoint_status,created_at,updated_at,transfer_state_json) VALUES('9','material_download_task','device','transferring','before','before','{\"file_name\":\"kept.mp4\",\"bytes_done\":7}')")
-
-            db.commit()
-
-    def test_unmapped_legacy_owner_blocks_upgrade_without_altering_old_data(self):
-        from wt_media_agent.storage.migration import apply_migrations, LegacyIdentityRequired
-        self.legacy_database()
-        with self.assertRaises(LegacyIdentityRequired): apply_migrations(self.path)
-        with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute('SELECT task_id FROM task_checkpoints').fetchone()[0],'9')
-            self.assertEqual(db.execute('SELECT COUNT(*) FROM schema_migrations').fetchone()[0],4)
-        apply_migrations(self.path,legacy_scope=('test','3'))
-        with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute('SELECT cloud_env,user_id,task_id FROM task_checkpoint').fetchone(),('test','3','9'))
-
-    def test_mapped_publication_preserves_original_packet_hash_and_pending_delivery(self):
+    def test_unscoped_checkpoints_are_never_reassigned(self):
         from wt_media_agent.storage.migration import apply_migrations
-        self.legacy_database(publication=True)
-        apply_migrations(self.path,cloud_env_map={'https://old.example':'prod'})
-        self.assertEqual(apply_migrations(self.path),[])
-        with closing(sqlite3.connect(self.path)) as db:
-            packet,delivered=db.execute('SELECT result_json,delivered FROM task_result').fetchone()
-            self.assertEqual(json.loads(packet)['result_hash'],'kept-hash')
-            self.assertEqual(delivered,0)
-            self.assertEqual(db.execute('SELECT cloud_env,user_id,task_id FROM task_checkpoint').fetchone(),('prod','3','9'))
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.execute('CREATE TABLE task_checkpoints (task_id TEXT)')
+            connection.execute("INSERT INTO task_checkpoints VALUES ('old')")
+            connection.commit()
+        with self.assertRaisesRegex(RuntimeError, 'Unscoped'):
+            apply_migrations(self.path)
+        with closing(sqlite3.connect(self.path)) as connection:
+            self.assertEqual(connection.execute('SELECT * FROM task_checkpoints').fetchall(), [('old',)])
 
     def test_session_failure_rolls_back_and_result_cannot_reference_missing_checkpoint(self):
         from sqlalchemy.exc import IntegrityError
@@ -137,22 +109,6 @@ class OrmStorageTests(unittest.TestCase):
         with self.assertRaises(IntegrityError):
             with db.session.begin() as session:
                 session.add(TaskResultModel(checkpoint_id=999,status='uncertain',queued_at='before'))
-
-    def test_unknown_pending_claim_does_not_rotate_its_request_key_during_upgrade(self):
-        import hashlib
-        from wt_media_agent.storage.migration import apply_migrations, LegacyIdentityRequired
-        self.legacy_database()
-        old='publication.claim.'+hashlib.sha256(b'["https://old.example","3"]').hexdigest()
-        with closing(sqlite3.connect(self.path)) as raw:
-            raw.execute('INSERT INTO agent_metadata(key,value,updated_at) VALUES(?,?,?)',(old,'original-request','before'))
-            raw.commit()
-        with self.assertRaises(LegacyIdentityRequired):
-            apply_migrations(self.path,legacy_scope=('prod','3'))
-        with closing(sqlite3.connect(self.path)) as raw:
-            self.assertEqual(raw.execute('SELECT value FROM agent_metadata WHERE key=?',(old,)).fetchone()[0],'original-request')
-        apply_migrations(self.path,legacy_scope=('prod','3'),cloud_env_map={'https://old.example':'prod'})
-        with closing(sqlite3.connect(self.path)) as raw:
-            self.assertEqual(raw.execute("SELECT value FROM agent_metadata WHERE key='publication.claim.prod.3'").fetchone()[0],'original-request')
 
     def test_concurrent_metadata_commit_does_not_lose_observed_result(self):
         from unittest.mock import patch

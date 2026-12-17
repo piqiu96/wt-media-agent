@@ -13,6 +13,7 @@ from wt_media_agent.platforms.bilibili.identity import read_bilibili_identity
 from wt_media_agent.platforms.bilibili.rules import CREATOR_ORIGIN
 from wt_media_agent.platforms.publish import (
     PublicationAccountActionRequired,
+    PublicationAccountUidMismatch,
     PublicationInputError,
 )
 from wt_media_agent.runtime.constants import PublishMethod
@@ -38,9 +39,11 @@ class BilibiliPublisher:
     def _verify(self, expected, page=None):
         observed = self._identity(page)
         if observed.get('login_status') in ('not_logged_in', 'expired'):
-            raise PublicationAccountActionRequired()
-        if observed.get('login_status') != 'normal' or observed.get('platform_account_id') != expected:
-            raise PublicationInputError('B站当前登录身份与原任务不一致或登录已失效，请核对原账号')
+            raise PublicationAccountActionRequired(login_status=observed.get('login_status'))
+        if observed.get('login_status') != 'normal':
+            raise PublicationInputError('未能核对B站账号登录状态')
+        if observed.get('platform_account_id') != expected:
+            raise PublicationAccountUidMismatch('B站当前登录账号与任务账号不一致')
 
     def publish(self, payload, control, *, method=PublishMethod.BROWSER):
         if self._started:
@@ -54,37 +57,14 @@ class BilibiliPublisher:
             raise PublicationInputError('publication method unavailable or instance already used')
         self._started = True
         control.check_stopped()
-        observed = self._identity()
-        ready = observed.get('login_status') == 'normal'
-        if ready:
-            self._verify(payload.platform_uid)
-            control.on_prepared()
-            control.check_stopped()
-        elif control.wait_for_human is None:
-            if observed.get('login_status') in ('not_logged_in', 'expired'):
-                raise PublicationAccountActionRequired()
-            raise PublicationInputError('未能核对B站账号登录状态')
+        self._verify(payload.platform_uid)
+        control.on_prepared()
+        control.check_stopped()
         implementation = self.browser_factory()
         with self.browser_session_factory(self.endpoint) as session:
-            def human(show):
-                if control.wait_for_human is None:
-                    raise PublicationInputError('请在原账号窗口完成登录或安全验证，再继续原尝试')
-                control.wait_for_human(show)
-                control.check_stopped()
-                self._verify(payload.platform_uid, session.page)
             implementation.protect_scene(session.page)
-            while not ready:
-                control.check_stopped()
-                session.page.goto(CREATOR_ORIGIN + '/platform/upload/video/frame', wait_until='commit', timeout=60000)
-                control.wait_for_human(session.page.bring_to_front)
-                control.check_stopped()
-                self._verify(payload.platform_uid, session.page)
-                ready = True
-                control.on_prepared()
-                control.check_stopped()
             incomplete = implementation.fill_form(session.page, payload, stopped=control.stopped,
                 replace_matching_draft=control.replace_matching_draft,
-                wait_for_human=human if control.wait_for_human is not None else None,
                 on_tag_skipped=control.on_tag_skipped, on_activity=control.on_activity,
                 manual=not control.auto_submit)
             control.check_stopped()

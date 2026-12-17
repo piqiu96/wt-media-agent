@@ -48,7 +48,7 @@ BAIDU_API_ENDPOINTS = frozenset(
     }
 )
 BAIDU_COOKIE_DOMAINS = frozenset(PLATFORM_COOKIE_DOMAINS[PlatformId.BAIDU])
-_BAIDU_AUTH_ERRNOS = frozenset({10000101, 10000105, 401, 403})
+_BAIDU_AUTH_ERRNOS = frozenset({10000101, 10000105, 20040001, 401, 403})
 
 
 def read_identity(fetch: Callable[[str], Mapping[str, Any]]) -> dict[str, object]:
@@ -263,6 +263,123 @@ class BaiduApi(BasePlatformApiClient):
 
     def read_metrics_row(self, title: str, submission_id: str, work_id: str) -> dict[str, Any]:
         return read_metrics_row(self.transport.get_json, title, submission_id, work_id)
+
+    def read_account_metrics_page(self, *, page: int = 1, page_size: int = 20) -> dict[str, dict[str, int]]:
+        """Batch-read 1 page of published video metrics via `/pcui/article/lists` (1 request per account)."""
+        query = urlencode({"currentPage": page, "pageSize": page_size, "type": "video"})
+        try:
+            response = self.transport.get_json(BAIJIAHAO_ORIGIN + ARTICLE_LISTS_PATH + "?" + query)
+        except (ProfileHttpError, PlatformApiError):
+            raise MetricsError("unavailable") from None
+        status = response.get("status")
+        if status in (401, 403) or (isinstance(status, int) and 300 <= status < 400):
+            raise MetricsError("auth_expired")
+        if status == 429:
+            raise MetricsError("rate_limited")
+        body = response.get("json")
+        errno = body.get("errno") if isinstance(body, Mapping) else None
+        if errno in _BAIDU_AUTH_ERRNOS:
+            raise MetricsError("auth_expired")
+        if status != 200 or not isinstance(body, Mapping) or errno != 0:
+            raise MetricsError("unavailable")
+        data = body.get("data") if isinstance(body.get("data"), Mapping) else {}
+        rows = data.get("list") if isinstance(data.get("list"), list) else []
+        results: dict[str, dict[str, int]] = {}
+        mapping = {
+            "view": "read_amount",
+            "like": "like_amount",
+            "favorite": "collection_amount",
+            "reply": "comment_amount",
+        }
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            sub_id = str(row.get("article_id") or row.get("id") or "").strip()
+            nid = str(row.get("nid") or "").strip()
+            if nid.startswith("sv_"):
+                nid = nid[3:]
+            counts: dict[str, int] = {}
+            for dst, src in mapping.items():
+                raw = row.get(src)
+                if type(raw) is int and 0 <= raw <= 9007199254740991:
+                    counts[dst] = raw
+                elif isinstance(raw, str) and raw.isdecimal():
+                    counts[dst] = int(raw)
+            if "view" not in counts:
+                continue
+            if sub_id:
+                results[sub_id] = counts
+            if nid:
+                results[nid] = counts
+        return results
+
+    def read_account_comments_page(
+        self,
+        owner_uid: str,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Pull 1 page of recent comments across the account's works via `/pcui/comment/list`."""
+        url = BAIJIAHAO_ORIGIN + COMMENT_LIST_PATH + "?" + urlencode({"page": page, "size": page_size})
+        try:
+            response = self.transport.get_json(url, headers={"Referer": COMMENT_REFERER})
+        except (ProfileHttpError, PlatformApiError):
+            raise InteractionBrowserError("page_not_ready", "百家号评论列表接口暂时不可达") from None
+        body = _check_baidu_interaction_response(response, is_write=False)
+        data = body.get("data") if isinstance(body.get("data"), Mapping) else {}
+        raw_list = data.get("reply_list")
+        if raw_list is None:
+            raw_list = data.get("list") or []
+        if not isinstance(raw_list, list):
+            return {}
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        seen_per_key: dict[str, set[str]] = {}
+        for item in raw_list:
+            if not isinstance(item, Mapping):
+                continue
+            article_id = str(item.get("article_id") or "").strip()
+            nid = str(item.get("nid") or item.get("thread_id") or "").strip()
+            if nid.startswith("sv_"):
+                nid = nid[3:]
+            key = article_id or nid
+            if not key:
+                continue
+            cid = _baidu_comment_id(item)
+            if not cid:
+                continue
+            seen = seen_per_key.setdefault(key, set())
+            if cid in seen:
+                continue
+            author = str(item.get("uname") or item.get("author_name") or item.get("user_name") or "").strip()[:255]
+            content = str(item.get("content") or item.get("reply_content") or "").strip()
+            when = _parse_baidu_timestamp(
+                item.get("create_time") or item.get("ctime") or item.get("comment_time") or item.get("time")
+            )
+            if not author or not content or not when:
+                continue
+            is_pinned = bool(item.get("is_top") or item.get("is_pinned"))
+            has_author_reply = bool(
+                item.get("is_author_replied")
+                or item.get("author_replied")
+                or item.get("reply_status") == "replied"
+            )
+            row: dict[str, Any] = {
+                "platform_comment_id": cid,
+                "author_name": author,
+                "content": content,
+                "commented_at": when,
+                "is_pinned": is_pinned,
+                "reply_status": "replied" if has_author_reply else "unreplied",
+            }
+            parent_id = str(item.get("parent_id") or item.get("parent_reply_id") or "").strip()
+            if parent_id and is_submission_id(parent_id) and parent_id != cid:
+                row["extra_json"] = {"parent_comment_id": parent_id}
+            seen.add(cid)
+            grouped.setdefault(key, []).append(row)
+            if article_id and nid and nid != article_id:
+                grouped.setdefault(nid, []).append(row)
+        return grouped
 
     def read_comments(
         self,

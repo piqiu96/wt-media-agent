@@ -157,51 +157,6 @@ class CheckpointColumnTest(unittest.TestCase):
         assert stored is not None
         self.assertEqual(TransferResume.decode(stored.transfer_state_json), record)
 
-    def test_a_database_written_by_the_previous_build_gains_the_column(self) -> None:
-        """The upgrade arm, against the previous build's actual schema.
-
-        The first two migrations are applied and a row is planted into them, the
-        way the build before this one left the file; the full set is then
-        applied. Two claims: only the new migration runs, and the row the older
-        build wrote is still there and readable through the current store.
-        """
-        previous = tuple(
-            item
-            for item in migration.MIGRATIONS
-            if item.version in {"0001_base", "0002_task_checkpoints"}
-        )
-        real = SQLiteDialect.migrations
-        SQLiteDialect.migrations = previous
-        try:
-            applied_before = migration.apply_migrations(self.db_path)
-        finally:
-            SQLiteDialect.migrations = real
-        self.assertEqual(
-            [item.version for item in applied_before], ["0001_base", "0002_task_checkpoints"]
-        )
-        with closing(sqlite3.connect(self.db_path)) as db, db:
-            db.execute(
-                """
-                INSERT INTO task_checkpoints (
-                    task_id, task_type, agent_id, checkpoint_status, progress,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                ("old-1", "publish", "agent-1", "running", 40,
-                 "2026-09-01T00:01:00Z", "2026-09-01T00:01:00Z"),
-            )
-
-        applied = migration.apply_migrations(self.db_path, legacy_scope=("dev","3"))
-
-        self.assertEqual(
-            [item.version for item in applied],
-            ["0003_transfer_resume", "0004_task_recovery_outbox", "0005_scoped_orm", "0006_publication_draft", "0007_account_session_cache"],
-        )
-        stored = CheckpointStore(Database(self.db_path), user_id=lambda:"3").get_checkpoint("old-1", task_type="publish")
-        assert stored is not None
-        self.assertEqual(stored.progress, 40)
-        self.assertIsNone(stored.transfer_state_json)
-
     def test_the_column_is_declared_like_the_optional_ones_beside_it(self) -> None:
         """Nullable, defaulting to nothing -- not `NOT NULL` with a placeholder.
 

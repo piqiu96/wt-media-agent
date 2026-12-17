@@ -18,6 +18,6 @@ BILIBILI_MANIFEST = PlatformManifest(
         "metrics": (ExecutionMode.DIRECT_API,),
         "comment_sync": (ExecutionMode.DIRECT_API, ExecutionMode.BROWSER_API),
         "interaction": (ExecutionMode.DIRECT_API, ExecutionMode.BROWSER_API),
-        "publish": (ExecutionMode.BROWSER_UI,),
+        "publish": (ExecutionMode.DIRECT_API, ExecutionMode.BROWSER_UI),
     },
 )

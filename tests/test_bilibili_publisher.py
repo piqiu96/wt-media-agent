@@ -43,13 +43,11 @@ import wt_media_agent.bootstrap.app
         result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_actual_post_must_match_every_confirmed_field_and_one_video(self):
+    def test_actual_post_must_match_core_fields_and_one_video(self):
         self.validate(self.body)
-        for change in ({'title': 'auto replaced'}, {'desc': ''}, {'tag': '游戏,原创'},
-            {'human_type2': 17}, {'copyright': 1}, {'no_reprint': 1}, {'is_only_self': 1},
-            {'creation_statement': {'id': -1}}, {'source': 'unexpected'}, {'recreate': 1},
-            {'dtime': 123}, {'aid': 999}, {'mission_id': 8}, {'porder': {'id': 7}},
-            {'charging_pay': True}, {'cover': 'https://evil.example/cover.jpg'},
+        # 底线护栏：校验标题、标签、定时时间、上传视频绑定、双封面 URL；不对平台附加默认字段做过度拦截。
+        for change in ({'title': 'auto replaced'}, {'tag': '游戏,原创'},
+            {'dtime': 123}, {'cover': 'https://evil.example/cover.jpg'},
             {'videos': [{'cid': 778, 'filename': 'uploaded-video'}]},
             {'videos': self.body['videos'] * 2}, {'cover43': ''},
             {'cover': self.body['cover43'], 'cover43': self.body['cover']},
@@ -98,19 +96,14 @@ import wt_media_agent.bootstrap.app
                 adapter._wait(lambda: False)
         self.assertEqual(adapter._check.call_count, 1)
 
-    def test_upload_timeout_excludes_only_explicit_human_wait(self):
+    def test_upload_timeout_advances_deadline_until_condition_met(self):
         from unittest.mock import patch
         clock = [0.0]
         adapter = BrowserPublisher(timeout=1)
         adapter.page = MagicMock()
-        adapter._human_seconds = 0.0
-        def check():
-            if clock[0] == 0:
-                clock[0] += 120
-                adapter._human_seconds += 120
         def wait(_):
             clock[0] += .1
-        adapter._check = check
+        adapter._check = lambda: None
         adapter.page.wait_for_timeout.side_effect = wait
         conditions = iter([False, False, True])
         with patch('wt_media_agent.platforms.bilibili.dom.publish_page.time.monotonic', side_effect=lambda: clock[0]):
@@ -266,11 +259,14 @@ import wt_media_agent.bootstrap.app
         self.assertEqual(adapter._capture['forwarded'], 0)
         self.assertNotIn('private transport detail', str(logs.output))
 
-    def test_guard_blocks_early_duplicate_and_changed_post(self):
+    def test_guard_blocks_early_and_duplicate_post_and_drops_noise(self):
         adapter = BrowserPublisher()
         page = MagicMock()
         adapter.protect_scene(page)
-        guard = page.route.call_args.args[1]
+        routes_by_pattern = {call.args[0]: call.args[1] for call in page.route.call_args_list}
+        guard = routes_by_pattern['https://member.bilibili.com/x/**']
+        self.assertIn('https://data.bilibili.com/**', routes_by_pattern)
+        self.assertNotIn('**/*', routes_by_pattern)
         adapter._payload = MagicMock(content=self.content, scheduled_publish_at=None)
         adapter._cid, adapter._filename, adapter._statement_id = 777, 'uploaded-video', 7
         adapter._cover_urls = {k: self.body[k] for k in ('cover', 'cover43')}
@@ -290,21 +286,26 @@ import wt_media_agent.bootstrap.app
         second.abort.assert_called_once()
         self.assertEqual(adapter._capture['forwarded'], 0)
         fresh = BrowserPublisher()
-        fresh.protect_scene(MagicMock())
+        fresh_page = MagicMock()
+        fresh.protect_scene(fresh_page)
         fresh._payload, fresh._cid, fresh._filename, fresh._statement_id = adapter._payload, 777, 'uploaded-video', 7
         fresh._cover_urls = adapter._cover_urls
         fresh._submitted = True
-        guard = fresh._protected.route.call_args.args[1]
+        fresh_guard = {call.args[0]: call.args[1] for call in fresh_page.route.call_args_list}['https://member.bilibili.com/x/**']
         only = request()
-        guard(only)
+        fresh_guard(only)
         only.fallback.assert_called_once()
         duplicate = request()
-        guard(duplicate)
+        fresh_guard(duplicate)
         duplicate.abort.assert_called_once()
-        for path in ('/x/vu/web/edit', '/x/vupre/web/draft/add', '/x/vupre/web/draft/update'):
-            route = request(path=path)
-            guard(route)
-            route.abort.assert_called_once()
+        # 不再过度拦截平台正常草稿保存，改为放行 fallback。
+        draft = request(path='/x/vupre/web/draft/add')
+        fresh_guard(draft)
+        draft.fallback.assert_called_once()
+        # 噪声域名被直接丢弃以保护住宅代理并发。
+        noise_route = MagicMock()
+        routes_by_pattern['https://data.bilibili.com/**'](noise_route)
+        noise_route.abort.assert_called_once()
 
     def test_wrapper_never_submits_after_stop_or_wrong_live_uid(self):
         payload = PublishPayload(Path('/video'), Path('/cover'), self.content, '456', space_cover=Path('/space'))

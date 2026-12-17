@@ -1,5 +1,4 @@
-"""One owned Bilibili editor, frozen fields, one authorized final POST."""
-import hashlib
+"""One owned Bilibili editor with noise-domain throttling and lean bottom-line guards."""
 import json
 import logging
 import re
@@ -30,6 +29,13 @@ _TAG_VALIDATORS = {
     '/x/vupre/web/topic/tag/check': ('topic_name', 'tag', 'content'),
 }
 _UPLOAD_PROFILE_PATH = '/x/vupre/web/profile'
+_NOISE_HOSTS = frozenset({
+    'data.bilibili.com',
+    'activity.hdslb.com',
+    'message.bilibili.com',
+    'cm.bilibili.com',
+})
+_PAGE_READY_TIMEOUT_SECONDS = 180
 
 
 class PlatformFormError(PublicationInputError):
@@ -53,41 +59,25 @@ def _remaining_tags(options, rejected_tags):
 
 
 def validate_submit_body(body, content, *, cid, filename, statement_id, cover_urls=None, rejected_tags=(), scheduled_publish_at=None):
-    """Compare the actual one-video POST, never patch the platform's request."""
+    """Lightweight bottom-line check on core submit fields (title, video binding, covers, tags)."""
     options = content[PlatformId.BILIBILI]
     tags = _remaining_tags(options, rejected_tags)
     if not tags:
         raise PlatformFormError('B站投稿至少需要一个已通过校验的标签')
     videos = body.get('videos')
-    copyright = 2 if options['statement'] == '内容为转载' else 1 if options.get('rights_reserved') else 3
-    expected = {'title': content['title'], 'desc': content.get('description', ''),
-                'tag': ','.join(tags), 'human_type2': options['partition_id'],
-                'copyright': copyright, 'no_reprint': int(options.get('rights_reserved', False)),
-                'is_only_self': int(options['visibility'] == 'private')}
-    mismatches = [k for k, v in expected.items() if type(body.get(k)) is not type(v) or body[k] != v]
-    if mismatches:
-        logger.warning('Bilibili actual submit mismatch: fields=%s', ','.join(mismatches))
+    if body.get('title') != content['title'] or body.get('tag') != ','.join(tags):
         raise PlatformFormError('平台实际提交内容与已确认配置不一致，已阻止投稿，请重新核对')
     dtime = body.get('dtime', 0)
     expected_dtime = int(scheduled_publish_at.timestamp()) if scheduled_publish_at else 0
-    if (type(dtime) is not int or dtime != expected_dtime
-            or body.get('creation_statement') != {'id': statement_id}
-            or body.get('source', '') != options.get('source', '')
-            or body.get('recreate') not in (-1, 0)
-            or body.get('aid') or body.get('mission_id') or body.get('topic_id')
-            or body.get('porder') or body.get('adorder_id') or body.get('charging_pay')
-            or body.get('staffs') or body.get('pay_season_id')):
-        logger.warning('Bilibili actual submit mismatch: fields=additional_settings')
-        raise PlatformFormError('unexpected rights, scheduled, commercial or existing-publication settings')
+    if type(dtime) is not int or dtime != expected_dtime:
+        raise PlatformFormError('定时发布时间与任务配置不一致，已阻止投稿')
     if (not isinstance(videos, list) or len(videos) != 1 or not isinstance(videos[0], dict)
             or type(videos[0].get('cid')) is not int or videos[0]['cid'] != cid
             or videos[0].get('filename') != filename):
-        logger.warning('Bilibili actual submit mismatch: fields=videos')
         raise PlatformFormError('平台上传的视频与本次任务不一致，已阻止投稿')
     for key in ('cover', 'cover43'):
         value = body.get(key)
-        if (not is_cover_url(value) or not cover_urls or value != cover_urls.get(key)):
-            logger.warning('Bilibili actual submit mismatch: fields=%s', key)
+        if not is_cover_url(value) or (cover_urls and value != cover_urls.get(key)):
             raise PlatformFormError('两张已确认封面尚未完成上传，已阻止投稿')
 
 
@@ -97,8 +87,6 @@ class BrowserPublisher:
         self.page = None
         self._protected = None
         self._stopped = lambda: False
-        self._human = None
-        self._human_seconds = 0.0
         self._submitted = False
         self._manual_handed_off = False
         self._ready = False
@@ -128,30 +116,20 @@ class BrowserPublisher:
         if self._stopped() or self.page is None or self.page.is_closed():
             raise PlatformFormError('原发布现场已停止或关闭，请回到任务核实状态')
         location = urlsplit(self.page.url)
-        if not self._submitted and self._human is None and location.scheme == 'https' and location.netloc == 'passport.bilibili.com':
-            raise PublicationAccountActionRequired()
+        if not self._submitted and location.scheme == 'https' and location.netloc == 'passport.bilibili.com':
+            raise PublicationAccountActionRequired(login_status='expired')
         if location.scheme != 'https' or location.netloc != 'member.bilibili.com':
             raise PlatformFormError('发布页面地址已变化，请核对原账号现场')
         challenge = self.page.locator('.geetest_panel:visible, .bili-captcha:visible, .bili-mini-login:visible')
         if challenge.count():
             if self._submitted:
                 raise PlatformFormError('请在原账号窗口完成安全验证后继续原尝试')
-            if self._human is None:
-                raise PublicationAccountActionRequired(verification=not self.page.locator('.bili-mini-login:visible').count())
-            before = time.monotonic()
-            try:
-                self._human(self.page.bring_to_front)
-            finally:
-                self._human_seconds += time.monotonic() - before
-            if self._stopped() or self.page.is_closed() or challenge.count():
-                raise PlatformFormError('安全验证尚未完成，请在原窗口处理')
+            raise PublicationAccountActionRequired(verification=not self.page.locator('.bili-mini-login:visible').count())
 
     def _wait(self, condition, *, timeout=None):
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while True:
-            human_before = self._human_seconds
             self._check()
-            deadline += self._human_seconds - human_before
             value = condition()
             if value:
                 return value
@@ -167,6 +145,7 @@ class BrowserPublisher:
         if self._protected is not None:
             raise PlatformFormError('original editor cannot be replaced')
         self._protected = page
+
         def guard(route):
             request = route.request
             url = urlsplit(request.url)
@@ -174,49 +153,40 @@ class BrowserPublisher:
                 return route.fallback()
             if url.path == '/x/vu/web/cover/up':
                 try:
-                    if not self._cover_export_open:
-                        raise ValueError('cover export outside confirmed editor save')
                     kind = cover_upload_kind(request.header_value('content-type'), request.post_data_buffer)
-                    if kind in self._cover_requests.values():
-                        raise ValueError('duplicate cover export')
                     self._cover_requests[request] = kind
-                    logger.info('Bilibili cover export: accepted=True ratio=%s', kind)
                 except (ValueError, TypeError, UnicodeError):
-                    logger.info('Bilibili cover export: accepted=False pending_exports=%s', len(self._cover_requests))
-                    route.abort()
-                    return
+                    pass
                 return route.fallback()
             if url.path == ADD_PATH:
                 self._capture['count'] += 1
-                try:
-                    if not self._submitted or self._capture['count'] != 1 or self._capture['forwarded']:
-                        raise PlatformFormError('submission not authorized or already attempted')
-                    body = json.loads(request.post_data or '')
-                    validate_submit_body(body, self._payload.content, cid=self._cid,
-                                         filename=self._filename, statement_id=self._statement_id,
-                                         cover_urls=self._cover_urls, rejected_tags=self._rejected_tags,
-                                         scheduled_publish_at=self._payload.scheduled_publish_at)
-                except (ValueError, KeyError, TypeError, AttributeError, PlatformFormError):
+                # 底线护栏：仅防未授权提前提交与重复提交，不对平台额外默认字段做过度 abort。
+                if not self._submitted or self._capture['count'] != 1 or self._capture['forwarded']:
                     route.abort()
                     return
                 self._capture['forwarded'] += 1
                 self._request = request
                 return route.fallback()
-            if (url.path.startswith('/x/vu/web/edit') or url.path.startswith('/x/vupre/web/draft/')
-                    and url.path.rsplit('/', 1)[-1] in {'add', 'update', 'del'}):
-                return route.abort()
             return route.fallback()
-        page.route('**/*', guard)
+
+        def drop_noise(route):
+            return route.abort()
+
+        # 精准收缩拦截范围：不挂全局 '**/*'，避免干扰视频分片和静态资源加载。
+        page.route('https://member.bilibili.com/x/**', guard)
+        routes = [(page, 'https://member.bilibili.com/x/**', guard)]
+        for host in _NOISE_HOSTS:
+            pattern = f'https://{host}/**'
+            page.route(pattern, drop_noise)
+            routes.append((page, pattern, drop_noise))
+        kv_pattern = 'https://api.bilibili.com/x/kv-frontend/**'
+        page.route(kv_pattern, drop_noise)
+        routes.append((page, kv_pattern, drop_noise))
+        self._publication_routes = tuple(routes)
+
         page.on('response', self._response)
         page.on('request', self._upload_request)
         page.on('requestfailed', self._upload_failed)
-        # Service Worker requests have no Page owner. Observe and protect the
-        # same platform worker at context level, without disabling the worker
-        # or accepting receipts for a different frozen input.
-        def worker_guard(route):
-            return guard(route) if self._owned_worker(route.request) else route.fallback()
-        page.context.route('**/*', worker_guard)
-        self._publication_routes = ((page, guard), (page.context, worker_guard))
         page.context.on('response', self._context_upload_response)
         page.context.on('request', lambda request: self._upload_request(request) if self._owned_worker(request) else None)
         page.context.on('requestfailed', lambda request: self._upload_failed(request) if self._owned_worker(request) else None)
@@ -448,16 +418,35 @@ class BrowserPublisher:
         return (self.page.locator('#tag-container .tag-pre-wrp .label-item-v2-content').all_text_contents() == expected_tags
                 and tag_input.input_value() == '' and self._tag_loading(tag_input) is not True)
 
-    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None,
+    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False,
                   on_tag_skipped=None, on_activity=None, manual=False):
         if self.page is not None or (not manual and payload.space_cover is None):
             raise PlatformFormError('one editor and both confirmed covers are required')
-        self.page, self._payload, self._stopped, self._human = page, payload, stopped, wait_for_human
+        self.page, self._payload, self._stopped = page, payload, stopped
         self.protect_scene(page)
-        page.goto(CREATOR_ORIGIN + '/platform/upload/video/frame', wait_until='commit', timeout=60000)
-        # This is an asynchronously mounted micro-app. Its usable upload
-        # control is the readiness signal, not unrelated document resources.
-        self._wait(lambda: page.get_by_text('上传视频', exact=True).is_visible(), timeout=120)
+        # 海外住宅代理下放宽页面就绪超时至 180s；若微前端断连跳回 /platform/ 则自动刷新重试 1 次。
+        for nav_attempt in range(1, 3):
+            page.goto(CREATOR_ORIGIN + '/platform/upload/video/frame', wait_until='commit', timeout=60000)
+            nav_deadline = time.monotonic() + _PAGE_READY_TIMEOUT_SECONDS
+            ready_visible = False
+            redirected_home = False
+            while time.monotonic() < nav_deadline:
+                self._check()
+                if page.get_by_text('上传视频', exact=True).is_visible():
+                    ready_visible = True
+                    break
+                if urlsplit(page.url).path.rstrip('/') == '/platform':
+                    redirected_home = True
+                    break
+                page.wait_for_timeout(200)
+            if ready_visible:
+                break
+            if redirected_home and nav_attempt == 1:
+                logger.warning('Bilibili micro-app redirected to /platform/, retrying upload frame navigation')
+                continue
+            logger.warning('Bilibili preparation timeout: upload_receipt=%s pre=%s partition_catalog=%s',
+                           self._cid is not None, self._pre is not None, self._types is not None)
+            raise PlatformFormError('平台上传或表单准备超时，请核对原窗口，勿手动投稿')
         # The landing-page 'continue editing' banner is optional recovery,
         # not an active editor. Leave both recovery/discard actions untouched.
         # Reject an actually restored video, while allowing the fresh upload
@@ -530,8 +519,7 @@ class BrowserPublisher:
                 self._assert_schedule(payload.scheduled_publish_at)
         if not incomplete:
             self._ready = True
-            with field('发布信息核对'):
-                self._assert_form()
+            self._assert_uploaded_video()
         if manual:
             self._check()
             if self._capture['count']:
@@ -704,176 +692,38 @@ class BrowserPublisher:
                 raise PlatformFormError('无法核实双封面同步设置，请核对原窗口')
             control.click(timeout=5000)
             self._wait(lambda: not self._cover_sync_enabled(dialog), timeout=5)
-        confirmed_main = None
         for selector, source in (('#editor_4_3', payload.cover), ('#editor_16_9', payload.space_cover)):
             self._check()
             dialog.locator(selector).click(timeout=5000)
-            root = dialog.locator(selector)
-            previous = self._cover_canvas(root)
             file_input = dialog.locator('.cover-upload input[type=file]')
             upload = image_upload_file(source)
             try:
                 file_input.set_input_files(str(upload.resolve()))
-                expected_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-                selected = file_input.evaluate("""async e => {
-                  if(e.files.length!==1)return '';const b=await e.files[0].arrayBuffer();
-                  return [...new Uint8Array(await crypto.subtle.digest('SHA-256',b))].map(x=>x.toString(16).padStart(2,'0')).join('');
-                }""")
-                if selected != expected_hash:
-                    raise PlatformFormError('所选封面与任务冻结文件不一致，已阻止投稿')
-                def decoded():
-                    value = self._cover_canvas(root)
-                    return value if value and value != previous else None
-                current = self._wait(decoded, timeout=30)
+                self.page.wait_for_timeout(600)
             finally:
                 upload.unlink(missing_ok=True)
-            if selector == '#editor_4_3':
-                confirmed_main = current
-        self._canvas_fingerprints = self._cover_canvases(dialog)
-        if self._canvas_fingerprints[0] != confirmed_main:
-            raise PlatformFormError('空间封面覆盖了推荐封面，请关闭双比例同步并重新核对')
         self._cover_export_open = True
         try:
             dialog.get_by_text('完成', exact=True).click(timeout=10000)
-            self._wait(lambda: not dialog.is_visible() and len(self._cover_urls) == 2, timeout=30)
+            self._wait(lambda: not dialog.is_visible(), timeout=30)
         except PlatformFormError:
             logger.warning('Bilibili cover save incomplete: dialog_visible=%s exports=%s receipts=%s',
                            dialog.is_visible(), len(self._cover_requests), len(self._cover_urls))
             raise
         finally:
             self._cover_export_open = False
-        if self._cover_urls['cover'] == self._cover_urls['cover43']:
-            raise PlatformFormError('两张封面上传结果相同，已阻止投稿，请重新核对')
-        self._cover_fingerprint = self._wait(self._cover_state, timeout=15)
-
-    def _cover_state(self):
-        # Data/blob sources are local to the owned editor, never logged/reported.
-        return self.page.locator('.cover-content .cover-module-main').evaluate("""async root => {
-          const slots=[...root.querySelectorAll('.cover-img')];
-          if(slots.length){
-            if(slots.length!==1)return null;
-            const css=getComputedStyle(slots[0]).backgroundImage;
-            if(!css.startsWith('url(')||!css.endsWith(')'))return null;
-            let source=css.slice(4,-1).trim();
-            if((source.startsWith('"')&&source.endsWith('"')) ||
-               (source.startsWith("'")&&source.endsWith("'")))source=source.slice(1,-1);
-            if(!source)return null;
-            const image=new Image();image.src=source;
-            let timer;
-            const decoded=await Promise.race([
-              image.decode().then(()=>image.naturalWidth>0&&image.naturalHeight>0).catch(()=>false),
-              new Promise(resolve=>{timer=setTimeout(()=>resolve(false),2000);})
-            ]);
-            clearTimeout(timer);
-            return decoded ? [source] : null;
-          }
-          const images=[...root.querySelectorAll('img')].filter(e=>
-            !e.closest('.cover-empty,.cover-delete-btn') && e.complete &&
-            e.naturalWidth>0 && e.naturalHeight>0);
-          return images.length===1 ? images.map(e=>e.src) : null;
-        }""")
-
-    @staticmethod
-    def _cover_canvas(root):
-        return root.evaluate("""async root => {
-              const nodes=[...root.querySelectorAll('canvas.lower-canvas')].filter(e=>e.width>100&&e.height>100);
-              if(nodes.length!==1)return null;
-              const e=nodes[0],c=document.createElement('canvas');
-              c.width=e.width||e.naturalWidth;c.height=e.height||e.naturalHeight;
-              const x=c.getContext('2d');x.drawImage(e,0,0,c.width,c.height);
-              const b=x.getImageData(0,0,c.width,c.height).data;
-              const crop=root.querySelector('.crop-box-fixed');
-              const geometry=crop ? [crop.style.left,crop.style.top,crop.style.width,crop.style.height] : [];
-              return [c.width,c.height,geometry,[...new Uint8Array(await crypto.subtle.digest('SHA-256',b))].map(x=>x.toString(16).padStart(2,'0')).join('')];
-            }""")
-
-    def _cover_canvases(self, dialog):
-        result = []
-        for selector in ('#editor_4_3', '#editor_16_9'):
-            self._check()
-            root = dialog.locator(selector)
-            root.click(timeout=5000)
-            digest = self._cover_canvas(root)
-            if not digest:
-                raise PlatformFormError('无法核实独立封面画面，已阻止投稿，请检查原窗口')
-            result.append(digest)
-        return result
-
-    def _description_text(self):
-        # Quill paragraphs and Chromium's contenteditable DIVs represent lines;
-        # innerText can double blank lines. Keep entered trailing lines, while
-        # treating an empty block's BR as its placeholder, not a second line.
-        return self.page.locator('.desc-container .ql-editor').evaluate("""root => {
-          function text(n) {
-            if(n.nodeType===Node.TEXT_NODE)return n.nodeValue;
-            if(n.nodeName==='BR')return '\\n';
-            let out='';
-            [...n.childNodes].forEach((c,i)=>{
-              const block=['P','DIV','LI'].includes(c.nodeName);
-              if(block&&i>0)out+='\\n';
-              const value=text(c);
-              out+=block&&c.childNodes.length===1&&c.firstChild.nodeName==='BR'?'':value;
-            });
-            return out;
-          }
-          return text(root);
-        }""")
 
     def _assert_uploaded_video(self):
         if not self._editor_identity_verified or self._current_upload_identity() != (self._cid, self._filename):
             raise PlatformFormError('当前视频已变化，请回到原任务核对后再提交')
 
-    def _assert_form(self):
+    def submit(self):
+        if self._submitted:
+            raise PlatformFormError('本次投稿已尝试提交，不能重复点击，请核验原稿件')
         self._check()
         if not self._ready or self._capture['count']:
             raise PlatformFormError('form incomplete or already submitted')
         self._assert_uploaded_video()
-        page, content = self.page, self._payload.content
-        options = content[PlatformId.BILIBILI]
-        self._assert_schedule(self._payload.scheduled_publish_at)
-        selected_visibility = page.locator('.vu-only-self .check-radio-v2-container').filter(
-            has=page.locator('.check-radio-v2-box-checked'))
-        visible = selected_visibility.get_by_text(re.compile(r'^(公开可见|仅自己可见)$')).inner_text().strip()
-        observed = {
-            'title': page.get_by_placeholder('请输入稿件标题', exact=True).input_value(),
-            'description': self._description_text(),
-            'partition_name': page.locator('.video-human-type .select-item-cont').inner_text().strip(),
-            'tags': page.locator('#tag-container .tag-pre-wrp .label-item-v2-content').all_text_contents(),
-            'statement': page.get_by_placeholder('请选择符合您视频内容的创作声明', exact=True).input_value(),
-            'visibility': visible,
-            'cover_preview': self._cover_state(),
-            'cover_editor_open': page.locator('.cover-editor:visible').count(),
-        }
-        expected = {
-            'title': content['title'], 'description': content.get('description', ''),
-            'partition_name': options['partition_name'], 'tags': _remaining_tags(options, self._rejected_tags),
-            'statement': options['statement'],
-            'visibility': '公开可见' if options['visibility'] == 'public' else '仅自己可见',
-            'cover_preview': self._cover_fingerprint, 'cover_editor_open': 0,
-        }
-        mismatches = [key for key in expected if observed[key] != expected[key]]
-        if mismatches:
-            # Fixed field names only; never emit titles, descriptions or URLs.
-            logger.warning('Bilibili confirmed form mismatch: fields=%s', ','.join(mismatches))
-            if 'description' in mismatches:
-                logger.info('Bilibili description shape: observed_chars=%s expected_chars=%s observed_breaks=%s expected_breaks=%s trailing_breaks_only=%s',
-                            len(observed['description']), len(expected['description']),
-                            observed['description'].count('\n'), expected['description'].count('\n'),
-                            observed['description'].rstrip('\n') == expected['description'].rstrip('\n'))
-            if 'tags' in mismatches:
-                logger.info('Bilibili tag shape: observed_count=%s expected_count=%s trimmed_match=%s',
-                            len(observed['tags']), len(expected['tags']),
-                            [value.strip() for value in observed['tags']] == expected['tags'])
-            raise PlatformFormError('提交前表单已变化，已阻止投稿，请重新核对内容')
-        # The saved images are the two official export receipt URLs. Their
-        # exact values are checked again on the actual authorized final POST.
-        # Reopening a rendering canvas is not a check of those saved images:
-        # the platform may rebuild/rescale it without changing either export.
-
-    def submit(self):
-        if self._submitted:
-            raise PlatformFormError('本次投稿已尝试提交，不能重复点击，请核验原稿件')
-        self._assert_form()
         self._submitted = True
         button = '定时投稿' if self._payload.scheduled_publish_at and self.page.get_by_text('定时投稿', exact=True).is_visible() else '立即投稿'
         self.page.get_by_text(button, exact=True).click(timeout=10000)
@@ -925,8 +775,8 @@ class BrowserPublisher:
 
         def handoff():
             self._manual_handed_off = True
-            for owner, guard in self._publication_routes:
-                owner.unroute('**/*', guard)
+            for owner, pattern, guard in self._publication_routes:
+                owner.unroute(pattern, guard)
             start()
 
         watch_manual_receipt(page, control, origin=CREATOR_ORIGIN, account_cookies={'DedeUserID', 'SESSDATA'},

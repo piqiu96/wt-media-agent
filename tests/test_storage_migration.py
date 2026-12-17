@@ -22,12 +22,10 @@ class StorageMigrationTest(unittest.TestCase):
                 [item.version for item in first],
                 [
                     "0001_base",
-                    "0002_task_checkpoints",
-                    "0003_transfer_resume",
-                    "0004_task_recovery_outbox",
                     "0005_scoped_orm",
                     "0006_publication_draft",
                     "0007_account_session_cache",
+                    "0008_publication_profile_open_index",
                 ],
             )
             self.assertEqual(second, [])
@@ -53,12 +51,10 @@ class StorageMigrationTest(unittest.TestCase):
                     versions,
                     [
                         "0001_base",
-                        "0002_task_checkpoints",
-                        "0003_transfer_resume",
-                        "0004_task_recovery_outbox",
                     "0005_scoped_orm",
                     "0006_publication_draft",
                         "0007_account_session_cache",
+                        "0008_publication_profile_open_index",
                     ],
                 )
 

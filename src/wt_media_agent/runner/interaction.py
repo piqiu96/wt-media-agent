@@ -47,7 +47,7 @@ class _Lease:
 
 class InteractionLoop:
     def __init__(self, cloud, agent_token, bitbrowser, profile_operations, store, adapter_factory, *,
-                 browser_session_factory=BrowserSession.for_publication, interval=10, human_timeout=600,
+                 browser_session_factory=BrowserSession.for_publication, interval=4, human_timeout=600,
                  session_cache=None, api_driver_factory=None):
         self.cloud, self.agent_token, self.bitbrowser = cloud, agent_token, bitbrowser
         self.profile_operations, self.store, self.adapter_factory = profile_operations, store, adapter_factory
@@ -103,6 +103,11 @@ class InteractionLoop:
                 return
             claim, request = self._claim(token, user, kind)
             if claim is None:
+                return
+            if kind == COMMENT_SYNC and claim.get('mode') in ('account_page', 'direct_work'):
+                if request is not None:
+                    self.store.save(request, dict(request.state, settled=True))
+                self._run_account_comment_sync(token, user, claim, current)
                 return
             lease, fresh = self._accept(user, kind, claim, claim_record=request)
             if not fresh:
@@ -683,6 +688,119 @@ class InteractionLoop:
             lease.finish('failed', self._error_code(error, 'invalid_response'))
             return
         lease.save(outcome=snapshot)
+
+    def _load_comment_environment(self, user, claim):
+        profile_id = claim['bit_profile_id']
+        platform = claim['platform']
+        env = dict(self.bitbrowser.read_request_environment(profile_id))
+        if self.session_cache is not None and user and claim.get('media_account_id'):
+            try:
+                scope = self.session_cache.scope(str(user), platform, str(claim['media_account_id']), profile_id)
+                snap = self.session_cache.load(scope)
+                if snap is not None and snap.cookies:
+                    env['cookie'] = snap.cookies
+            except Exception:
+                pass
+        return env
+
+    def _run_account_comment_sync(self, token, user, claim, current):
+        mode = claim.get('mode')
+        platform = claim['platform']
+        lease_token = claim['lease_token']
+        driver = self.api_driver_factory(platform) if callable(self.api_driver_factory) else None
+        if driver is None:
+            self._report_account_or_direct_failure(token, claim, 'unsupported_platform', '平台暂不支持 API 评论同步')
+            return
+        try:
+            env = self._load_comment_environment(user, claim)
+        except Exception:
+            self._report_account_or_direct_failure(token, claim, 'profile_unavailable', '账号浏览器环境暂不可用')
+            return
+        if not env.get('cookie'):
+            self._report_account_or_direct_failure(token, claim, 'awaiting_human', '缺少账号登录态缓存，请人工打开窗口同步')
+            return
+
+        try:
+            with self.profile_operations.acquire(claim['bit_profile_id']):
+                with driver.from_environment(env) as api:
+                    if not current():
+                        return
+                    if mode == 'direct_work':
+                        snapshot = comment_snapshot(driver.read_comments(api, claim))
+                        self.cloud.report_comment_sync(
+                            token,
+                            claim['work_id'],
+                            dict(snapshot, lease_token=lease_token, scene_closed=True),
+                        )
+                        return
+
+                    # mode == 'account_page': 1 页账号收件箱 + 仅对勾选且漏网的旧作品按 work_id 串行补拉
+                    owner_uid = str(claim.get('platform_account_uid') or '')
+                    grouped = api.read_account_comments_page(owner_uid)
+                    works = list(claim.get('works') or [])
+                    requested_set = {str(wid) for wid in (claim.get('requested_work_ids') or [])}
+                    work_batches = []
+                    matched_ids = set()
+                    for w in works:
+                        wid = str(w.get('work_id') or '')
+                        pwid = str(w.get('platform_work_id') or '')
+                        psub = str(w.get('platform_submission_id') or '')
+                        rows = grouped.get(pwid) or (grouped.get(psub) if psub else None)
+                        if wid and rows:
+                            matched_ids.add(wid)
+                            snap = comment_snapshot({'complete': False, 'comments': rows})
+                            work_batches.append({'work_id': wid, 'complete': False, 'comments': snap['comments']})
+
+                    fallback_count = 0
+                    for w in works:
+                        if fallback_count >= 10 or not current():
+                            break
+                        wid = str(w.get('work_id') or '')
+                        if wid not in requested_set or wid in matched_ids:
+                            continue
+                        fallback_count += 1
+                        sub_claim = {
+                            'work_id': wid,
+                            'platform': platform,
+                            'platform_work_id': w.get('platform_work_id', ''),
+                            'platform_submission_id': w.get('platform_submission_id', ''),
+                            'platform_account_uid': owner_uid,
+                            'work_url': w.get('work_url', ''),
+                        }
+                        try:
+                            snap = comment_snapshot(driver.read_comments(api, sub_claim))
+                            work_batches.append({'work_id': wid, 'complete': snap['complete'], 'comments': snap['comments']})
+                        except Exception as sub_err:
+                            code = self._error_code(sub_err, 'page_not_ready')
+                            if code in ('awaiting_human', 'rate_limited'):
+                                raise
+                            logger.warning('comment fallback skipped: work_id=%s code=%s', wid, code)
+
+                    self.cloud.report_account_comment_sync(
+                        token,
+                        claim['media_account_id'],
+                        {'lease_token': lease_token, 'work_batches': work_batches},
+                    )
+        except ProfileOperationBusy:
+            self._report_account_or_direct_failure(token, claim, 'profile_busy', '账号浏览器窗口正被其他任务占用')
+        except Exception as error:
+            code = self._error_code(error, 'page_not_ready')
+            self._report_account_or_direct_failure(token, claim, code, str(error)[:240])
+
+    def _report_account_or_direct_failure(self, token, claim, code, message):
+        lease_token = claim['lease_token']
+        if claim.get('mode') == 'direct_work':
+            self.cloud.report_comment_sync(
+                token,
+                claim['work_id'],
+                {'lease_token': lease_token, 'complete': False, 'comments': [], 'failure_code': code, 'scene_closed': True},
+            )
+            return
+        self.cloud.report_account_comment_sync(
+            token,
+            claim['media_account_id'],
+            {'lease_token': lease_token, 'work_batches': [], 'failure_code': code, 'failure_message': message},
+        )
 
 
 class _InteractionStopped(RuntimeError):

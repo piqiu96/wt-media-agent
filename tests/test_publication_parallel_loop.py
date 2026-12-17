@@ -82,21 +82,6 @@ class ParallelPublicationLoopTests(unittest.TestCase):
         held = {'A1', 'A2', 'A3', 'A4', 'A5'}
         gate = PublicationAutomaticCapacity(5, lambda parked: len(held - parked))
         self.assertFalse(gate.available())
-        # Only a reliably parked original scene may free a local automatic slot.
-        gate.park('A1')
-        self.assertTrue(gate.available())
-        held.add('B1')
-        self.assertFalse(gate.available())
-        with gate.resume('A1') as admitted:
-            self.assertFalse(admitted)
-        held.remove('B1')
-        with gate.resume('A1') as admitted:
-            self.assertTrue(admitted)
-        # A lost resume reply retains the original reservation; replay does
-        # not spend a second automatic slot or permit a sixth operation.
-        with gate.resume('A1') as admitted:
-            self.assertTrue(admitted)
-        self.assertFalse(gate.available())
         gate.finished('A1')
         self.assertFalse(gate.available())  # unknown old work remains held
         held.remove('A1')
@@ -119,43 +104,6 @@ class ParallelPublicationLoopTests(unittest.TestCase):
         loop.window_count = lambda:10
         with loop.check_job.admission_guard() as admitted:
             self.assertFalse(admitted)
-
-    def test_explicit_first_resume_capacity_rejection_returns_only_its_local_slot(self):
-        from wt_media_agent.runner.publication_loop import PublicationAutomaticCapacity
-        from wt_media_agent.clients.cloud.errors import CloudError
-        held = {'A'}
-        gate = PublicationAutomaticCapacity(1,lambda parked:len(held-parked))
-        gate.park('A')
-        with self.assertRaises(CloudError):
-            with gate.resume('A') as admitted:
-                self.assertTrue(admitted)
-                raise CloudError('publication_capacity_wait','full')
-        self.assertTrue(gate.available())
-        # An uncertain previous request cannot be disproved by a later refusal.
-        with self.assertRaises(ConnectionError):
-            with gate.resume('A') as admitted:
-                self.assertTrue(admitted)
-                raise ConnectionError('lost reply')
-        with self.assertRaises(CloudError):
-            with gate.resume('A') as admitted:
-                self.assertTrue(admitted)
-                raise CloudError('publication_capacity_wait','full')
-        self.assertFalse(gate.available())
-
-    def test_first_authoritative_resume_rejections_do_not_leak_automatic_capacity(self):
-        from wt_media_agent.runner.publication_loop import PublicationAutomaticCapacity
-        from wt_media_agent.clients.cloud.errors import CloudError
-        for code in ('publication_batch_parent_blocked','publication_conflict',
-                     'publication_input_changed','publication_profile_use_conflict',
-                     'publication_admission_closed','publication_agent_upgrade_required'):
-            with self.subTest(code=code):
-                gate = PublicationAutomaticCapacity(1,lambda parked:len({'A'}-parked))
-                gate.park('A')
-                with self.assertRaises(CloudError):
-                    with gate.resume('A') as admitted:
-                        self.assertTrue(admitted)
-                        raise CloudError(code,'not applied')
-                self.assertTrue(gate.available())
 
     def test_real_sqlite_old_owner_workers_keep_automatic_slots_after_token_change(self):
         import tempfile

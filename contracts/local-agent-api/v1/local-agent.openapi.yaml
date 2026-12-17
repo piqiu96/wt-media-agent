@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: WT Media Local Agent Loopback API
-  version: 2026.12.08.3
+  version: 2026.12.14.1
   description: >-
     Desktop 本机回环控制 API。配置 runtime token 时所有路由均要求 `Authorization: Bearer <runtime token>`；涉及当前登录用户的路由还需先通过 `POST /api/v1/agent-token` 注入内存态 Agent Token。错误码见 `contracts/local-error-codes/`。
 servers:
@@ -633,56 +633,6 @@ paths:
         '403': {description: Missing trusted user identity.}
         '409': {description: draft_revision_conflict; input retained.}
         '503': {description: Storage unavailable.}
-  /api/v1/publication-run/{attempt_id}/scene:
-    post:
-      operationId: showPublicationScene
-      summary: 唤起本人仍存活的待人工发布原窗口现场（核验当前会话、原任务与修订，不新建尝试或重传）。
-      parameters:
-        - {in: path, name: attempt_id, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
-        - {in: header, name: X-Publication-User-ID, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [publication_id, expected_revision]
-              properties:
-                publication_id: {type: string, pattern: '^[1-9][0-9]*$'}
-                expected_revision: {type: string, pattern: '^[1-9][0-9]*$'}
-      responses:
-        '200': {description: Original attempt identity and current status in data; no submission permit.}
-        '400': {description: Invalid identity or input.}
-        '401': {description: Runtime bearer required.}
-        '403': {description: Current native user required.}
-        '409': {description: Original scene or authorization changed.}
-        '503': {description: Local execution or Cloud unavailable; preserve scene and retry exact operation.}
-  /api/v1/publication-run/{attempt_id}/resume:
-    post:
-      operationId: resumePublication
-      summary: 在严格核验 Cloud 会话与现场账号一致后，恢复同一暂停尝试继续执行。
-      parameters:
-        - {in: path, name: attempt_id, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
-        - {in: header, name: X-Publication-User-ID, required: true, schema: {type: string, pattern: '^[1-9][0-9]*$'}}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [publication_id, expected_revision]
-              properties:
-                publication_id: {type: string, pattern: '^[1-9][0-9]*$'}
-                expected_revision: {type: string, pattern: '^[1-9][0-9]*$'}
-      responses:
-        '200': {description: Original attempt identity and current status in data; no submission permit.}
-        '400': {description: Invalid identity or input.}
-        '401': {description: Runtime bearer required.}
-        '403': {description: Current native user required.}
-        '409': {description: Original scene or authorization changed.}
-        '503': {description: Local execution or Cloud unavailable; preserve scene and retry exact operation.}
   /api/v1/publication-run/{publication_id}/manual:
     post:
       operationId: startManualPublication

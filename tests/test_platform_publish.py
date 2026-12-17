@@ -3,7 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from wt_media_agent.platforms.publish import PublishPayload, PublishControl, PublicationInputError, parse_scheduled_publish_at
+from wt_media_agent.platforms.publish import (
+    PublishPayload, PublishControl, PublicationAccountActionRequired, PublicationInputError, parse_scheduled_publish_at,
+)
 from wt_media_agent.platforms.baidu.publisher import BaiduPublisher
 from wt_media_agent.runtime.constants import PublishMethod
 
@@ -56,20 +58,15 @@ class PlatformPublishTests(unittest.TestCase):
         self.backend.submit.assert_not_called()
         self.backend.read_receipt.assert_not_called()
 
-    def test_login_wait_keeps_owned_session_and_verifies_account_before_upload(self):
-        page=Mock()
-        self.session_factory.return_value.page=page
-        self.identity.side_effect=[{'login_status':'expired'}, {'login_status':'normal','platform_account_id':'uid'}, {'login_status':'normal','platform_account_id':'uid'}]
-        def human(show):
-            self.events.append('human')
-            show()
-        control=PublishControl(stopped=lambda:False,on_prepared=lambda:self.events.append('prepared'),before_submit=lambda:self.events.append('permission'),wait_for_human=human)
-        self.publisher.publish(self.payload,control)
-        self.assertEqual(self.events,['connect','human','prepared','fill','permission','submit','receipt','disconnect'])
-        self.assertEqual(self.session_factory.call_count,1)
-        self.assertEqual(self.backend.fill_form.call_count,1)
-        page.bring_to_front.assert_called_once()
-        page.goto.assert_called_once()
+    def test_expired_login_fails_fast_without_connecting_or_parking(self):
+        self.identity.side_effect = [{'login_status': 'expired'}]
+        with self.assertRaises(PublicationAccountActionRequired) as ctx:
+            self.publisher.publish(self.payload, self.control)
+        self.assertEqual(ctx.exception.login_status, 'expired')
+        self.assertFalse(ctx.exception.verification)
+        self.session_factory.assert_not_called()
+        self.backend.fill_form.assert_not_called()
+        self.backend.submit.assert_not_called()
 
     def test_explicit_browser_uses_the_same_implementation(self):
         self.publisher.publish(self.payload, self.control, method=PublishMethod.BROWSER)

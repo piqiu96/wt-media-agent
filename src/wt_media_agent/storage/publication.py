@@ -158,17 +158,25 @@ def _lock_profile_admission(session):
 
 
 def _publication_profile_occupied(session, profile_id, exclude=None):
-    query = select(Checkpoint.checkpoint_status, Checkpoint.checkpoint_json).where(Checkpoint.bit_profile_id == profile_id,
+    query = select(Checkpoint.checkpoint_status, Checkpoint.checkpoint_json, Result.result_json).outerjoin(
+        Result, Result.checkpoint_id == Checkpoint.id).where(Checkpoint.bit_profile_id == profile_id,
         Checkpoint.task_type == TASK_TYPE_PUBLICATION,
         Checkpoint.checkpoint_status != PublicationCheckpointStatus.SETTLED)
     if exclude is not None:
         query = query.where(~((Checkpoint.cloud_env == exclude.cloud_env) & (Checkpoint.user_id == exclude.user_id) &
             (Checkpoint.task_id == exclude.task_id) & (Checkpoint.attempt_id == exclude.attempt_id)))
-    for status, encoded in session.execute(query):
-        # A closed manual scene still needs a result, but no longer owns a
+    for status, encoded, result_json in session.execute(query):
+        # A closed scene still awaits Cloud resolution, but no longer owns a
         # physical window. Cloud continues to fence the unresolved task.
-        if status != PublicationCheckpointStatus.RESULT or json.loads(encoded).get('manual_scene_closed') is not True:
-            return True
+        if status == PublicationCheckpointStatus.RESULT:
+            state = json.loads(encoded)
+            if (state.get('manual_scene_closed') is True
+                    or state.get('receipt_scene_closed') is True
+                    or state.get('uncertain_scene_closed') is True):
+                continue
+            if result_json is not None and json.loads(result_json).get('result', {}).get('evidence', {}).get('scene_closed') is True:
+                continue
+        return True
     return False
 
 
@@ -248,7 +256,9 @@ class PublicationJournal:
                     value = json.loads(result.result_json)['result']
                     state = json.loads(checkpoint.checkpoint_json)
                     if (value.get('evidence', {}).get('scene_closed') is True
-                            or state.get('receipt_scene_closed') is True or state.get('manual_scene_closed') is True):
+                            or state.get('receipt_scene_closed') is True
+                            or state.get('manual_scene_closed') is True
+                            or state.get('uncertain_scene_closed') is True):
                         continue
                 count += 1
             return count
@@ -451,6 +461,33 @@ class PublicationJournal:
             self._write(session, row, state)
 
     @retry_write
+    def uncertain_scene_closed(self, identity: ExecutionIdentity):
+        with self.database.session.begin() as session:
+            row, state = self._state(session, identity)
+            if state['phase'] != PublicationPhase.RESULT_SAVED:
+                raise JournalConflict('no uncertain scene to confirm')
+            state['uncertain_scene_closed'] = True
+            self._write(session, row, state)
+
+    @retry_write
+    def mark_scene_close_reported(self, identity: ExecutionIdentity):
+        with self.database.session.begin() as session:
+            row, state = self._state(session, identity)
+            if state.get('scene_close_reported') is True:
+                return
+            state['scene_close_reported'] = True
+            self._write(session, row, state)
+
+    @retry_write
+    def mark_manual_receipt_reported(self, identity: ExecutionIdentity, receipt_id: str):
+        with self.database.session.begin() as session:
+            row, state = self._state(session, identity)
+            if state.get('manual_receipt_reported') == receipt_id:
+                return
+            state['manual_receipt_reported'] = receipt_id
+            self._write(session, row, state)
+
+    @retry_write
     def observe_manual_receipt(self, identity: ExecutionIdentity, receipt: dict | None):
         with self.database.session.begin() as session:
             row, state = self._state(session, identity)
@@ -514,7 +551,7 @@ class PublicationJournal:
             return {'eligibility': 'confirm', 'status': status}
         packet = json.loads(result.result_json) if result is not None else {}
         scene_closed = (resolution.get('scene_resolved') is True or state.get('receipt_scene_closed') is True
-            or state.get('manual_scene_closed') is True
+            or state.get('manual_scene_closed') is True or state.get('uncertain_scene_closed') is True
             or packet.get('result', {}).get('evidence', {}).get('scene_closed') is True)
         # Recovery can settle an accepted result whose immutable packet still
         # says the scene was open. Re-read this exact attempt before deleting;
