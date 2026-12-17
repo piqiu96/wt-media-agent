@@ -11,7 +11,11 @@ window.fixtureEditor=()=>{
  const submit=(scheduled)=>{
   window.finalClicks++;
   const publish=()=>{
-   const body=new URLSearchParams({title:document.querySelector('[contenteditable]').innerText});
+   const editorEl=document.querySelector('[contenteditable]');
+   const body=new URLSearchParams({title:(editorEl.textContent||'').replace(/\u00a0/g,' ')});
+   [...editorEl.querySelectorAll('span.video-title-tag[data-tag-type="topic"]')].forEach((tag,idx)=>{
+    body.set(`bjhtopic_ids[${idx}]`, tag.getAttribute('data-tag-id')||'');
+   });
    if (scheduled) {
     const [date,hour,minute]=[...schedule.querySelectorAll('.select-wrap')].map(e=>e.textContent.match(/\d+/g));
     const pad=value=>value.padStart(2,'0');
@@ -120,6 +124,52 @@ window.fixtureEditor=()=>{
   };
  });
  if(window.fixtureBlankCovers)document.querySelectorAll('[data-testid=cover-preview]').forEach(cover=>{cover.setAttribute('data-testid','select-cover');cover.textContent='选择封面'});
+ const editorNode=document.querySelector('[contenteditable]');
+ const topicCatalog=window.fixtureTopicCatalog;
+ if(topicCatalog){
+  let listEl=null;
+  const clearList=()=>{if(listEl){listEl.remove();listEl=null}};
+  editorNode.addEventListener('input',()=>{
+   clearList();
+   const raw=editorNode.textContent||'';
+   const match=raw.match(/#([^#\s]+)$/);
+   if(!match)return;
+   const query=match[1];
+   const items=topicCatalog[query]||[];
+   if(!items.length)return;
+   listEl=document.createElement('div');
+   listEl.className='FeEditorApp-fixture-topicList';
+   items.forEach(entry=>{
+    const item=document.createElement('div');
+    item.className='FeEditorApp-fixture-topicItem';
+    item.setAttribute('role','button');
+    item.setAttribute('tabindex','0');
+    item.innerHTML=`<div class="FeEditorApp-fixture-topicName"># ${entry.title} #</div><div class="FeEditorApp-fixture-topicReadCount">${entry.readCount}</div>`;
+    item.onclick=()=>{
+     const textNodes=[];
+     const walker=document.createTreeWalker(editorNode,NodeFilter.SHOW_TEXT);
+     let node;while((node=walker.nextNode())){if(!node.parentElement?.closest('.video-title-tag-wrapper'))textNodes.push(node)}
+     const last=textNodes[textNodes.length-1];
+     if(last)last.textContent=last.textContent.replace(/#[^#\s]+$/,'');
+     const wrap=document.createElement('span');
+     wrap.className='video-title-tag-wrapper';
+     wrap.setAttribute('contenteditable','false');
+     const tag=document.createElement('span');
+     tag.className='video-title-tag';
+     tag.setAttribute('data-tag-type','topic');
+     tag.setAttribute('data-tag-id',entry.id);
+     tag.setAttribute('data-tag-text',`#${entry.title}#`);
+     tag.textContent=`#${entry.title}#`;
+     wrap.append(tag);
+     editorNode.append(wrap);
+     clearList();
+    };
+    listEl.append(item);
+   });
+   document.body.append(listEl);
+  });
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')clearList()});
+ }
 };
 if(window.fixtureRestoreEditor){
  const root=document.querySelector('#cover-tabs-container'),input=root.querySelector('input');

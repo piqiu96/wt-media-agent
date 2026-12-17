@@ -21,9 +21,15 @@ class PublicationCoverPreviewUnavailable(PublicationInputError):
 class PublicationAccountActionRequired(PublicationInputError):
     """An explicitly detected login or verification requirement."""
 
-    def __init__(self, *, verification: bool = False):
+    def __init__(self, *, verification: bool = False, login_status: str | None = None):
+        self.verification = bool(verification)
+        self.login_status = login_status
         reason = '平台要求安全验证' if verification else '发布账号未登录或登录已失效'
-        super().__init__(f'{reason}。请在发布任务中点击账号名称，打开窗口处理，完成后关闭窗口并重试。')
+        super().__init__(f'{reason}，请在账号窗口处理后重试。')
+
+
+class PublicationAccountUidMismatch(PublicationInputError):
+    """Observed logged-in account UID does not match the task account."""
 
 
 class PublicationTagRejected(PublicationInputError):
@@ -114,7 +120,6 @@ class PublishControl:
     before_submit: Callable[[], None]
     # Runner proves the previous same-input attempt safely ended before submit.
     replace_matching_draft: bool = False
-    wait_for_human: Callable[[Callable[[], None]], None] | None = None
     on_tag_skipped: Callable[[int], None] | None = None
     on_activity: Callable[[str], None] | None = None
     auto_submit: bool = True

@@ -33,19 +33,17 @@ TASK_TYPE_PUBLICATION = "publication"
 
 
 class PublicationStatus(StrEnum):
-    """Cloud 定义的发布任务状态；Agent 只消费和报告，不自行裁决。"""
+    """Cloud 定义的发布任务 9 态状态；Agent 只消费和报告，不自行裁决。"""
 
     PENDING = "pending"
     QUEUED = "queued"
     RUNNING = "running"
-    AWAITING_HUMAN = "awaiting_human"
     UNCERTAIN = "uncertain"
     REVIEWING = "reviewing"
     SCHEDULED = "scheduled"
     FAILED = "failed"
     PUBLISHED = "published"
     CANCELLED = "cancelled"
-    ABANDONED = "abandoned"
 
 
 class PublicationStage(StrEnum):
@@ -55,7 +53,6 @@ class PublicationStage(StrEnum):
     PREPARING = "preparing"
     READY = "ready"
     SUBMITTING = "submitting"
-    AWAITING_HUMAN = "awaiting_human"
 
 
 class PublicationPhase(StrEnum):
@@ -87,10 +84,36 @@ PUBLICATION_RESULT_STATUSES = (
 PUBLICATION_RESOLVED_STATUSES = (PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED, PublicationStatus.PUBLISHED, PublicationStatus.FAILED, PublicationStatus.CANCELLED)
 PUBLICATION_SETTLED_STATUSES = (
     PublicationStatus.PUBLISHED, PublicationStatus.REVIEWING, PublicationStatus.SCHEDULED, PublicationStatus.FAILED,
-    PublicationStatus.CANCELLED, PublicationStatus.ABANDONED,
+    PublicationStatus.CANCELLED,
 )
-PUBLICATION_RESULT_UNCERTAIN = "PUBLICATION_RESULT_UNCERTAIN"
-PUBLICATION_RESULT_UNCERTAIN_MESSAGE = "投稿结果或执行现场尚未核实，请核对原尝试；不会自动重新投稿。"
+# 10 类分类前缀标准错误码 / 阻塞码（与 Cloud contracts/cloud-error-codes/v1/publish.yaml 对齐）
+CODE_AGENT_DOWNLOAD_FAILED = "agent_download_failed"
+CODE_AGENT_HEARTBEAT_TIMEOUT = "agent_heartbeat_timeout"
+CODE_AGENT_STOPPED_PRE_SUBMIT = "agent_stopped_pre_submit"
+CODE_BROWSER_SERVICE_UNAVAILABLE = "browser_service_unavailable"
+CODE_BROWSER_OPEN_UNCONFIRMED = "browser_open_unconfirmed"
+CODE_BROWSER_CLOSE_UNCONFIRMED = "browser_close_unconfirmed"
+CODE_BROWSER_CLOSED_UNEXPECTEDLY = "browser_closed_unexpectedly"
+CODE_BROWSER_UPLOAD_TIMEOUT = "browser_upload_timeout"
+CODE_BROWSER_DOM_BROKEN = "browser_dom_broken"
+CODE_NETWORK_CONNECTION_FAILED = "network_connection_failed"
+CODE_NETWORK_TIMEOUT = "network_timeout"
+CODE_ACCOUNT_NOT_LOGGED_IN = "account_not_logged_in"
+CODE_ACCOUNT_AUTH_EXPIRED = "account_auth_expired"
+CODE_ACCOUNT_UID_MISMATCH = "account_uid_mismatch"
+CODE_PLATFORM_CAPTCHA_REQUIRED = "platform_captcha_required"
+CODE_PLATFORM_DRAFT_EXISTS = "platform_draft_exists"
+CODE_PLATFORM_COVER_REJECTED = "platform_cover_rejected"
+CODE_PLATFORM_SCHEDULE_INVALID = "platform_schedule_invalid"
+CODE_PLATFORM_TAG_REJECTED = "platform_tag_rejected"
+CODE_CONTENT_INPUT_CHANGED = "content_input_changed"
+CODE_SUBMIT_MANUAL_PENDING = "submit_manual_pending"
+CODE_SUBMIT_RESULT_UNCERTAIN = "submit_result_uncertain"
+
+PUBLICATION_RESULT_UNCERTAIN = CODE_SUBMIT_RESULT_UNCERTAIN
+PUBLICATION_RESULT_UNCERTAIN_MESSAGE = "投稿结果尚未核实，请核对原账号后台后再补录结案。"
+PUBLICATION_MANUAL_SUBMISSION_PENDING = CODE_SUBMIT_MANUAL_PENDING
+PUBLICATION_CLOSE_UNCONFIRMED_MESSAGE = "窗口关闭尚未确认，请核对并关闭原浏览器窗口后再重试。"
 DEFAULT_PUBLICATION_HEARTBEAT_SECONDS = 15.0
 DEFAULT_PUBLICATION_POLL_SECONDS = 5.0
 DEFAULT_PUBLICATION_AUTOMATIC_SLOTS = 5
@@ -153,5 +176,6 @@ SAVE_DIRECTORY_KEY = 'download.save_directory'
 DATABASE_RETRY_INTERVAL_SECONDS = 0.01
 DEFAULT_EXECUTION_TIMEOUT_SECONDS = 300
 
-PUBLICATION_INPUT_CHANGED = "PUBLICATION_INPUT_CHANGED"
-PUBLICATION_NOT_SUBMITTED = "PUBLICATION_NOT_SUBMITTED"
+PUBLICATION_INPUT_CHANGED = CODE_CONTENT_INPUT_CHANGED
+PUBLICATION_NOT_SUBMITTED = CODE_AGENT_STOPPED_PRE_SUBMIT
+LEGACY_PUBLICATION_INPUT_CHANGED = "PUBLICATION_INPUT_CHANGED"

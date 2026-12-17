@@ -12,6 +12,38 @@ logger = logging.getLogger(__name__)
 ID = re.compile(r'[1-9][0-9]{0,19}\Z')
 ATTEMPT = re.compile(rb' \[attempt=([1-9][0-9]{0,19})\]\n')
 READ_BYTES = 96 * 1024
+_SENSITIVE_ASSIGN = re.compile(
+    r'(?i)(?<=[\s,;|&^])?([a-z0-9_]*(?:cookie|cookies|token|authorization|password|passwd|secret|bili_jct|sessdata|bduss|stoken))\s*([=:])\s*([^\s,;]+)'
+)
+_SENSITIVE_BEARER = re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*')
+_SENSITIVE_PROXY_AUTH = re.compile(r'(?i)(https?|socks5h?)://([^:@/\s]+):([^@/\s]+)@')
+_SENSITIVE_KV_KEYS = frozenset({
+    'cookie', 'cookies', 'token', 'access_token', 'refresh_token', 'authorization',
+    'password', 'passwd', 'secret', 'proxy_password', 'signed_url', 'download_url',
+})
+
+
+def redact_log_text(value: str) -> str:
+    """Strip credentials, tokens, cookies and proxy passwords from log strings."""
+    cleaned = ' '.join(str(value).splitlines())
+    cleaned = _SENSITIVE_PROXY_AUTH.sub(r'\1://***:***@', cleaned)
+    cleaned = _SENSITIVE_BEARER.sub('Bearer ***', cleaned)
+    cleaned = _SENSITIVE_ASSIGN.sub(r'\1\2***', cleaned)
+    return cleaned
+
+
+def _format_kv_token(key: str, value: object) -> str:
+    if value is None or value == '':
+        return ''
+    k = str(key).strip().lower()
+    if not k or any(bad in k for bad in _SENSITIVE_KV_KEYS):
+        return ''
+    raw = redact_log_text(str(value)).strip()
+    if not raw:
+        return ''
+    if any(ch.isspace() for ch in raw):
+        raw = raw.replace(' ', '_')
+    return f'{k}={raw[:160]}'
 
 
 class PublicationLogs:
@@ -39,7 +71,27 @@ class PublicationLogs:
             raise OSError('invalid publication log file')
         return path
 
-    def append(self, user, task, attempt, message, *, label, level='INFO'):
+    def append(
+        self,
+        user,
+        task,
+        attempt,
+        message,
+        *,
+        label,
+        level='INFO',
+        event=None,
+        platform=None,
+        uid=None,
+        profile_id=None,
+        stage=None,
+        code=None,
+        duration_ms=None,
+        http_status=None,
+        platform_code=None,
+        site=None,
+        extra=None,
+    ):
         # Callers supply fixed messages or bounded, non-secret fields; never raw exceptions.
         if level not in ('INFO', 'WARN', 'ERROR') or not isinstance(attempt, str) or not ID.fullmatch(attempt):
             return
@@ -48,8 +100,28 @@ class PublicationLogs:
                 path = self._path(user, task)
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
-                text = ' '.join(str(message).splitlines())[:1600]
-                row = f'{stamp} [{level}] {label} · {text} [attempt={attempt}]\n'.encode()
+                text = redact_log_text(message)[:1600]
+                kv_pairs = [
+                    ('src', 'agent'),
+                    ('event', event),
+                    ('task_id', task),
+                    ('attempt_id', attempt),
+                    ('platform', platform),
+                    ('uid', uid),
+                    ('profile_id', profile_id),
+                    ('stage', stage),
+                    ('code', code),
+                    ('duration_ms', duration_ms),
+                    ('http', http_status),
+                    ('platform_code', platform_code),
+                    ('site', site),
+                ]
+                if isinstance(extra, dict):
+                    for key, val in extra.items():
+                        kv_pairs.append((key, val))
+                kv_text = ' '.join(tok for k, v in kv_pairs if (tok := _format_kv_token(k, v)))
+                suffix = f' | {kv_text}' if kv_text else ''
+                row = f'{stamp} [{level}] {label} · {text}{suffix} [attempt={attempt}]\n'.encode()
                 with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | (getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)), 0o600), 'wb') as stream:
                     stream.write(row)
         except (OSError, ValueError):

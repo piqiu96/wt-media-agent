@@ -11,6 +11,7 @@ from wt_media_agent.platforms.bilibili.metrics import read_metrics
 from wt_media_agent.platforms.core.errors import MetricsError
 from wt_media_agent.runtime.agent_token import routing_user_id
 from wt_media_agent.runtime.constants import PlatformId
+from wt_media_agent.runtime.profile_operation import ProfileOperationBusy
 
 logger = logging.getLogger(__name__)
 _READ_BUDGET_SECONDS = 65
@@ -90,6 +91,12 @@ class WorkMetricsLoop:
                 body["items"] = collector.collect_account(claim, current=current, deadline=deadline)
             except MetricsError as error:
                 body["error"] = error.code
+                if str(error).strip():
+                    body["error_message"] = str(error).strip()[:240]
+            except ProfileOperationBusy:
+                logger.warning("account metrics collect deferred: platform=%s err=ProfileOperationBusy", platform)
+                body["error"] = "profile_busy"
+                body["error_message"] = "账号浏览器窗口正被其他任务占用"
             except Exception as error:  # noqa: BLE001
                 logger.warning("account metrics collect failed: platform=%s err=%s", platform, type(error).__name__)
                 body["error"] = "unavailable"

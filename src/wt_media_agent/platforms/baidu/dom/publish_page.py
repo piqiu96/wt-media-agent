@@ -12,6 +12,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
+from wt_media_agent.platforms.baidu.dom.selectors import BaiduPublishSelectors
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.manual_receipt import manual_receipt_id, manual_schedule, watch_manual_receipt
 from wt_media_agent.platforms.publish import (
@@ -47,6 +48,59 @@ def publication_description(content):
     if len(value) > 50:
         raise PlatformFormError('confirmed description and topics exceed the platform editor limit')
     return value
+
+
+def parse_baidu_topics(topics: str) -> list[str]:
+    """Parse confirmed topics string into ordered unique topic names (without '#')."""
+    if not isinstance(topics, str) or not topics.strip():
+        return []
+    raw_tokens = re.findall(r'#([^#\s]+)', topics) if '#' in topics else topics.strip().split()
+    names = []
+    for token in raw_tokens:
+        name = token.strip().strip('#').strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _normalize_topic_label(text: str) -> str:
+    return re.sub(r'\s+', '', (text or '').replace('#', ''))
+
+
+def _pick_topic_candidate_index(
+    topic_name: str,
+    candidates: list[tuple[str, str]],
+    *,
+    exact_only: bool = False,
+) -> int | None:
+    target = _normalize_topic_label(topic_name)
+    if not target or not candidates:
+        return None
+    for index, (label, read_count) in enumerate(candidates):
+        if (read_count or '').strip() == BaiduPublishSelectors.TOPIC_CREATE_LABEL:
+            continue
+        if _normalize_topic_label(label) == target:
+            return index
+    if exact_only:
+        return None
+    min_overlap = min(2, len(target))
+    for index, (label, read_count) in enumerate(candidates):
+        if (read_count or '').strip() == BaiduPublishSelectors.TOPIC_CREATE_LABEL:
+            continue
+        norm = _normalize_topic_label(label)
+        if not norm:
+            continue
+        if target in norm or norm in target or len(set(target) & set(norm)) >= min_overlap:
+            return index
+    return None
+
+
+def _editor_matches_confirmed_content(actual_text: str, content) -> bool:
+    expected = publication_description(content)
+    if actual_text == expected:
+        return True
+    normalize = lambda value: re.sub(r'#([^#\s]+)#', r'#\1', value)
+    return normalize(actual_text) == normalize(expected)
 
 
 def image_upload_file(source: Path) -> Path:
@@ -101,14 +155,14 @@ class BrowserPublisher:
         self.page = None
         self.timeout = timeout
         self._stopped = lambda: False
-        self._wait_for_human = None
-        self._human_seconds = 0.0
         self._ready = False
         self._submitted = False
         self._manual_handed_off = False
         self._scheduled_publish_at = None
         self._scheduled_post_rejected = False
         self._description = None
+        self._expected_topic_ids = ()
+        self._topic_search_completed = set()
         self._declaration = None
         self._covers = []
         self._cover_images = []
@@ -167,32 +221,21 @@ class BrowserPublisher:
         if self.page is None or self.page.is_closed():
             raise PlatformFormError('no owned editor')
         url = urlsplit(self.page.url)
-        if not self._submitted and self._wait_for_human is None and url.scheme == 'https' and url.netloc == 'passport.baidu.com':
-            raise PublicationAccountActionRequired()
+        if not self._submitted and url.scheme == 'https' and url.netloc == 'passport.baidu.com':
+            raise PublicationAccountActionRequired(login_status='expired')
         if url.scheme != 'https' or url.netloc != 'baijiahao.baidu.com':
             raise PlatformFormError('editor origin changed')
-        while self._login_challenge_visible():
-            # Passport can briefly render its shell while an existing login
-            # settles. Only a persistent, effectively visible challenge parks.
+        if self._login_challenge_visible():
+            # Passport can briefly render its shell while an existing login settles.
             settle = time.monotonic() + .75
             while self._login_challenge_visible() and time.monotonic() < settle:
                 if self._stopped() or self.page.is_closed():
-                    raise PlatformFormError('original human scene stopped')
+                    raise PlatformFormError('original editor stopped')
                 self.page.wait_for_timeout(100)
-            if not self._login_challenge_visible():
-                break
-            if self._submitted:
-                raise PlatformFormError('platform requires human security verification')
-            if self._wait_for_human is None:
+            if self._login_challenge_visible():
+                if self._submitted:
+                    raise PlatformFormError('platform requires human security verification')
                 raise PublicationAccountActionRequired(verification=True)
-            start = time.monotonic()
-            self._wait_for_human(self.page.bring_to_front)
-            self._human_seconds += time.monotonic() - start
-            if self._stopped() or self.page.is_closed():
-                raise PlatformFormError('original human scene stopped')
-            url = urlsplit(self.page.url)
-            if url.scheme != 'https' or url.netloc != 'baijiahao.baidu.com':
-                raise PlatformFormError('editor origin changed')
         url = urlsplit(self.page.url)
         if url.scheme != 'https' or url.netloc != 'baijiahao.baidu.com':
             raise PlatformFormError('editor origin changed')
@@ -206,9 +249,7 @@ class BrowserPublisher:
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         try:
             while True:
-                human_before = self._human_seconds
                 self._check()
-                deadline += self._human_seconds - human_before
                 value = condition()
                 if value:
                     if stage:
@@ -224,9 +265,8 @@ class BrowserPublisher:
                             stage, cover_index, type(error).__name__)
             raise
 
-    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None,
+    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False,
                   on_activity=None, manual=False):
-        self._wait_for_human = wait_for_human
         try:
             return self._fill_form(page, payload, stopped=stopped, replace_matching_draft=replace_matching_draft,
                                    on_activity=on_activity, manual=manual)
@@ -296,19 +336,13 @@ class BrowserPublisher:
             # Baidu restores an unsent editor across browser restarts. Preserve
             # other drafts; a matching one still needs a fresh video upload,
             # full field verification and the current attempt's submit grant.
-            description_matches = editor.count() == 1 and editor.inner_text() == publication_description(payload.content)
+            description_matches = editor.count() == 1 and _editor_matches_confirmed_content(
+                self._read_editor_text(editor), payload.content
+            )
             logger.info('baidu_publication_restored_editor replacement_allowed=%s editor_count=%s description_matches=%s',
                         replace_matching_draft is True, editor.count(), description_matches)
             if replace_matching_draft is not True or not description_matches:
-                if not manual or self._wait_for_human is None:
-                    raise ExistingPublicationDraft('new editor unexpectedly contains a prior video')
-                # 人工处理后必须回到同一页面的空白投稿表单才可上传。
-                blank_uploader = page.get_by_role('button', name='上传视频', exact=True)
-                while True:
-                    self._wait_for_human(page.bring_to_front)
-                    if (self._check() == '/builder/rc/edit' and not editor.count()
-                            and video_input.count() == 1 and blank_uploader.is_visible()):
-                        break
+                raise ExistingPublicationDraft('new editor unexpectedly contains a prior video')
             else:
                 prior_sources = page.locator('video').evaluate_all('(es) => es.map(e => e.currentSrc || e.src).filter(Boolean)')
                 if not prior_sources:
@@ -417,6 +451,7 @@ class BrowserPublisher:
         self.protect_scene(page)
         self._assert_editor()
         page.on('response', self._remember_image_response)
+        page.on('response', self._remember_topic_search_response)
         dialog = page.locator('[role=dialog]:visible')
         incomplete = [] if manual else None
         timeout = min(self.timeout, 15) if manual else self.timeout
@@ -431,9 +466,7 @@ class BrowserPublisher:
                 self._check()
                 onboarding.click(timeout=5000)
         with field('作品描述与话题'):
-            self._description = publication_description(payload.content)
-            self._check()
-            page.locator('[contenteditable=true]').fill(self._description)
+            self._fill_description_and_topics(payload.content)
         with field('创作声明'):
             self._declaration = payload.content.get('declaration')
             if not isinstance(self._declaration, str) or not self._declaration:
@@ -459,6 +492,112 @@ class BrowserPublisher:
             with field('发布信息核对'):
                 self._assert_form()
         return incomplete
+
+    def _remember_topic_search_response(self, response):
+        url = urlsplit(response.url)
+        if (url.scheme != 'https' or url.netloc != 'baijiahao.baidu.com'
+                or url.path != BaiduPublishSelectors.TOPIC_SEARCH_PATH or not response.ok):
+            return
+        query = (parse_qs(url.query).get('content') or [''])[0].strip()
+        if query:
+            self._topic_search_completed.add(_normalize_topic_label(query))
+
+    @staticmethod
+    def _read_editor_text(editor) -> str:
+        return editor.evaluate("e => (e.textContent || '').replace(/\\u200b/g, '').replace(/\\u00a0/g, ' ')")
+
+    @staticmethod
+    def _read_blue_topic_ids(editor) -> tuple[str, ...]:
+        return tuple(editor.locator(BaiduPublishSelectors.TOPIC_TAG).evaluate_all(
+            "es => es.map(e => (e.getAttribute('data-tag-id') || '').trim())"
+        ))
+
+    @staticmethod
+    def _move_caret_to_end(editor) -> None:
+        editor.evaluate("""el => {
+            el.focus();
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+        }""")
+
+    @staticmethod
+    def _read_topic_candidates(items) -> list[tuple[str, str]]:
+        return items.evaluate_all("""(nodes, selectors) => nodes.map(node => {
+            const nameEl = node.querySelector(selectors.name);
+            const countEl = node.querySelector(selectors.count);
+            return [
+                (nameEl ? nameEl.textContent : node.textContent || '').trim(),
+                (countEl ? countEl.textContent : '').trim(),
+            ];
+        })""", {
+            'name': BaiduPublishSelectors.TOPIC_ITEM_NAME,
+            'count': BaiduPublishSelectors.TOPIC_ITEM_READ_COUNT,
+        })
+
+    def _fill_description_and_topics(self, content) -> None:
+        publication_description(content)
+        body = content['description']
+        topic_names = parse_baidu_topics(content.get('topics', ''))
+        editor = self.page.locator(BaiduPublishSelectors.DESCRIPTION_EDITOR)
+        self._check()
+        editor.fill(body)
+        if not topic_names:
+            self._description = self._read_editor_text(editor)
+            self._expected_topic_ids = ()
+            return
+        for topic_name in topic_names:
+            self._check()
+            self._select_one_topic(editor, topic_name)
+        actual_text = self._read_editor_text(editor)
+        if not actual_text.startswith(body):
+            raise PlatformFormError('confirmed description was altered while selecting topics')
+        self._description = actual_text
+        self._expected_topic_ids = self._read_blue_topic_ids(editor)
+        logger.info('baidu_publication_topics expected=%s matched_blue=%s',
+                    len(topic_names), len(self._expected_topic_ids))
+
+    def _select_one_topic(self, editor, topic_name: str) -> None:
+        normalized_target = _normalize_topic_label(topic_name)
+        before_tags = editor.locator(BaiduPublishSelectors.TOPIC_TAG).count()
+        self._topic_search_completed.discard(normalized_target)
+        self._move_caret_to_end(editor)
+        self.page.keyboard.type(f' #{topic_name}', delay=30)
+        items = self.page.locator(BaiduPublishSelectors.TOPIC_ITEM)
+        deadline = time.monotonic() + min(self.timeout, 3.0)
+        search_settled_at = None
+        chosen_index = None
+        while True:
+            self._check()
+            candidates = self._read_topic_candidates(items)
+            exact = _pick_topic_candidate_index(topic_name, candidates, exact_only=True)
+            if exact is not None:
+                chosen_index = exact
+                break
+            if normalized_target in self._topic_search_completed:
+                if search_settled_at is None:
+                    search_settled_at = time.monotonic() + 0.15
+                elif time.monotonic() >= search_settled_at:
+                    chosen_index = _pick_topic_candidate_index(topic_name, candidates, exact_only=False)
+                    break
+            if time.monotonic() >= deadline:
+                chosen_index = _pick_topic_candidate_index(topic_name, candidates, exact_only=False)
+                break
+            self.page.wait_for_timeout(100)
+        if chosen_index is not None:
+            self._check()
+            items.nth(chosen_index).click(timeout=5000)
+            tag_deadline = time.monotonic() + min(self.timeout, 2.0)
+            while time.monotonic() < tag_deadline:
+                self._check()
+                if editor.locator(BaiduPublishSelectors.TOPIC_TAG).count() > before_tags and items.count() == 0:
+                    return
+                self.page.wait_for_timeout(100)
+        elif items.count() > 0:
+            self.page.keyboard.press('Escape')
 
     def _fill_cover(self, index, source, dialog, *, timeout):
         page = self.page
@@ -686,15 +825,17 @@ class BrowserPublisher:
             dialog_changed = expected_dialog.count() != 1 or dialogs.count() != expected_count + 1
         else:
             dialog_changed = expected_count > 1 or dialogs.count() != expected_count
-        text_changed = page.locator('[contenteditable=true]').inner_text() != self._description
+        editor = page.locator(BaiduPublishSelectors.DESCRIPTION_EDITOR)
+        text_changed = self._read_editor_text(editor) != self._description
+        topics_changed = self._read_blue_topic_ids(editor) != self._expected_topic_ids
         declaration_changed = page.get_by_placeholder('请选择创作声明', exact=True).input_value() != self._declaration
         images = page.locator('[data-testid=cover-preview] img')
         covers_changed = (images.count() != 2 or len(self._cover_images) != 2
                           or [self._cover_image(images.nth(index)) for index in range(2)] != self._cover_images)
-        if text_changed or declaration_changed or covers_changed or dialog_changed:
+        if text_changed or topics_changed or declaration_changed or covers_changed or dialog_changed:
             # Identify the failing invariant without exposing content or signed URLs.
-            logger.info('baidu_publication_form_check text_changed=%s declaration_changed=%s covers_changed=%s dialog_changed=%s',
-                        text_changed, declaration_changed, covers_changed, dialog_changed)
+            logger.info('baidu_publication_form_check text_changed=%s declaration_changed=%s covers_changed=%s dialog_changed=%s topics_changed=%s',
+                        text_changed, declaration_changed, covers_changed, dialog_changed, topics_changed)
             raise PlatformFormError('confirmed form changed before submission')
 
     @staticmethod

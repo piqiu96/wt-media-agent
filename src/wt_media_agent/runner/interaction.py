@@ -781,6 +781,8 @@ class InteractionLoop:
                         claim['media_account_id'],
                         {'lease_token': lease_token, 'work_batches': work_batches},
                     )
+        except ProfileOperationBusy:
+            self._report_account_or_direct_failure(token, claim, 'profile_busy', '账号浏览器窗口正被其他任务占用')
         except Exception as error:
             code = self._error_code(error, 'page_not_ready')
             self._report_account_or_direct_failure(token, claim, code, str(error)[:240])

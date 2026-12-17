@@ -87,8 +87,6 @@ class BrowserPublisher:
         self.page = None
         self._protected = None
         self._stopped = lambda: False
-        self._human = None
-        self._human_seconds = 0.0
         self._submitted = False
         self._manual_handed_off = False
         self._ready = False
@@ -118,30 +116,20 @@ class BrowserPublisher:
         if self._stopped() or self.page is None or self.page.is_closed():
             raise PlatformFormError('原发布现场已停止或关闭，请回到任务核实状态')
         location = urlsplit(self.page.url)
-        if not self._submitted and self._human is None and location.scheme == 'https' and location.netloc == 'passport.bilibili.com':
-            raise PublicationAccountActionRequired()
+        if not self._submitted and location.scheme == 'https' and location.netloc == 'passport.bilibili.com':
+            raise PublicationAccountActionRequired(login_status='expired')
         if location.scheme != 'https' or location.netloc != 'member.bilibili.com':
             raise PlatformFormError('发布页面地址已变化，请核对原账号现场')
         challenge = self.page.locator('.geetest_panel:visible, .bili-captcha:visible, .bili-mini-login:visible')
         if challenge.count():
             if self._submitted:
                 raise PlatformFormError('请在原账号窗口完成安全验证后继续原尝试')
-            if self._human is None:
-                raise PublicationAccountActionRequired(verification=not self.page.locator('.bili-mini-login:visible').count())
-            before = time.monotonic()
-            try:
-                self._human(self.page.bring_to_front)
-            finally:
-                self._human_seconds += time.monotonic() - before
-            if self._stopped() or self.page.is_closed() or challenge.count():
-                raise PlatformFormError('安全验证尚未完成，请在原窗口处理')
+            raise PublicationAccountActionRequired(verification=not self.page.locator('.bili-mini-login:visible').count())
 
     def _wait(self, condition, *, timeout=None):
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while True:
-            human_before = self._human_seconds
             self._check()
-            deadline += self._human_seconds - human_before
             value = condition()
             if value:
                 return value
@@ -430,11 +418,11 @@ class BrowserPublisher:
         return (self.page.locator('#tag-container .tag-pre-wrp .label-item-v2-content').all_text_contents() == expected_tags
                 and tag_input.input_value() == '' and self._tag_loading(tag_input) is not True)
 
-    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False, wait_for_human=None,
+    def fill_form(self, page, payload, *, stopped, replace_matching_draft=False,
                   on_tag_skipped=None, on_activity=None, manual=False):
         if self.page is not None or (not manual and payload.space_cover is None):
             raise PlatformFormError('one editor and both confirmed covers are required')
-        self.page, self._payload, self._stopped, self._human = page, payload, stopped, wait_for_human
+        self.page, self._payload, self._stopped = page, payload, stopped
         self.protect_scene(page)
         # 海外住宅代理下放宽页面就绪超时至 180s；若微前端断连跳回 /platform/ 则自动刷新重试 1 次。
         for nav_attempt in range(1, 3):

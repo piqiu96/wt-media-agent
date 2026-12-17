@@ -14,65 +14,22 @@ from wt_media_agent.runtime.constants import DEFAULT_PUBLICATION_POLL_SECONDS
 
 logger = logging.getLogger(__name__)
 
-# Provider resume rejects these within its transaction without applying a resume.
-_RESUME_NOT_APPLIED = frozenset({
-    'publication_capacity_wait', 'publication_batch_parent_blocked',
-    'publication_conflict', 'publication_input_changed',
-    'publication_profile_use_conflict', 'publication_admission_closed',
-    'publication_agent_upgrade_required',
-})
-
 
 class PublicationAutomaticCapacity:
     """Local publication bounds include old owners until proven stopped."""
     def __init__(self, limit, count, *, lock=None):
         self.limit, self.count = limit, count
         self.lock = lock if lock is not None else RLock()
-        self._parked, self._resuming = set(), set()
-
-    @staticmethod
-    def _key(identity):
-        return getattr(identity, 'key', identity)
 
     def available(self):
         with self.lock:
-            count = self.count(frozenset(self._parked))
+            count = self.count(frozenset())
             if type(count) is not int or count < 0:
                 raise ValueError('automatic publication capacity is unavailable')
             return count < self.limit
 
-    def park(self, identity):
-        with self.lock:
-            key = self._key(identity)
-            self._resuming.discard(key)
-            self._parked.add(key)
-
-    @contextmanager
-    def resume(self, identity):
-        with self.lock:
-            key = self._key(identity)
-            admitted = key in self._resuming
-            original_unknown = admitted
-            if not admitted and key in self._parked and self.available():
-                # The durable original claim now counts again before the HTTP
-                # request. A missing response never returns its automatic slot.
-                self._parked.remove(key)
-                self._resuming.add(key)
-                admitted = True
-        try:
-            yield admitted
-        except CloudError as error:
-            # Only the first request's explicit no-admission result proves it
-            # never resumed. A retry after a lost reply cannot erase that doubt.
-            if admitted and not original_unknown and error.code in _RESUME_NOT_APPLIED:
-                self.park(identity)
-            raise
-
     def finished(self, identity):
-        with self.lock:
-            key = self._key(identity)
-            self._parked.discard(key)
-            self._resuming.discard(key)
+        return None
 
 
 class PublicationLoop:

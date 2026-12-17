@@ -28,7 +28,7 @@ from wt_media_agent.local_api.reporting import (
     _safe_groups,
 )
 from wt_media_agent.local_api.interaction_run import interaction_run_response
-from wt_media_agent.local_api.publication_run import publication_manual_response, publication_run_response
+from wt_media_agent.local_api.publication_run import publication_manual_response
 from wt_media_agent.local_api.publication_draft import publication_draft_response, refusal
 from wt_media_agent.storage.publication_draft import PublicationDraftStore, MAX_DRAFT_BYTES
 from wt_media_agent.local_api.state import LocalAgentState
@@ -983,7 +983,7 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
             if parts[5] == 'manual':
                 self._write_json(*publication_manual_response(api.publication_loop, token, user, parts[4], body))
             else:
-                self._write_json(*publication_run_response(api.publication_job, token, user, parts[4], parts[5], body))
+                self._write_json(404, {"error": "not_found"})
 
         def _handle_interaction_run(self, ids, operation) -> None:
             if not api.auth_token:
@@ -1008,9 +1008,7 @@ def make_handler(api: LocalApiServer) -> type[BaseHTTPRequestHandler]:
                 self._write_json(401, {"error": "unauthorized"})
                 return
             route = urlparse.urlsplit(self.path).path
-            if (_path_id(route, '/api/v1/publication-run/', '/scene') is not None
-                    or _path_id(route, '/api/v1/publication-run/', '/resume') is not None
-                    or _path_id(route, '/api/v1/publication-run/', '/manual') is not None):
+            if _path_id(route, '/api/v1/publication-run/', '/manual') is not None:
                 self._handle_publication_run()
             elif (ids := _path_pair(route, '/api/v1/interaction-run/', '/items/', '/scene')) is not None:
                 self._handle_interaction_run(ids, 'scene')

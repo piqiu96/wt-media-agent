@@ -22,9 +22,6 @@ class PublicationAdmissionClientTests(unittest.TestCase):
         self.assertEqual(self.calls[-1][2], {'request_key': 'original', 'capacity': self.capacity, 'supported_platforms': ['baidu', 'bilibili']})
         self.assertIsNone(self.client.claim_publication_check('token', 'check-original', capacity=self.capacity))
         self.assertEqual(self.calls[-1][2], {'request_key': 'check-original', 'capacity': self.capacity, 'supported_platforms': ['baidu', 'bilibili']})
-        self.response = {'attempt_id': '2', 'task_status': 'running', 'stage': 'preparing', 'stop_requested': False, 'allow_submit': False, 'scene_parked': False}
-        self.client.publication_human('token', '1', '2', '3', resume=True, capacity=self.capacity)
-        self.assertEqual(self.calls[-1][2], {'attempt_id': '2', 'expected_revision': '3', 'capacity': self.capacity})
 
     def test_scheduled_opt_in_requires_compatible_provider_revision(self):
         for revision, supported in (('2026.12.08.1', False), ('2026.12.08.2', True)):

@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 from wt_media_agent.platforms.core.errors import ProfileHttpError
 from wt_media_agent.platforms.publish import (
     PublicationAccountActionRequired,
+    PublicationAccountUidMismatch,
     PublicationInputError,
     PublishControl,
     PublishPayload,
@@ -236,9 +237,11 @@ class BilibiliDirectPublisher:
             nav_resp = self._call(session, "GET", NAV_URL, timeout=15)
             identity = identify_bilibili([], nav_resp.get("json") if nav_resp.get("status") == 200 else None)
             if identity.get("login_status") in ("not_logged_in", "expired"):
-                raise PublicationAccountActionRequired()
-            if identity.get("login_status") != "normal" or identity.get("platform_account_id") != payload.platform_uid:
-                raise PublicationInputError("B站当前登录身份与原任务不一致或登录已失效")
+                raise PublicationAccountActionRequired(login_status=identity.get("login_status"))
+            if identity.get("login_status") != "normal":
+                raise PublicationInputError("未能核对B站账号登录状态")
+            if identity.get("platform_account_id") != payload.platform_uid:
+                raise PublicationAccountUidMismatch("B站当前登录账号与任务账号不一致")
 
             # 2. Verify partition catalog matches confirmed partition_id + name
             cat_resp = self._call(session, "GET", PARTITION_LIST_URL, timeout=15)

@@ -274,7 +274,7 @@ def build_components(config: AgentConfig | None = None) -> Components:
 
     publication_job = PublicationJob(
         publication_preparation, bitbrowser, publisher_factory, capacity=publication_capacity,
-        session_cache=session_cache, task_logs=publication_logs,
+        session_cache=session_cache, task_logs=publication_logs, resolution_poll_interval=60.0,
         cache_cleanup=PublicationCacheCleanup(
             publication_journal, cloud, publication_preparation.directory,
             authorized=lambda token, user: agent_token.get() == token and routing_user_id(token) == user,

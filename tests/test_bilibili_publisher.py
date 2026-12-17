@@ -96,19 +96,14 @@ import wt_media_agent.bootstrap.app
                 adapter._wait(lambda: False)
         self.assertEqual(adapter._check.call_count, 1)
 
-    def test_upload_timeout_excludes_only_explicit_human_wait(self):
+    def test_upload_timeout_advances_deadline_until_condition_met(self):
         from unittest.mock import patch
         clock = [0.0]
         adapter = BrowserPublisher(timeout=1)
         adapter.page = MagicMock()
-        adapter._human_seconds = 0.0
-        def check():
-            if clock[0] == 0:
-                clock[0] += 120
-                adapter._human_seconds += 120
         def wait(_):
             clock[0] += .1
-        adapter._check = check
+        adapter._check = lambda: None
         adapter.page.wait_for_timeout.side_effect = wait
         conditions = iter([False, False, True])
         with patch('wt_media_agent.platforms.bilibili.dom.publish_page.time.monotonic', side_effect=lambda: clock[0]):

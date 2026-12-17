@@ -13,6 +13,7 @@ from wt_media_agent.platforms.baidu.dom.publish_page import (
 from wt_media_agent.platforms.baidu.identity import read_baidu_identity
 from wt_media_agent.platforms.publish import (
     PublicationAccountActionRequired,
+    PublicationAccountUidMismatch,
     PublicationInputError,
     PublishControl,
     PublishPayload,
@@ -46,9 +47,11 @@ class BaiduPublisher:
     def _verify_identity(self, expected_uid, *, page=None):
         observed = self._read_identity(page)
         if observed.get('login_status') in ('not_logged_in', 'expired'):
-            raise PublicationAccountActionRequired()
-        if observed.get('login_status') != 'normal' or observed.get('platform_account_id') != expected_uid:
-            raise PublicationInputError('live platform UID differs or login unavailable')
+            raise PublicationAccountActionRequired(login_status=observed.get('login_status'))
+        if observed.get('login_status') != 'normal':
+            raise PublicationInputError('未能核对百家号账号登录状态')
+        if observed.get('platform_account_id') != expected_uid:
+            raise PublicationAccountUidMismatch('百家号当前登录账号与任务账号不一致')
 
     def publish(self, payload: PublishPayload, control: PublishControl, *,
                 method: PublishMethod = PublishMethod.BROWSER) -> PublishReceipt | None:
@@ -62,40 +65,18 @@ class BaiduPublisher:
         control.check_stopped()
         implementation = self.browser_factory()
         observed = self._read_identity()
-        initially_ready = observed.get('login_status') == 'normal'
-        if initially_ready:
-            if observed.get('platform_account_id') != payload.platform_uid:
-                raise PublicationInputError('live platform UID differs')
-            control.on_prepared()
-            control.check_stopped()
-        elif control.wait_for_human is None:
-            if observed.get('login_status') in ('not_logged_in', 'expired'):
-                raise PublicationAccountActionRequired()
+        if observed.get('login_status') in ('not_logged_in', 'expired'):
+            raise PublicationAccountActionRequired(login_status=observed.get('login_status'))
+        if observed.get('login_status') != 'normal':
             raise PublicationInputError('未能核对百家号账号登录状态')
-        def human(show):
-            if control.wait_for_human is None:
-                raise PublicationInputError('human continuation is unavailable')
-            control.wait_for_human(show)
-            control.check_stopped()
-            self._verify_identity(payload.platform_uid, page=session.page)
+        if observed.get('platform_account_id') != payload.platform_uid:
+            raise PublicationAccountUidMismatch('百家号当前登录账号与任务账号不一致')
+        control.on_prepared()
+        control.check_stopped()
         with self.browser_session_factory(self.endpoint) as session:
             implementation.protect_scene(session.page)
-            while observed.get('login_status') != 'normal':
-                if control.wait_for_human is None:
-                    raise PublicationInputError('platform login requires human verification')
-                control.check_stopped()
-                session.page.goto('https://baijiahao.baidu.com/builder/rc/home',wait_until='domcontentloaded')
-                control.wait_for_human(session.page.bring_to_front)
-                control.check_stopped()
-                observed = self._read_identity(session.page)
-            if observed.get('platform_account_id') != payload.platform_uid:
-                raise PublicationInputError('live platform UID differs')
-            if not initially_ready:
-                control.on_prepared()
-                control.check_stopped()
             incomplete = implementation.fill_form(session.page, payload, stopped=control.stopped,
                                                   replace_matching_draft=control.replace_matching_draft,
-                                                  wait_for_human=human if control.wait_for_human is not None else None,
                                                   on_activity=control.on_activity, manual=not control.auto_submit)
             control.check_stopped()
             self._verify_identity(payload.platform_uid, page=session.page)
